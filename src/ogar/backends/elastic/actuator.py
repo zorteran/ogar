@@ -1,0 +1,59 @@
+"""The one Kibana write OGAR knows: create a *disabled* detection rule in an allow-listed space.
+
+Only the approval-gated actuator calls this. Updating, enabling, deleting or bulk actions on
+rules are not implemented and not on the allowlist.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+import httpx
+
+from ogar.backends.base import BackendError, WriteBlockedError
+from ogar.config import Settings
+
+_CREATE = re.compile(r"/s/([a-z0-9_\-]+)/api/detection_engine/rules")
+
+
+class KibanaRuleWriter:
+    def __init__(self, settings: Settings, transport: httpx.AsyncBaseTransport | None = None):
+        cfg = settings.siem.elastic
+        key = settings.detection.kibana_write_api_key
+        if not cfg.kibana_url or key is None:
+            raise BackendError("kibana_url and detection.kibana_write_api_key are required")
+        self._spaces = set(settings.detection.kibana_spaces_allowlist)
+        self._client = httpx.AsyncClient(
+            base_url=cfg.kibana_url.rstrip("/"),
+            headers={"Authorization": f"ApiKey {key.get_secret_value()}", "kbn-xsrf": "ogar"},
+            verify=str(cfg.ca_path) if cfg.ca_path else cfg.verify_tls,
+            transport=transport,
+            trust_env=False,
+            timeout=60,
+        )
+
+    async def create_rule(self, space: str, rule: dict[str, Any]) -> dict[str, Any]:
+        path = f"/s/{space}/api/detection_engine/rules"
+        match = _CREATE.fullmatch(path)
+        if match is None or space not in self._spaces:
+            raise WriteBlockedError(
+                f"Kibana space {space!r} is not on the allowlist ({sorted(self._spaces) or 'empty'})"
+            )
+        payload = dict(rule) | {"enabled": False}  # never enabled by OGAR, whatever was asked
+        try:
+            response = await self._client.post(path, json=payload)
+        except httpx.HTTPError as exc:
+            raise BackendError(f"kibana: {type(exc).__name__}: {exc}") from exc
+        if response.status_code >= 400:
+            raise BackendError(f"kibana: HTTP {response.status_code}: {response.text[:400]}")
+        data: dict[str, Any] = response.json()
+        return {
+            "id": data.get("id"),
+            "rule_id": data.get("rule_id"),
+            "enabled": data.get("enabled"),
+            "space": space,
+        }
+
+    async def aclose(self) -> None:
+        await self._client.aclose()

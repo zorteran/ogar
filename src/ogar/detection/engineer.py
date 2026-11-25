@@ -1,0 +1,401 @@
+"""detection_engineer: finding -> detection_candidate with validated, tested artefacts."""
+
+from __future__ import annotations
+
+import json
+import uuid
+from typing import Any
+
+from sqlalchemy import select
+
+from ogar.agents import prompts
+from ogar.agents.deps import Deps
+from ogar.agents.loop import Tool, ToolError, run_agent
+from ogar.backends.base import QueryLanguage, QueryRequest
+from ogar.db.models import QueryLedgerRow
+from ogar.detection import artifacts
+from ogar.detection.backtest import backtest_query
+from ogar.detection.models import (
+    Backtest,
+    Built,
+    ElasticRuleSpec,
+    SuricataRuleSpec,
+    Validation,
+)
+from ogar.detection.suricata import SuricataRunner, SuricataUnavailableError, make_runner
+from ogar.domain.models import Actor, Operation, QueryContext, TimeRange
+from ogar.evidence import store as evidence
+from ogar.graphs import store
+from ogar.graphs.kinds import GLOBAL_SCOPE, DetectionCandidate, Graph
+from ogar.hunt.service import HuntError, short
+from ogar.services.query import QueryStatus
+
+ENGINEER = Actor(type="agent", id="detection_engineer")
+MEDIA = {"toml": "application/toml", "yml": "application/yaml", "rules": "text/plain",
+         "md": "text/markdown", "json": "application/json"}  # fmt: skip
+
+
+class DetectionError(Exception):
+    pass
+
+
+async def _threat(deps: Deps, technique_ids: list[str]) -> list[dict[str, Any]]:
+    async with deps.sessions() as session:
+        tactics = {
+            n.props["shortname"]: {"id": n.props["tactic_id"], "name": n.props["name"]}
+            for n in await store.nodes(
+                session, graph=Graph.THREAT, scope=GLOBAL_SCOPE, kind="tactic"
+            )
+        }
+        techniques = []
+        for tid in technique_ids:
+            node = await store.find_node(
+                session, graph=Graph.THREAT, scope=GLOBAL_SCOPE, kind="technique", dedup_key=tid
+            )
+            if node is None:
+                continue
+            props = dict(node.props)
+            if "." in tid:
+                parent = await store.find_node(
+                    session, graph=Graph.THREAT, scope=GLOBAL_SCOPE, kind="technique",
+                    dedup_key=tid.split(".")[0],
+                )  # fmt: skip
+                props["parent_name"] = parent.props["name"] if parent else tid.split(".")[0]
+            techniques.append(props)
+    return artifacts.threat_block(techniques, tactics)
+
+
+async def engineer_detection(
+    deps: Deps,
+    operation: Operation,
+    mission_id: uuid.UUID,
+    finding_ref: str,
+    *,
+    runner: SuricataRunner | None = None,
+) -> tuple[uuid.UUID, Built]:
+    """Run the detection engineer on one finding; store the candidate and return it."""
+    cfg = deps.settings.detection
+    runner = runner or make_runner(cfg)
+    snapshot = await deps.hunt.snapshot(mission_id)
+    finding = next(
+        (
+            f
+            for f in snapshot.of("finding")
+            if f.id.hex.startswith(finding_ref.lower().replace("-", ""))
+        ),
+        None,
+    )
+    if finding is None:
+        known = ", ".join(short(f.id) for f in snapshot.of("finding")) or "(none)"
+        raise DetectionError(
+            f"finding {finding_ref!r} not found; findings of this mission: {known}"
+        )
+    fp = finding.props
+    observations = [o for o in snapshot.of("observation") if str(o.id) in fp["observation_ids"]]
+    async with deps.sessions() as session:
+        ledger = {
+            str(r.id): r
+            for r in (
+                await session.execute(
+                    select(QueryLedgerRow).where(QueryLedgerRow.mission_id == mission_id)
+                )
+            ).scalars()
+        }
+    scope = operation.scope
+    ctx = QueryContext(operation=operation, actor=ENGINEER, mission_id=mission_id)
+    pcap_refs = [
+        ref["pcap_evidence_ref"]
+        for o in observations
+        for ref in o.props.get("net_session_refs", [])
+        if ref.get("pcap_evidence_ref")
+    ]
+    uid = uuid.uuid4().hex
+    sid = cfg.suricata_sid_base + int(uid[:6], 16) % 900_000
+    built: list[Built] = []
+    specs: list[ElasticRuleSpec | SuricataRuleSpec] = []
+
+    async def check_techniques(ids: list[str]) -> list[str]:
+        try:
+            async with deps.sessions() as session:
+                return await deps.hunt._check_techniques(session, ids)
+        except HuntError as exc:
+            raise ToolError(str(exc)) from exc
+
+    async def propose_elastic(args: ElasticRuleSpec) -> str:
+        techniques = await check_techniques(args.technique_ids)
+        language = QueryLanguage(args.language)
+        probe = await deps.query.run(
+            ctx,
+            language=language,
+            text=args.query,
+            target=",".join(scope.index_patterns) if language is QueryLanguage.EQL else None,
+            max_rows=1,
+        )
+        if not probe.ok:
+            raise ToolError(f"the query was rejected ({probe.status.value}): {probe.reason}")
+        validation = Validation(
+            ok=True, checks=[f"{args.language} query accepted by the SIEM dry-run"]
+        )
+        sigma_text = None
+        if args.sigma is not None:
+            sigma_text = artifacts.sigma_yaml(
+                args.sigma, title=args.name, description=args.description,
+                technique_ids=techniques, level=args.severity,
+            )  # fmt: skip
+            ok, detail = artifacts.validate_sigma(sigma_text)
+            if ok:
+                validation.checks.append(f"sigma parsed and converted by pySigma: {detail[:200]}")
+            else:
+                validation.skipped.append(f"sigma dropped (invalid: {detail[:200]})")
+                sigma_text = None
+        backtest = await backtest_query(
+            deps.query, ctx, language=language, text=args.query, entities=fp["entities"],
+            days=cfg.backtest_days,
+        )  # fmt: skip
+        if backtest.note and "rejected" in backtest.note:
+            raise ToolError(backtest.note)
+        if not backtest.fires_on_attack:
+            raise ToolError(
+                f"backtest: the rule returned {backtest.total_hits} hit(s) but none of them "
+                f"involves the finding's entities ({', '.join(fp['entities'])}). It does not "
+                "detect the activity found. Adjust the conditions and call again."
+            )
+        slug = artifacts.slugify(args.name)
+        pivots = await _pivots(deps, operation, args.query, language)
+        guide = artifacts.triage_guide(
+            title=args.name, description=args.description, technique_ids=techniques,
+            triage_steps=args.triage_steps, false_positives=args.false_positives, pivots=pivots,
+            evidence=_evidence_lines(observations, ledger), language=deps.settings.language,
+        )  # fmt: skip
+        rule = artifacts.kibana_rule(
+            args.model_copy(update={"technique_ids": techniques}),
+            rule_id=str(uuid.UUID(uid)),
+            index_patterns=scope.index_patterns,
+            threat=await _threat(deps, techniques),
+            note=guide,
+        )
+        files = {
+            f"rules/{slug}.toml": artifacts.rule_toml(rule),
+            f"triage/{slug}.md": guide,
+            f"tests/{slug}.backtest.json": backtest.model_dump_json(indent=2),
+        }
+        if sigma_text:
+            files[f"sigma/{slug}.yml"] = sigma_text
+        built.append(
+            Built(
+                kind="elastic",
+                slug=slug,
+                files=files,
+                kibana_rule=rule,
+                validation=validation,
+                backtest=backtest,
+            )
+        )
+        specs.append(args)
+        return f"accepted: backtest {backtest.total_hits} hit(s), {backtest.other_hits} unrelated"
+
+    async def propose_suricata(args: SuricataRuleSpec) -> str:
+        techniques = await check_techniques(args.technique_ids)
+        rule, problems = artifacts.normalise_suricata(args, sid)
+        if problems:
+            raise ToolError("; ".join(problems))
+        validation = Validation(ok=True, checks=["rule structure, action=alert, sid/rev assigned"])
+        backtest = Backtest(
+            window_from=scope.time_from.isoformat(), window_to=scope.time_to.isoformat()
+        )
+        if runner is None:
+            validation.skipped.append("suricata -T not run (detection.suricata_mode is none)")
+            backtest.note = "no PCAP replay: Suricata runner not configured"
+        else:
+            try:
+                ok, detail = await runner.test_rule(rule)
+                if not ok:
+                    raise ToolError(f"suricata -T rejected the rule: {detail[:600]}")
+                validation.checks.append("suricata -T passed")
+                if pcap_refs:
+                    hits = await runner.replay(rule, deps.query.load_blob(pcap_refs[0]), sid)
+                    backtest.total_hits = backtest.hits_on_finding_entities = hits
+                    backtest.fires_on_attack = hits > 0
+                    if hits == 0:
+                        raise ToolError(
+                            "PCAP replay: the rule did not alert on the captured attack traffic. "
+                            "Loosen or correct the match and call again."
+                        )
+                    validation.checks.append(f"replay of attack PCAP: {hits} alert(s)")
+                else:
+                    validation.skipped.append("no PCAP evidence attached to this finding")
+                if cfg.baseline_pcap and cfg.baseline_pcap.exists():
+                    quiet = await runner.replay(rule, cfg.baseline_pcap.read_bytes(), sid)
+                    backtest.other_hits = quiet
+                    backtest.quiet_on_baseline = quiet == 0
+                    validation.checks.append(f"replay of baseline PCAP: {quiet} alert(s)")
+                else:
+                    validation.skipped.append("no baseline PCAP configured")
+            except SuricataUnavailableError as exc:
+                validation.skipped.append(f"suricata not available: {exc}")
+        slug = artifacts.slugify(args.name)
+        guide = artifacts.triage_guide(
+            title=args.name, description=args.description, technique_ids=techniques,
+            triage_steps=args.triage_steps, false_positives=args.false_positives,
+            pivots=[("Arkime", f"tags == ogar-mission-{mission_id.hex[:8]} / sid {sid}")],
+            evidence=_evidence_lines(observations, ledger), language=deps.settings.language,
+        )  # fmt: skip
+        files = {
+            f"suricata/{slug}.rules": f"# {args.description}\n{rule}\n",
+            f"triage/{slug}.md": guide,
+            f"tests/{slug}.backtest.json": backtest.model_dump_json(indent=2),
+        }
+        built.append(
+            Built(kind="suricata", slug=slug, files=files, validation=validation, backtest=backtest)
+        )
+        specs.append(args)
+        return "accepted"
+
+    template = (
+        f'FROM {", ".join(scope.index_patterns)} | WHERE event.dataset == "<dataset>" AND <conditions>'
+        " | KEEP @timestamp, host.name, <fields>"
+    )
+    user = "\n".join(
+        [
+            f"FINDING [{fp['severity']}]: {fp['title']}",
+            fp["description"],
+            f"ATT&CK: {', '.join(fp['technique_ids']) or 'none recorded'}",
+            f"Entities seen: {', '.join(fp['entities'])}",
+            "EVIDENCE (observation, then the query that showed it):",
+            *[
+                f"- {o.props['text']}\n  query: "
+                f"{' '.join(ledger[o.props['ledger_id']].query_text.split()) if o.props['ledger_id'] in ledger else '?'}"
+                for o in observations
+            ],
+            f"PCAP evidence available: {'yes' if pcap_refs else 'no'}",
+            f"QUERY TEMPLATE: {template}",
+            (await deps.hunt.env_overview(operation)).render(),
+        ]
+    )
+    system = (
+        "\n\n".join(
+            [prompts.load("detection_engineer"), prompts.backend_fragment("elastic", ("esql",))]
+        )
+        + deps.language_directive()
+    )
+    result = await run_agent(
+        deps.llm,
+        model=deps.settings.llm.model_for("detection_engineer"),
+        llm_params=deps.settings.llm.params_for("detection_engineer"),
+        system=system,
+        user=user,
+        tools=[
+            Tool(
+                "propose_elastic_rule",
+                "Propose an Elastic detection rule.",
+                ElasticRuleSpec,
+                propose_elastic,
+                terminal=True,
+            ),
+            Tool(
+                "propose_suricata_rule",
+                "Propose a Suricata signature.",
+                SuricataRuleSpec,
+                propose_suricata,
+                terminal=True,
+            ),
+        ],
+        max_steps=8,
+        context_budget=deps.settings.llm.context_budget,
+        recorder=deps.recorder(
+            role="detection_engineer", mission_id=mission_id, operation_id=operation.id
+        ),
+    )
+    if not built:
+        last = next((s.text for s in reversed(result.steps) if s.kind == "tool"), "no tool call")
+        raise DetectionError(
+            f"no valid rule was produced ({result.stop_reason}); last answer: {last[:300]}"
+        )
+    candidate, spec = built[-1], specs[-1]
+
+    refs: dict[str, str] = {}
+    async with deps.sessions() as session, session.begin():
+        for path, text in candidate.files.items():
+            refs[path] = await evidence.register(
+                session,
+                deps.query.store,
+                text.encode(),
+                media_type=MEDIA.get(path.rsplit(".", 1)[-1], "text/plain"),
+                classification=operation.classification,
+            )
+        if candidate.kibana_rule is not None:
+            refs["kibana_rule.json"] = await evidence.register(
+                session,
+                deps.query.store,
+                json.dumps(candidate.kibana_rule, indent=2, sort_keys=True).encode(),
+                media_type="application/json",
+                classification=operation.classification,
+            )
+        node_id = await store.upsert_node(
+            session,
+            graph=Graph.HUNT,
+            scope=str(mission_id),
+            kind="detection_candidate",
+            props=DetectionCandidate(
+                uid=uid,
+                finding_id=str(finding.id),
+                title=spec.name,
+                kind=candidate.kind,
+                technique_ids=fp["technique_ids"],
+                status="validated" if candidate.validation.ok else "draft",
+                artifact_refs=refs,
+                validation=candidate.validation.model_dump(),
+                backtest=candidate.backtest.model_dump(),
+            ),
+            classification=operation.classification,
+            actor=ENGINEER,
+            mission_id=mission_id,
+        )
+        await store.upsert_edges(session, [(finding.id, node_id, "promotes_to")], actor=ENGINEER)
+    return node_id, candidate
+
+
+def _evidence_lines(observations: list[Any], ledger: dict[str, QueryLedgerRow]) -> list[str]:
+    lines = []
+    for obs in observations:
+        row = ledger.get(obs.props["ledger_id"])
+        lines.append(f"{obs.props['text']} (sha256 `{obs.props['evidence_ref']}`)")
+        if row is not None:
+            lines.append(f"  `{' '.join(row.query_text.split())}`")
+        for ref in obs.props.get("net_session_refs", []):
+            if ref.get("deep_link"):
+                lines.append(f"  Arkime: {ref['deep_link']}")
+    return lines
+
+
+async def _pivots(
+    deps: Deps, operation: Operation, query: str, language: QueryLanguage
+) -> list[tuple[str, str]]:
+    scope = operation.scope
+    source = ", ".join(scope.index_patterns)
+    window = TimeRange(start=scope.time_from, end=scope.time_to)
+    pivots: list[tuple[str, str]] = []
+    templates = [
+        ("Alert context (rule query)", query if language is QueryLanguage.ESQL else None),
+        (
+            "Host timeline",
+            f'FROM {source} | WHERE host.name == "<host>" | SORT @timestamp ASC | LIMIT 200',
+        ),
+        (
+            "Same flow everywhere",
+            f'FROM {source} | WHERE network.community_id == "<community_id>" | SORT @timestamp ASC',
+        ),
+    ]
+    for label, text in templates:
+        if text is None:
+            continue
+        link = deps.query.deep_link_for(
+            QueryRequest(language=QueryLanguage.ESQL, text=text, time_range=window)
+        )
+        pivots.append(
+            (label, f"`{' '.join(text.split())}`" + (f" — [Kibana]({link})" if link else ""))
+        )
+    return pivots
+
+
+__all__ = ["DetectionError", "QueryStatus", "engineer_detection"]

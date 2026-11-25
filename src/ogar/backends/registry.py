@@ -42,3 +42,9 @@ def create_arkime_writer(settings: Settings) -> Any:
     """Write client for Arkime - only the approval-gated actuator may call this."""
     module = importlib.import_module("ogar.backends.arkime.actuator")
     return module.ArkimeWriter(settings.network.arkime)
+
+
+def create_kibana_rule_writer(settings: Settings) -> Any:
+    """Kibana rule writer - only the approval-gated actuator may call this."""
+    module = importlib.import_module("ogar.backends.elastic.actuator")
+    return module.KibanaRuleWriter(settings)

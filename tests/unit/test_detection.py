@@ -1,0 +1,415 @@
+"""Stage 3: detection artefacts, backtest, the detection engineer and gated publication."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import tomllib
+import uuid
+from datetime import timedelta
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+import yaml
+from pydantic import SecretStr
+
+from ogar.actuator import detections as actions
+from ogar.actuator.service import ActionError, Actuator
+from ogar.agents import roles
+from ogar.agents.deps import Deps
+from ogar.agents.engine import run_mission
+from ogar.backends.base import WriteBlockedError
+from ogar.backends.elastic.actuator import KibanaRuleWriter
+from ogar.config import Settings
+from ogar.detection import artifacts
+from ogar.detection.backtest import analyse
+from ogar.detection.engineer import DetectionError, engineer_detection
+from ogar.detection.models import ElasticRuleSpec, SigmaSpec, SuricataRuleSpec
+from ogar.detection.publish import PublishError, export_files, find_candidate, request_publication
+from ogar.domain.models import Operation, TimeRange
+from ogar.hunt.service import short
+from ogar.llm.client import LLMResponse, ScriptedLLM, call
+from tests.conftest import ANALYST, T0, make_scope
+from tests.helpers import C2, scripted_team
+
+TECH = [
+    {
+        "technique_id": "T1059",
+        "name": "Command and Scripting Interpreter",
+        "tactics": ["execution"],
+    },
+    {
+        "technique_id": "T1059.001",
+        "name": "PowerShell",
+        "tactics": ["execution"],
+        "parent_name": "Command and Scripting Interpreter",
+    },
+]
+TACTICS = {"execution": {"id": "TA0002", "name": "Execution"}}
+GOOD_QUERY = (
+    f'FROM logs-zeek* | WHERE destination.ip == "{C2}" | KEEP @timestamp, source.ip, destination.ip'
+)
+
+
+def _spec(**over: Any) -> ElasticRuleSpec:
+    base: dict[str, Any] = {
+        "name": "Regular beaconing to rare destination",
+        "description": "Periodic outbound connections",
+        "language": "esql",
+        "query": GOOD_QUERY,
+        "severity": "high",
+        "technique_ids": ["T1059"],
+        "false_positives": ["software updaters"],
+        "triage_steps": ["Check the process", "Check the destination", "Pull the PCAP"],
+    }
+    return ElasticRuleSpec(**(base | over))
+
+
+def test_threat_block_nests_subtechniques_under_tactic() -> None:
+    (block,) = artifacts.threat_block(TECH, TACTICS)
+    assert block["tactic"] == {
+        "id": "TA0002",
+        "name": "Execution",
+        "reference": "https://attack.mitre.org/tactics/TA0002/",
+    }
+    (tech,) = block["technique"]
+    assert tech["id"] == "T1059" and tech["name"] == "Command and Scripting Interpreter"
+    assert tech["subtechnique"][0]["reference"].endswith("/techniques/T1059/001/")
+    assert (
+        artifacts.threat_block([{"technique_id": "T1", "name": "x", "tactics": ["nope"]}], TACTICS)
+        == []
+    )
+
+
+def test_rule_toml_is_valid_detection_rules_shape_and_always_disabled() -> None:
+    rule = artifacts.kibana_rule(
+        _spec(), rule_id="11111111-1111-4111-8111-111111111111", index_patterns=["logs-*"],
+        threat=artifacts.threat_block(TECH, TACTICS), note="# guide",
+    )  # fmt: skip
+    assert rule["enabled"] is False and rule["risk_score"] == 73 and "index" not in rule
+    doc = tomllib.loads(artifacts.rule_toml(rule))
+    assert doc["metadata"]["maturity"] == "development"
+    assert doc["rule"]["type"] == "esql" and doc["rule"]["query"] == GOOD_QUERY
+    assert doc["rule"]["threat"][0]["technique"][0]["subtechnique"][0]["id"] == "T1059.001"
+    assert "enabled" not in doc["rule"]
+    eql = artifacts.kibana_rule(
+        _spec(language="eql", query="process where true"), rule_id="x", index_patterns=["logs-*"], threat=[], note="",
+    )  # fmt: skip
+    assert eql["index"] == ["logs-*"]
+
+
+def test_sigma_is_built_and_validated_by_pysigma() -> None:
+    text = artifacts.sigma_yaml(
+        SigmaSpec(category="process_creation", selection={"ParentImage|endswith": "\\WINWORD.EXE", "CommandLine|contains": [" -enc", " -e "]}),
+        title="Office spawns encoded PowerShell", description="d", technique_ids=["T1059.001"], level="high",
+    )  # fmt: skip
+    doc = yaml.safe_load(text)
+    assert doc["tags"] == ["attack.t1059.001"] and doc["logsource"]["product"] == "windows"
+    ok, converted = artifacts.validate_sigma(text)
+    assert ok and "process.parent.executable" in converted and "process.command_line" in converted
+    bad, detail = artifacts.validate_sigma(
+        "title: x\nlogsource: {product: windows}\ndetection: {condition: nope}\n"
+    )
+    assert bad is False and detail
+
+
+def test_suricata_rule_is_normalised_to_house_rules() -> None:
+    spec = SuricataRuleSpec(
+        name="n", description="d", severity="medium", triage_steps=["a"],
+        rule='alert http any any -> any any (msg:"OGAR beacon"; http.uri; content:"/api/v1/checkin"; sid:1; rev:7;)',
+    )  # fmt: skip
+    rule, problems = artifacts.normalise_suricata(spec, 9100042)
+    assert problems == [] and rule.endswith("sid:9100042; rev:1;)") and rule.count("sid:") == 1
+    drop = spec.model_copy(update={"rule": 'drop tcp any any -> any 80 (content:"x"; sid:5;)'})
+    rule, problems = artifacts.normalise_suricata(drop, 9100001)
+    assert rule.startswith("alert tcp") and len(problems) == 2  # never drop; msg missing
+    _, problems = artifacts.normalise_suricata(
+        spec.model_copy(update={"rule": "this is not a rule"}), 1
+    )
+    assert "well-formed" in problems[0]
+
+
+def test_backtest_separates_hunted_activity_from_everything_else() -> None:
+    window = TimeRange(start=T0, end=T0 + timedelta(days=2))
+    rows = [[(T0 + timedelta(hours=i)).isoformat(), "ws-07", "powershell.exe"] for i in range(3)]
+    rows += [
+        [(T0 + timedelta(days=1, hours=i)).isoformat(), "srv-admin", "powershell.exe"]
+        for i in range(6)
+    ]
+    result = analyse(["@timestamp", "host.name", "process.name"], rows, ["ws-07"], window, False)
+    assert (result.total_hits, result.hits_on_finding_entities, result.other_hits) == (9, 3, 6)
+    assert result.fires_on_attack and not result.quiet_on_baseline and result.fp_ratio == 0.667
+    assert result.by_day == [("2026-11-01", 3), ("2026-11-02", 6)]
+    assert any('host.name == "srv-admin"' in e for e in result.proposed_exclusions)
+    empty = analyse(["@timestamp"], [], ["ws-07"], window, False)
+    assert not empty.fires_on_attack and empty.quiet_on_baseline
+
+
+# ------------------------------------------------------------------ the engineer
+
+
+async def _finding(deps: Deps, operation: Operation) -> tuple[uuid.UUID, str]:
+    deps.llm = scripted_team()
+    deps.settings.engine.planner_debounce_s = 0.0
+    mission = await deps.hunt.create_mission(
+        operation, title="C2", input_text="C2 beaconing", actor=ANALYST
+    )
+    await roles.run_intake(deps, operation, mission.id)
+    await run_mission(deps, operation, mission.id)
+    (finding,) = (await deps.hunt.snapshot(mission.id)).of("finding")
+    return mission.id, short(finding.id)
+
+
+async def test_engineer_rejects_bad_rules_and_stores_a_validated_candidate(
+    deps: Deps, operation: Operation
+) -> None:
+    mission_id, finding = await _finding(deps, operation)
+    good = _spec(
+        sigma={"category": "network_connection", "selection": {"DestinationIp": C2}}
+    ).model_dump()
+    deps.llm = ScriptedLLM(
+        [
+            call("propose_elastic_rule", **_spec(technique_ids=["T9999"]).model_dump()),
+            call("propose_elastic_rule", **_spec(query="FROM secret-hr | LIMIT 1").model_dump()),
+            call(
+                "propose_elastic_rule",
+                **_spec(
+                    query='FROM logs-zeek* | WHERE destination.ip == "198.51.100.9"'
+                ).model_dump(),
+            ),
+            call("propose_elastic_rule", **good),
+        ]
+    )
+    node_id, built = await engineer_detection(deps, operation, mission_id, finding)
+    llm = deps.llm
+    assert isinstance(llm, ScriptedLLM)
+    feedback = [m["content"] for m in llm.calls[-1][1] if m["role"] == "tool"]
+    assert "T9999" in feedback[0] and "rejected_scope" in feedback[1]
+    assert "none of them involves the finding's entities" in feedback[2]
+
+    assert built.kind == "elastic" and built.validation.ok
+    assert set(built.files) == {
+        f"rules/{built.slug}.toml", f"triage/{built.slug}.md", f"tests/{built.slug}.backtest.json",
+        f"sigma/{built.slug}.yml",
+    }  # fmt: skip
+    assert built.backtest.fires_on_attack and built.backtest.total_hits == 30
+    assert built.backtest.note and "shorter than 30 days" in built.backtest.note
+    rule = tomllib.loads(built.files[f"rules/{built.slug}.toml"])["rule"]
+    assert rule["threat"][0]["tactic"]["id"] == "TA0002" and "Check the process" in rule["note"]
+    assert built.kibana_rule is not None and built.kibana_rule["enabled"] is False
+
+    snap = await deps.hunt.snapshot(mission_id)
+    (cand,) = snap.of("detection_candidate")
+    (finding_node,) = snap.of("finding")
+    assert cand.id == node_id and (finding_node.id, cand.id, "promotes_to") in snap.edges
+    assert cand.props["status"] == "validated" and cand.created_by == "agent:detection_engineer"
+    files = export_files(deps, cand)
+    assert files[f"rules/{built.slug}.toml"].decode() == built.files[f"rules/{built.slug}.toml"]
+    assert json.loads(files["kibana_rule.json"])["rule_id"] == rule["rule_id"]
+
+
+class FakeSuricata:
+    def __init__(self) -> None:
+        self.tested: list[str] = []
+
+    async def test_rule(self, rule: str) -> tuple[bool, str]:
+        self.tested.append(rule)
+        return ('content:"/checkin"' in rule, "E: detect: unknown keyword 'conten'")
+
+    async def replay(self, rule: str, pcap: bytes, sid: int) -> int:
+        return 4
+
+
+async def test_engineer_validates_suricata_signatures_with_the_engine(
+    deps: Deps, operation: Operation
+) -> None:
+    mission_id, finding = await _finding(deps, operation)
+    base = {
+        "name": "Beacon check-in URI",
+        "description": "d",
+        "severity": "medium",
+        "triage_steps": ["a", "b", "c"],
+    }
+    deps.llm = ScriptedLLM(
+        [
+            call(
+                "propose_suricata_rule",
+                **base,
+                rule='drop http any any -> any any (msg:"x"; sid:1;)',
+            ),
+            call(
+                "propose_suricata_rule",
+                **base,
+                rule='alert http any any -> any any (msg:"x"; conten:"/checkin"; sid:1;)',
+            ),
+            call(
+                "propose_suricata_rule",
+                **base,
+                rule='alert http any any -> any any (msg:"x"; http.uri; content:"/checkin"; sid:1;)',
+            ),
+        ]
+    )
+    runner = FakeSuricata()
+    _, built = await engineer_detection(deps, operation, mission_id, finding, runner=runner)
+    llm = deps.llm
+    assert isinstance(llm, ScriptedLLM)
+    feedback = [m["content"] for m in llm.calls[-1][1] if m["role"] == "tool"]
+    assert "action must be `alert`" in feedback[0] and "suricata -T rejected" in feedback[1]
+    assert built.kind == "suricata" and "suricata -T passed" in built.validation.checks
+    assert any("no PCAP evidence" in s for s in built.validation.skipped)
+    text = built.files[f"suricata/{built.slug}.rules"]
+    sid = int(text.split("sid:")[1].split(";")[0])
+    assert 9_100_000 <= sid < 10_000_000 and len(runner.tested) == 2
+
+    deps.llm = ScriptedLLM([LLMResponse(content="I cannot")] * 4)
+    with pytest.raises(DetectionError, match="no valid rule"):
+        await engineer_detection(deps, operation, mission_id, finding, runner=runner)
+    with pytest.raises(DetectionError, match="not found"):
+        await engineer_detection(deps, operation, mission_id, "deadbeef")
+
+
+# ------------------------------------------------------------------ publication is gated
+
+
+async def test_publication_goes_through_approval_into_a_local_git_branch(
+    deps: Deps, operation: Operation, tmp_path: Path
+) -> None:
+    mission_id, finding = await _finding(deps, operation)
+    deps.llm = ScriptedLLM([call("propose_elastic_rule", **_spec().model_dump())])
+    node_id, built = await engineer_detection(deps, operation, mission_id, finding)
+    settings = deps.settings
+    settings.evidence.root = deps.query.store.root  # type: ignore[attr-defined]
+    settings.detection.repo_path = tmp_path / "rules-repo"
+    settings.detection.kibana_spaces_allowlist = ["dev"]
+    deps.actuator = Actuator(deps.sessions, settings)
+    deps.actuator.register(actions.REPO_COMMIT, actions.repo_commit)
+    deps.actuator.register(actions.KIBANA_RULE, actions.kibana_rule_create)
+
+    with pytest.raises(ActionError, match="not allowed in operation"):
+        await request_publication(deps, operation, mission_id, short(node_id), actor=ANALYST)
+    allowed = operation.model_copy(
+        update={"scope": make_scope(allowed_actions=[actions.REPO_COMMIT, actions.KIBANA_RULE])}
+    )
+    with pytest.raises(PublishError, match="not on the allowlist"):
+        await request_publication(
+            deps, allowed, mission_id, short(node_id), actor=ANALYST, kibana_space="production"
+        )
+    rows = await request_publication(
+        deps, allowed, mission_id, short(node_id), actor=ANALYST, kibana_space="dev"
+    )
+    assert [r.kind for r in rows] == [actions.REPO_COMMIT, actions.KIBANA_RULE]
+    assert all(r.status == "pending" for r in rows)
+    assert not settings.detection.repo_path.exists()  # nothing written before approval
+    assert "Backtest" in rows[0].params["description"] and rows[0].params["labels"] == [
+        "DE::Budowa"
+    ]
+
+    done = await deps.actuator.decide(allowed, rows[0].id, approve=True, actor=ANALYST)
+    assert done.status == "executed", done.result
+    repo = settings.detection.repo_path
+    branch = (done.result or {})["branch"]
+    listed = subprocess.run(
+        ["git", "-C", str(repo), "ls-tree", "-r", "--name-only", branch],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.split()
+    assert f"rules/{built.slug}.toml" in listed and f"tests/{built.slug}.backtest.json" in listed
+    head = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--abbrev-ref", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    assert head == "main"  # the working branch is left as it was
+    cand = await find_candidate(deps, mission_id, short(node_id))
+    assert cand.props["title"] == _spec().name
+
+
+async def test_repo_commit_refuses_paths_outside_rule_folders(
+    deps: Deps, operation: Operation, tmp_path: Path
+) -> None:
+    settings = Settings()
+    settings.evidence.root = tmp_path
+    settings.detection.repo_path = tmp_path / "repo"
+    with pytest.raises(ValueError, match="outside the rule folders"):
+        await actions.repo_commit(
+            settings,
+            operation,
+            {"files": {"../.git/hooks/pre-commit": "0" * 64}, "branch": "b", "title": "t"},
+        )
+    with pytest.raises(ValueError, match="invalid branch"):
+        await actions.repo_commit(
+            settings, operation, {"files": {}, "branch": "x; rm -rf /", "title": "t"}
+        )
+
+
+async def test_gitlab_merge_request_commits_then_opens_mr_with_lifecycle_label(
+    operation: Operation, tmp_path: Path
+) -> None:
+    from ogar.evidence.store import FilesystemEvidenceStore
+
+    sha, _ = FilesystemEvidenceStore(tmp_path).put(b"[rule]\nname = 'x'\n")
+    settings = Settings()
+    settings.evidence.root = tmp_path
+    settings.detection.gitlab.url = "https://gitlab.test"
+    settings.detection.gitlab.project = "soc/rules"
+    settings.detection.gitlab.token = SecretStr("glpat-test")
+    seen: list[httpx.Request] = []
+
+    def gitlab(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.url.path.endswith("/repository/commits"):
+            return httpx.Response(201, json={"id": "abc123"})
+        return httpx.Response(
+            201, json={"iid": 7, "web_url": "https://gitlab.test/soc/rules/-/merge_requests/7"}
+        )
+
+    result = await actions.gitlab_merge_request(
+        settings, operation,
+        {"files": {"rules/x.toml": sha}, "branch": "ogar/x", "title": "feat(detection): x", "description": "d", "labels": ["DE::Budowa"]},
+        transport=httpx.MockTransport(gitlab),
+    )  # fmt: skip
+    assert result == {
+        "commit": "abc123",
+        "merge_request": "https://gitlab.test/soc/rules/-/merge_requests/7",
+        "iid": 7,
+    }
+    commit, mr = (json.loads(r.content) for r in seen)
+    assert seen[0].url.raw_path.decode().startswith("/api/v4/projects/soc%2Frules/")
+    assert seen[0].headers["private-token"] == "glpat-test"
+    assert commit["actions"] == [
+        {"action": "create", "file_path": "rules/x.toml", "content": "[rule]\nname = 'x'\n"}
+    ]
+    assert (
+        commit["start_branch"] == "main"
+        and mr["labels"] == "DE::Budowa"
+        and mr["source_branch"] == "ogar/x"
+    )
+    assert {r.method for r in seen} == {"POST"} and len(seen) == 2
+
+
+async def test_kibana_writer_only_creates_disabled_rules_in_allowlisted_spaces() -> None:
+    settings = Settings()
+    settings.siem.elastic.kibana_url = "https://kibana.test"
+    settings.detection.kibana_write_api_key = SecretStr("write-key")
+    settings.detection.kibana_spaces_allowlist = ["dev"]
+    seen: list[httpx.Request] = []
+
+    def kibana(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={"id": "so-1", "rule_id": "r-1", "enabled": False})
+
+    writer = KibanaRuleWriter(settings, transport=httpx.MockTransport(kibana))
+    with pytest.raises(WriteBlockedError):
+        await writer.create_rule("default", {"name": "x"})
+    with pytest.raises(WriteBlockedError):
+        await writer.create_rule("dev/../default", {"name": "x"})
+    assert seen == []
+    result = await writer.create_rule("dev", {"name": "x", "enabled": True})
+    assert result["space"] == "dev" and result["enabled"] is False
+    (request,) = seen
+    assert request.url.path == "/s/dev/api/detection_engine/rules" and request.headers["kbn-xsrf"]
+    assert json.loads(request.content)["enabled"] is False  # forced, whatever the caller asked

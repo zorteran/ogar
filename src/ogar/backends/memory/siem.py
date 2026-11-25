@@ -10,7 +10,7 @@ Documents are flat dicts keyed by dotted ECS field names.
 
 from __future__ import annotations
 
-from collections import Counter
+import fnmatch
 from datetime import datetime
 from typing import Any
 
@@ -243,15 +243,40 @@ class MemorySiemBackend:
                     raise _Invalid("unbalanced parentheses in WHERE")
                 pos += 1
                 return value
-            if pos + 2 >= len(toks) or toks[pos + 1].text not in ("==", "!="):
-                raise _Invalid(
-                    "memory backend WHERE supports only `field ==|!= literal` with AND/OR"
-                )
+            if pos + 2 >= len(toks):
+                raise _Invalid("incomplete condition in WHERE")
             name = need(toks[pos].text.strip("`"))
+            op = toks[pos + 1].text.upper()
+            if op == "IS":
+                rest = [t.text.upper() for t in toks[pos + 2 : pos + 4]]
+                negated = rest[:1] == ["NOT"]
+                if rest[int(negated) : int(negated) + 1] != ["NULL"]:
+                    raise _Invalid("expected IS NULL or IS NOT NULL")
+                pos += 4 if negated else 3
+                return (doc.get(name) is not None) if negated else (doc.get(name) is None)
+            if op == "IN":
+                if toks[pos + 2].text != "(":
+                    raise _Invalid("IN needs a parenthesised list")
+                pos += 3
+                values = []
+                while peek() != ")":
+                    if peek() != ",":
+                        values.append(_literal(toks[pos]))
+                    pos += 1
+                    if pos >= len(toks):
+                        raise _Invalid("unterminated IN list")
+                pos += 1
+                return doc.get(name) in values
+            if op == "LIKE":
+                pattern = str(_literal(toks[pos + 2]))
+                pos += 3
+                cell = doc.get(name)
+                return cell is not None and fnmatch.fnmatchcase(str(cell), pattern)
+            if op not in ("==", "!="):
+                raise _Invalid("memory backend WHERE supports only ==, !=, IN, LIKE with AND/OR")
             match = doc.get(name) == _literal(toks[pos + 2])
-            result = match if toks[pos + 1].text == "==" else not match
             pos += 3
-            return result
+            return match if op == "==" else not match
 
         def term() -> bool:
             nonlocal pos
@@ -276,14 +301,40 @@ class MemorySiemBackend:
 
     @staticmethod
     def _stats(cmd: Command, rows: list[Doc], need: Any) -> tuple[list[Doc], list[str]]:
+        """``a = COUNT(*), b = MIN(f), c = MAX(f) [BY field]``."""
         texts = [t.text for t in cmd.tokens]
         upper = [t.upper() for t in texts]
-        if upper[1:6] != ["=", "COUNT", "(", "*", ")"]:
-            raise _Invalid("memory backend STATS supports only `name = COUNT(*) [BY field]`")
-        alias = texts[0]
-        if "BY" not in upper:
-            return [{alias: len(rows)}], [alias]
-        by = need(texts[upper.index("BY") + 1])
-        counts = Counter(d.get(by) for d in rows)
-        ordered = sorted(counts.items(), key=lambda kv: (-kv[1], str(kv[0])))
-        return [{alias: n, by: value} for value, n in ordered], [alias, by]
+        by = need(texts[upper.index("BY") + 1]) if "BY" in upper else None
+        spec = texts[: upper.index("BY")] if "BY" in upper else texts
+        aggs: list[tuple[str, str, str | None]] = []
+        i = 0
+        while i < len(spec):
+            if spec[i] == ",":
+                i += 1
+                continue
+            if i + 5 > len(spec) or spec[i + 1] != "=" or spec[i + 3] != "(":
+                raise _Invalid("memory backend STATS supports `name = COUNT(*)|MIN(f)|MAX(f)`")
+            func, arg = spec[i + 2].upper(), spec[i + 4]
+            if func not in ("COUNT", "MIN", "MAX"):
+                raise _Invalid(f"aggregate {func} not supported by the memory backend")
+            aggs.append((spec[i], func, None if arg == "*" else need(arg)))
+            i += 6
+
+        def reduce(group: list[Doc]) -> Doc:
+            out: Doc = {}
+            for alias, func, arg in aggs:
+                values = [d[arg] for d in group if arg and d.get(arg) is not None]
+                if func == "COUNT":
+                    out[alias] = len(group) if arg is None else len(values)
+                else:
+                    out[alias] = (min if func == "MIN" else max)(values) if values else None
+            return out
+
+        names = [a[0] for a in aggs]
+        if by is None:
+            return [reduce(rows)], names
+        groups: dict[Any, list[Doc]] = {}
+        for doc in rows:
+            groups.setdefault(doc.get(by), []).append(doc)
+        ordered = sorted(groups.items(), key=lambda kv: (-len(kv[1]), str(kv[0])))
+        return [reduce(group) | {by: key} for key, group in ordered], [*names, by]
