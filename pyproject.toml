@@ -89,7 +89,6 @@ source_modules = [
     "ogar.evidence",
     "ogar.graphs",
     "ogar.guard",
-    "ogar.ledger",
     "ogar.services",
 ]
 forbidden_modules = ["ogar.backends.elastic"]
