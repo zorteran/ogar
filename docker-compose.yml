@@ -1,0 +1,32 @@
+# OGAR runtime: API + Postgres. Everything binds to 127.0.0.1 by default.
+name: ogar
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: ogar
+      POSTGRES_PASSWORD: ${OGAR_PG_PASSWORD:-ogar}
+      POSTGRES_DB: ogar
+    ports: ["127.0.0.1:${OGAR_PG_PORT:-5432}:5432"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ogar"]
+      interval: 3s
+      retries: 30
+
+  api:
+    build: .
+    depends_on:
+      postgres: {condition: service_healthy}
+    environment:
+      OGAR_DATABASE__URL: postgresql+asyncpg://ogar:${OGAR_PG_PASSWORD:-ogar}@postgres:5432/ogar
+      OGAR_SIEM__ELASTIC__API_KEY: ${OGAR_SIEM__ELASTIC__API_KEY:-}
+    volumes:
+      - ./config.yaml:/app/config.yaml:ro
+      - evidence:/app/var/evidence
+    ports: ["127.0.0.1:8787:8787"]
+
+volumes:
+  pgdata:
+  evidence:

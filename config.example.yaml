@@ -1,0 +1,24 @@
+# Copy to config.yaml. Secrets go in the environment, not here:
+#   OGAR_SIEM__ELASTIC__API_KEY   read-only API key (encoded form)
+#   OGAR_DATABASE__URL            if the password must not be in this file
+language: pl                    # user-facing output: pl | en (internal prompts stay English)
+
+database:
+  url: postgresql+asyncpg://ogar:ogar@127.0.0.1:5432/ogar
+
+evidence:
+  root: var/evidence            # content-addressed store (sha256)
+
+siem:
+  backend: elastic              # elastic | memory
+  elastic:
+    url: https://elastic.example.internal:9200
+    kibana_url: https://kibana.example.internal:5601   # optional: rule import + deep links
+    kibana_space: default
+    verify_tls: true
+    # ca_path: /etc/ogar/ca.pem
+    timestamp_field: "@timestamp"
+
+classification:
+  levels: [JAWNE, ZASTRZEZONE]
+  default: JAWNE

@@ -1,0 +1,95 @@
+[project]
+name = "ogar"
+version = "0.1.0"
+description = "OGAR - multi-agent threat hunting, detection engineering and DCO support (air-gapped, read-only by default)"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
+    "sqlalchemy[asyncio]>=2.0.30",
+    "asyncpg>=0.29",
+    "alembic>=1.13",
+    "pydantic>=2.7",
+    "pydantic-settings>=2.3",
+    "pyyaml>=6.0",
+    "httpx>=0.27",
+    "typer>=0.12",
+]
+
+[project.scripts]
+ogar = "ogar.cli.main:app"
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "pytest-asyncio>=0.23",
+    "aiosqlite>=0.20",
+    "ruff>=0.6",
+    "mypy>=1.11",
+    "import-linter>=2.0",
+    "types-pyyaml",
+    "testcontainers[postgres]>=4.8",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ogar"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM", "RUF", "ASYNC", "S"]
+ignore = ["S101", "RUF001", "RUF002", "RUF003"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S", "B011", "E501"]
+"src/ogar/db/alembic/**" = ["E501"]
+"src/ogar/cli/**" = ["B008"]
+"lab/**" = ["E501", "S"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+plugins = ["pydantic.mypy"]
+files = ["src"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+markers = [
+    "integration: needs Docker (Postgres / Elasticsearch); run with -m integration",
+]
+addopts = "-m 'not integration' -q"
+
+[tool.importlinter]
+root_package = "ogar"
+
+[[tool.importlinter.contracts]]
+name = "Elastic-specific code stays inside ogar.backends.elastic"
+type = "forbidden"
+source_modules = [
+    "ogar.api",
+    "ogar.attack",
+    "ogar.audit",
+    "ogar.backends.base",
+    "ogar.backends.memory",
+    "ogar.backends.registry",
+    "ogar.cli",
+    "ogar.config",
+    "ogar.db",
+    "ogar.discovery",
+    "ogar.domain",
+    "ogar.evidence",
+    "ogar.graphs",
+    "ogar.guard",
+    "ogar.ledger",
+    "ogar.services",
+]
+forbidden_modules = ["ogar.backends.elastic"]

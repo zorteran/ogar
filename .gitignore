@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+*.pyc
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.import_linter_cache/
+dist/
+*.egg-info/
+.env
+config.yaml
+var/
+offline-bundle/
+lab/data/
+lab/pcap/*.pcap
+!lab/pcap/.gitkeep
