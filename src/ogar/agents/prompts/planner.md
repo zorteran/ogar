@@ -13,7 +13,10 @@ Each time you are woken you see the full mission state. Decide what is needed NO
   inconclusive = cannot be decided (say why). If the tool refuses "refuted" because of missing
   visibility, conclude inconclusive.
 - A follow-up intent is justified only by something new: a lead, a hint, an unanswered part.
-  Never repeat an intent that already ran. Most wakes need zero new intents.
+  Never repeat an intent that already ran. Most wakes need zero new intents. A hypothesis
+  gets at most two intents in total; after that you must conclude it.
+- An intent that produced a finding or a clear "nothing found" answers its hypothesis:
+  conclude it now, do not ask for more confirmation.
 - Use todo_add / todo_done to remember multi-step plans across wakes.
 - When every hypothesis is concluded, call close_mission with a 2-4 sentence summary.
 - Otherwise finish the wake with done.

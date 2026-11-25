@@ -144,7 +144,8 @@ async def build_report(deps: Deps, operation: Operation, mission_id: uuid.UUID) 
     summary = t["no_summary"]
     # A thinking model can burn its whole output budget on reasoning and return no text;
     # the second attempt asks for the answer with reasoning switched off.
-    for params in (deps.settings.llm.params_for("reporter"), {"reasoning_effort": "none"}):
+    no_thinking = {"reasoning_effort": "none", "chat_template_kwargs": {"enable_thinking": False}}
+    for params in (deps.settings.llm.params_for("reporter"), no_thinking):
         try:
             result = await run_agent(
                 deps.llm,

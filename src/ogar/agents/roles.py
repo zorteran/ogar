@@ -216,6 +216,7 @@ async def run_planner(
                 description=args.description,
                 profile=args.profile,
                 actor=PLANNER,
+                max_per_hypothesis=deps.settings.engine.max_intents_per_hypothesis,
             )
         except HuntError as exc:
             raise ToolError(str(exc)) from exc
