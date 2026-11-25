@@ -1,0 +1,336 @@
+"""The guard pipeline. ``QueryService.run`` is the only sanctioned path to a SIEM backend.
+
+Order is fixed: policy -> scope -> budget -> field pre-check -> dry-run -> execute ->
+evidence -> summary. Every attempt, accepted or not, leaves one ``query_ledger`` row and one
+``audit_log`` row.
+"""
+
+from __future__ import annotations
+
+import difflib
+import hashlib
+import json
+import time
+import uuid
+from datetime import timedelta
+from enum import StrEnum
+
+from pydantic import BaseModel
+from sqlalchemy import func, select
+
+from ogar.audit import log as audit
+from ogar.backends.base import (
+    BackendError,
+    FieldInfo,
+    QueryLanguage,
+    QueryRequest,
+    QueryResult,
+    SiemBackend,
+)
+from ogar.db.models import QueryLedgerRow
+from ogar.db.session import SessionFactory
+from ogar.domain.models import QueryContext, TimeRange
+from ogar.evidence import store as evidence
+from ogar.evidence.summary import ResultSummary, summarize
+from ogar.guard import esql_inspect
+from ogar.guard.policy import PolicyViolation, check_esql_policy
+from ogar.guard.scope import ScopeViolation, check_targets, check_time_range
+
+FIELD_CACHE_TTL_S = 300.0
+RESULT_MEDIA_TYPE = "application/vnd.ogar.query-result+json"
+
+
+class QueryStatus(StrEnum):
+    OK = "ok"
+    REJECTED_POLICY = "rejected_denylist"
+    REJECTED_SCOPE = "rejected_scope"
+    REJECTED_VALIDATION = "rejected_validation"
+    REJECTED_BUDGET = "rejected_budget"
+    ERROR = "error"
+
+
+EXECUTED = (QueryStatus.OK.value, QueryStatus.ERROR.value)
+
+
+_AUDIT_ACTION = {QueryStatus.OK: "query.execute", QueryStatus.ERROR: "query.error"}
+
+
+class QueryOutcome(BaseModel):
+    status: QueryStatus
+    ledger_id: uuid.UUID
+    reason: str | None = None
+    summary: ResultSummary | None = None
+    evidence_ref: str | None = None
+    deep_link: str | None = None
+    duration_ms: int | None = None
+
+    @property
+    def ok(self) -> bool:
+        return self.status is QueryStatus.OK
+
+
+class _Rejected(Exception):
+    def __init__(self, status: QueryStatus, reason: str) -> None:
+        super().__init__(reason)
+        self.status = status
+        self.reason = reason
+
+
+def query_hash(language: QueryLanguage, text: str) -> str:
+    """Program-computed identity of a query: language + whitespace-normalised text."""
+    normalised = " ".join(text.split())
+    return hashlib.sha256(f"{language.value}\n{normalised}".encode()).hexdigest()
+
+
+def serialize_result(result: QueryResult) -> bytes:
+    payload = {
+        "columns": [c.model_dump() for c in result.columns],
+        "rows": result.rows,
+        "truncated": result.truncated,
+    }
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode()
+
+
+class QueryService:
+    def __init__(
+        self,
+        sessions: SessionFactory,
+        backend: SiemBackend,
+        store: evidence.EvidenceStore,
+    ) -> None:
+        self._sessions = sessions
+        self._backend = backend
+        self._store = store
+        self._field_cache: dict[tuple[str, ...], tuple[float, dict[str, FieldInfo]]] = {}
+
+    async def run(
+        self,
+        ctx: QueryContext,
+        *,
+        language: QueryLanguage,
+        text: str,
+        time_range: TimeRange | None = None,
+        target: str | None = None,
+        max_rows: int | None = None,
+    ) -> QueryOutcome:
+        scope = ctx.operation.scope
+        limits = scope.limits
+        window = time_range or TimeRange(start=scope.time_from, end=scope.time_to)
+        try:
+            request = await self._admit(ctx, language, text, window, target, max_rows)
+        except _Rejected as rej:
+            return await self._finish(ctx, language, text, window, target, rej.status, rej.reason)
+
+        started = time.monotonic()
+        try:
+            result = await self._backend.execute(request)
+        except BackendError as exc:
+            took = int((time.monotonic() - started) * 1000)
+            return await self._finish(
+                ctx, language, request.text, window, target, QueryStatus.ERROR, str(exc), took
+            )
+        took = int((time.monotonic() - started) * 1000)
+        return await self._finish(
+            ctx,
+            language,
+            request.text,
+            window,
+            target,
+            QueryStatus.OK,
+            None,
+            took,
+            result=result,
+            summary=summarize(result, limits.sample_size),
+            deep_link=self._backend.deep_link(request),
+        )
+
+    # ------------------------------------------------------------------ admission
+
+    async def _admit(
+        self,
+        ctx: QueryContext,
+        language: QueryLanguage,
+        text: str,
+        window: TimeRange,
+        target: str | None,
+        max_rows: int | None,
+    ) -> QueryRequest:
+        scope = ctx.operation.scope
+        limits = scope.limits
+        caps = await self._backend.capabilities()
+        if language not in caps.languages:
+            raise _Rejected(
+                QueryStatus.REJECTED_VALIDATION,
+                f"backend {caps.backend} does not support {language.value}",
+            )
+
+        referenced: set[str] = set()
+        if language is QueryLanguage.ESQL:
+            if target is not None:
+                raise _Rejected(
+                    QueryStatus.REJECTED_VALIDATION, "ES|QL names its indices in FROM, not target"
+                )
+            try:
+                info = esql_inspect.inspect(text)
+                check_esql_policy(info)
+            except esql_inspect.EsqlSyntaxError as exc:
+                raise _Rejected(QueryStatus.REJECTED_VALIDATION, f"syntax: {exc}") from exc
+            except PolicyViolation as exc:
+                raise _Rejected(QueryStatus.REJECTED_POLICY, str(exc)) from exc
+            targets = info.targets
+            referenced = info.referenced_fields
+        else:
+            targets = [t.strip() for t in (target or "").split(",") if t.strip()]
+
+        try:
+            check_targets(targets, scope)
+            check_time_range(window, scope)
+        except ScopeViolation as exc:
+            raise _Rejected(QueryStatus.REJECTED_SCOPE, str(exc)) from exc
+
+        if window.width > timedelta(days=limits.max_window_days):
+            raise _Rejected(
+                QueryStatus.REJECTED_BUDGET,
+                f"time range wider than {limits.max_window_days} days; narrow it",
+            )
+        await self._check_budget(ctx)
+
+        request = QueryRequest(
+            language=language,
+            text=text,
+            time_range=window,
+            target=",".join(targets) if language is not QueryLanguage.ESQL else None,
+            max_rows=min(max_rows or limits.max_rows, limits.max_rows),
+            timeout_s=limits.timeout_s,
+        )
+
+        unknown: list[str] = []
+        known: dict[str, FieldInfo] = {}
+        if referenced:
+            known = await self._fields([t for t in targets if not t.startswith("-")])
+            unknown = sorted(f for f in referenced if f not in known)
+        hint = self._suggest(unknown, known) if unknown else ""
+        if caps.dry_run:
+            try:
+                verdict = await self._backend.validate(request)
+            except BackendError as exc:
+                raise _Rejected(QueryStatus.ERROR, f"dry-run failed: {exc}") from exc
+            if not verdict.ok:
+                raise _Rejected(
+                    QueryStatus.REJECTED_VALIDATION, f"{verdict.error or 'invalid query'}{hint}"
+                )
+        elif unknown:
+            raise _Rejected(QueryStatus.REJECTED_VALIDATION, f"unknown fields{hint}")
+        return request
+
+    async def _fields(self, targets: list[str]) -> dict[str, FieldInfo]:
+        key = tuple(sorted(targets))
+        cached = self._field_cache.get(key)
+        if cached and time.monotonic() - cached[0] < FIELD_CACHE_TTL_S:
+            return cached[1]
+        try:
+            fields = await self._backend.field_caps(list(key))
+        except BackendError as exc:
+            raise _Rejected(QueryStatus.ERROR, f"field_caps failed: {exc}") from exc
+        self._field_cache[key] = (time.monotonic(), fields)
+        return fields
+
+    @staticmethod
+    def _suggest(unknown: list[str], known: dict[str, FieldInfo]) -> str:
+        parts = []
+        for name in unknown:
+            close = difflib.get_close_matches(name, list(known), n=3, cutoff=0.6)
+            parts.append(f"{name} (did you mean: {', '.join(close)})" if close else name)
+        return " | fields not present in scope: " + "; ".join(parts)
+
+    async def _check_budget(self, ctx: QueryContext) -> None:
+        limits = ctx.operation.scope.limits
+        checks = (
+            (QueryLedgerRow.intent_id, ctx.intent_id, limits.max_queries_per_intent, "intent"),
+            (QueryLedgerRow.mission_id, ctx.mission_id, limits.max_queries_per_mission, "mission"),
+        )
+        async with self._sessions() as session:
+            for column, value, limit, label in checks:
+                if value is None:
+                    continue
+                used = await session.scalar(
+                    select(func.count())
+                    .select_from(QueryLedgerRow)
+                    .where(column == value, QueryLedgerRow.status.in_(EXECUTED))
+                )
+                if (used or 0) >= limit:
+                    raise _Rejected(
+                        QueryStatus.REJECTED_BUDGET,
+                        f"query budget for this {label} is exhausted ({limit})",
+                    )
+
+    # ------------------------------------------------------------------ bookkeeping
+
+    async def _finish(
+        self,
+        ctx: QueryContext,
+        language: QueryLanguage,
+        text: str,
+        window: TimeRange,
+        target: str | None,
+        status: QueryStatus,
+        reason: str | None,
+        duration_ms: int | None = None,
+        *,
+        result: QueryResult | None = None,
+        summary: ResultSummary | None = None,
+        deep_link: str | None = None,
+    ) -> QueryOutcome:
+        caps = await self._backend.capabilities()
+        ledger_id = uuid.uuid4()
+        classification = ctx.operation.classification
+        async with self._sessions() as session, session.begin():
+            evidence_ref = None
+            if result is not None:
+                evidence_ref = await evidence.register(
+                    session,
+                    self._store,
+                    serialize_result(result),
+                    media_type=RESULT_MEDIA_TYPE,
+                    classification=classification,
+                )
+            session.add(
+                QueryLedgerRow(
+                    id=ledger_id,
+                    operation_id=ctx.operation.id,
+                    mission_id=ctx.mission_id,
+                    intent_id=ctx.intent_id,
+                    actor=str(ctx.actor),
+                    backend=caps.backend,
+                    language=language.value,
+                    query_text=text,
+                    query_hash=query_hash(language, text),
+                    time_from=window.start,
+                    time_to=window.end,
+                    target=target,
+                    duration_ms=duration_ms,
+                    hit_count=len(result.rows) if result is not None else None,
+                    status=status.value,
+                    reject_reason=reason,
+                    evidence_ref=evidence_ref,
+                    classification=classification,
+                )
+            )
+            audit.record(
+                session,
+                actor=ctx.actor,
+                action=_AUDIT_ACTION.get(status, "query.blocked"),
+                outcome=status.value,
+                object_ref=f"query_ledger:{ledger_id}",
+                operation_id=ctx.operation.id,
+                detail={"reason": reason} if reason else {},
+            )
+        return QueryOutcome(
+            status=status,
+            ledger_id=ledger_id,
+            reason=reason,
+            summary=summary,
+            evidence_ref=evidence_ref,
+            deep_link=deep_link,
+            duration_ms=duration_ms,
+        )
