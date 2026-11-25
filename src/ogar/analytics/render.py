@@ -1,0 +1,54 @@
+"""Compact, bounded text renderings of results for LLM contexts."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from ogar.evidence.summary import ResultSummary
+from ogar.services.query import QueryOutcome
+
+MAX_SAMPLE_ROWS = 15
+MAX_CELL = 120
+
+
+def short_id(value: Any) -> str:
+    return str(value).replace("-", "")[:8]
+
+
+def _cell(value: Any) -> str:
+    text = str(value)
+    return text if len(text) <= MAX_CELL else text[:MAX_CELL] + "…"
+
+
+def render_cell(value: Any) -> str:
+    return _cell(value)
+
+
+def render_summary(summary: ResultSummary, *, rows: int = MAX_SAMPLE_ROWS) -> str:
+    lines = [f"rows: {summary.row_count}{' (TRUNCATED at row cap)' if summary.truncated else ''}"]
+    if summary.row_count == 0:
+        return lines[0]
+    if summary.row_count > rows:
+        lines.append("column profile (name: distinct values, top value x count):")
+        for col in summary.columns[:20]:
+            top = ", ".join(f"{_cell(v)} x{n}" for v, n in col.top[:3])
+            lines.append(f"  {col.name}: {col.cardinality} distinct; {top}")
+    if summary.time_histogram:
+        first, last = summary.time_histogram[0].start, summary.time_histogram[-1].start
+        lines.append(f"time span: {first.isoformat()} .. {last.isoformat()}")
+    lines.append(f"first {min(rows, len(summary.samples))} rows:")
+    for sample in summary.samples[:rows]:
+        lines.append(
+            "  " + " | ".join(f"{k}={_cell(v)}" for k, v in sample.items() if v is not None)
+        )
+    if summary.row_count > rows:
+        lines.append(f"  … {summary.row_count - rows} more rows not shown (stored as evidence)")
+    return "\n".join(lines)
+
+
+def render_outcome(outcome: QueryOutcome) -> str:
+    """What a worker sees after a query: status, ledger id and a bounded summary."""
+    head = f"ledger_id: {short_id(outcome.ledger_id)} | status: {outcome.status.value}"
+    if not outcome.ok or outcome.summary is None:
+        return f"{head}\nREJECTED: {outcome.reason}"
+    return f"{head}\n{render_summary(outcome.summary)}"

@@ -14,6 +14,7 @@ import time
 import uuid
 from datetime import timedelta
 from enum import StrEnum
+from typing import Any
 
 from pydantic import BaseModel
 from sqlalchemy import func, select
@@ -21,6 +22,7 @@ from sqlalchemy import func, select
 from ogar.audit import log as audit
 from ogar.backends.base import (
     BackendError,
+    Capabilities,
     FieldInfo,
     QueryLanguage,
     QueryRequest,
@@ -112,12 +114,14 @@ class QueryService:
         time_range: TimeRange | None = None,
         target: str | None = None,
         max_rows: int | None = None,
+        analytic: bool = False,
     ) -> QueryOutcome:
+        """Run one query. ``analytic=True`` raises the row cap for deterministic primitives."""
         scope = ctx.operation.scope
         limits = scope.limits
         window = time_range or TimeRange(start=scope.time_from, end=scope.time_to)
         try:
-            request = await self._admit(ctx, language, text, window, target, max_rows)
+            request = await self._admit(ctx, language, text, window, target, max_rows, analytic)
         except _Rejected as rej:
             return await self._finish(ctx, language, text, window, target, rej.status, rej.reason)
 
@@ -154,6 +158,7 @@ class QueryService:
         window: TimeRange,
         target: str | None,
         max_rows: int | None,
+        analytic: bool = False,
     ) -> QueryRequest:
         scope = ctx.operation.scope
         limits = scope.limits
@@ -195,12 +200,13 @@ class QueryService:
             )
         await self._check_budget(ctx)
 
+        cap = limits.max_rows_analytics if analytic else limits.max_rows
         request = QueryRequest(
             language=language,
             text=text,
             time_range=window,
             target=",".join(targets) if language is not QueryLanguage.ESQL else None,
-            max_rows=min(max_rows or limits.max_rows, limits.max_rows),
+            max_rows=min(max_rows or cap, cap),
             timeout_s=limits.timeout_s,
         )
 
@@ -334,3 +340,17 @@ class QueryService:
             deep_link=deep_link,
             duration_ms=duration_ms,
         )
+
+    def load_rows(self, evidence_ref: str) -> tuple[list[str], list[list[Any]]]:
+        """Raw rows of a stored result, for deterministic analytics only (never for prompts)."""
+        payload = json.loads(self._store.get(evidence_ref))
+        return [c["name"] for c in payload["columns"]], payload["rows"]
+
+    async def known_fields(self, targets: list[str]) -> dict[str, FieldInfo]:
+        return await self._fields(targets)
+
+    async def backend_capabilities(self) -> Capabilities:
+        return await self._backend.capabilities()
+
+    def deep_link_for(self, request: QueryRequest) -> str | None:
+        return self._backend.deep_link(request)
