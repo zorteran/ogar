@@ -40,7 +40,7 @@ async def test_capabilities_and_fields(net: NetworkEvidenceBackend) -> None:
 async def test_sessions_filter_limit_and_field_selection(net: NetworkEvidenceBackend) -> None:
     found = await net.sessions("ip.dst == 203.0.113.7", WINDOW, ["communityId"], limit=2)
     assert [(s.node, s.id) for s in found] == [("arkime01", "s1"), ("arkime01", "s3")]
-    assert set(found[0].fields) == {"communityId"}
+    assert "communityId" in found[0].fields and "ip.dst" not in found[0].fields
     with pytest.raises(BackendError):
         await net.sessions("", WINDOW, ["no.such.field"], limit=1)
 

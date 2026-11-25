@@ -136,3 +136,30 @@ def service(
     sessions: SessionFactory, backend: MemorySiemBackend, evidence_store: FilesystemEvidenceStore
 ) -> QueryService:
     return QueryService(sessions, backend, evidence_store)
+
+
+@pytest.fixture
+async def deps(sessions: SessionFactory, operation: Operation, tmp_path: Path) -> Any:
+    """Agent dependencies on the memory backend with discovery and the mini ATT&CK bundle."""
+    from ogar.agents.deps import Deps
+    from ogar.attack.stix_loader import load_bundle
+    from ogar.config import Settings
+    from ogar.discovery.job import run_discovery
+    from ogar.domain.models import SYSTEM
+    from ogar.hunt.service import HuntService
+    from ogar.llm.client import ScriptedLLM
+    from tests.helpers import BUNDLE, beacon_docs
+
+    indices = sample_indices()
+    indices["logs-zeek.connection-default"] += beacon_docs()
+    backend = MemorySiemBackend(indices)
+    async with sessions() as session, session.begin():
+        await load_bundle(session, BUNDLE, classification="JAWNE", actor=SYSTEM)
+    await run_discovery(sessions, backend, operation, actor=SYSTEM)
+    return Deps(
+        settings=Settings(language="en"),
+        sessions=sessions,
+        llm=ScriptedLLM([]),
+        hunt=HuntService(sessions),
+        query=QueryService(sessions, backend, FilesystemEvidenceStore(tmp_path / "ev")),
+    )

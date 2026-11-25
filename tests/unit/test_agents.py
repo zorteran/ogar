@@ -1,0 +1,343 @@
+"""Agents on a scripted LLM: loop mechanics, hunt-graph rules, and a whole mission."""
+
+from __future__ import annotations
+
+import json
+import uuid
+from datetime import timedelta
+from typing import Any
+
+import pytest
+from pydantic import BaseModel
+from sqlalchemy import select
+
+from ogar.agents import roles
+from ogar.agents.deps import Deps
+from ogar.agents.engine import run_mission
+from ogar.agents.loop import ELIDED, Tool, ToolError, run_agent
+from ogar.agents.reporter import build_report
+from ogar.analytics import primitives
+from ogar.db.models import AgentStepRow, MissionEventRow, QueryLedgerRow
+from ogar.domain.models import Operation
+from ogar.graphs import store
+from ogar.graphs.kinds import Graph, Sensor, Traffic
+from ogar.hunt.service import HuntError, sensor_sees, short
+from ogar.llm.client import LLMResponse, ScriptedLLM, ToolCall, call
+from tests.conftest import ANALYST, T0
+from tests.helpers import C2, scripted_team
+
+# ------------------------------------------------------------------ loop
+
+
+class AddArgs(BaseModel):
+    a: int
+    b: int
+
+
+async def test_loop_feeds_validation_errors_back_and_stops_on_terminal_tool() -> None:
+    seen: list[int] = []
+
+    async def add(args: AddArgs) -> str:
+        if args.a < 0:
+            raise ToolError("a must not be negative")
+        seen.append(args.a + args.b)
+        return str(args.a + args.b)
+
+    llm = ScriptedLLM(
+        [
+            LLMResponse(tool_calls=[ToolCall(id="1", name="add", arguments='{"a": "x"}')]),
+            LLMResponse(tool_calls=[ToolCall(id="2", name="add", arguments="not json")]),
+            call("nope"),
+            call("add", a=-1, b=1),
+            LLMResponse(content="thinking out loud"),
+            call("add", a=2, b=3),
+        ]
+    )
+    result = await run_agent(
+        llm,
+        model="m",
+        system="s",
+        user="u",
+        tools=[Tool("add", "add", AddArgs, add, terminal=True)],
+    )
+    assert seen == [5] and result.terminal_tool == "add" and result.stop_reason == "terminal"
+    assert result.invalid_tool_calls == 4
+    tool_texts = [s.text for s in result.steps if s.kind == "tool"]
+    assert "invalid arguments" in tool_texts[0] and "b:" in tool_texts[0]
+    assert "not valid JSON" in tool_texts[1]
+    assert "unknown tool" in tool_texts[2] and "a must not be negative" in tool_texts[3]
+    # the nudge after a text-only reply
+    assert llm.calls[-1][1][-1]["content"].startswith("Reply with a tool call")
+    assert result.prompt_tokens == 300
+
+
+async def test_loop_respects_step_limit_and_context_budget() -> None:
+    async def big(args: AddArgs) -> str:
+        return "x" * 4000
+
+    llm = ScriptedLLM(lambda messages, tools: call("big", a=1, b=1))
+    result = await run_agent(
+        llm,
+        model="m",
+        system="s",
+        user="u",
+        tools=[Tool("big", "big", AddArgs, big)],
+        max_steps=8,
+        context_budget=3000,
+    )
+    assert result.stop_reason == "max_steps" and len(llm.calls) == 8
+    last_messages = llm.calls[-1][1]
+    tool_msgs = [m for m in last_messages if m["role"] == "tool"]
+    assert tool_msgs[0]["content"] == ELIDED and tool_msgs[-1]["content"].startswith("xxx")
+
+
+def test_tool_schema_is_plain_json_schema() -> None:
+    schema = Tool("add", "adds", AddArgs, None).schema()  # type: ignore[arg-type]
+    assert schema["function"]["parameters"]["required"] == ["a", "b"]
+    assert "title" not in schema["function"]["parameters"]
+
+
+# ------------------------------------------------------------------ primitives
+
+
+def test_beacon_stats_ranks_regular_traffic_first() -> None:
+    import random
+
+    rng = random.Random(1)
+    events: list[tuple[Any, str, str, int | None]] = [
+        ((T0 + timedelta(seconds=60 * i + rng.uniform(-2, 2))).isoformat(), "10.0.0.1", C2, 443)
+        for i in range(40)
+    ]
+    events += [
+        (
+            (T0 + timedelta(seconds=rng.uniform(0, 3600))).isoformat(),
+            "10.0.0.1",
+            "198.51.100.1",
+            443,
+        )
+        for _ in range(40)
+    ]
+    events += [
+        ((T0 + timedelta(seconds=i)).isoformat(), "10.0.0.2", "198.51.100.2", 80) for i in range(3)
+    ]
+    found = primitives.beacon_stats(events)
+    assert [c.destination for c in found] == [C2, "198.51.100.1"]
+    assert found[0].score > 0.9 and 58 < found[0].median_interval_s < 62
+    assert found[1].score < 0.5
+
+
+def test_dns_stats_flags_tunnelling_like_domains() -> None:
+    import random
+
+    rng = random.Random(2)
+    names: list[tuple[str, int, str | None]] = [
+        (
+            "".join(rng.choices("abcdefghijklmnopqrstuvwxyz0123456789", k=48)) + ".t.evil.test",
+            1,
+            None,
+        )
+        for _ in range(100)
+    ]
+    names += [(f"www{i % 5}.example.test", 20, "example.test") for i in range(5)]
+    found = primitives.dns_stats(names)
+    assert found[0].domain == "evil.test" and found[0].unique_names == 100
+    assert found[0].score > 0.8 > found[1].score
+    assert found[0].max_label_len == 48 and found[0].avg_entropy > 4
+
+
+def test_sensor_visibility_is_a_model_not_an_assumption() -> None:
+    ns = Traffic(direction="north-south")
+    assert not sensor_sees(Sensor(name="s"), ns)  # unknown never sees
+    assert sensor_sees(Sensor(name="s", direction="north-south"), ns)
+    assert sensor_sees(Sensor(name="s", direction="both"), Traffic(direction="east-west"))
+    assert not sensor_sees(
+        Sensor(name="s", direction="north-south"), Traffic(direction="east-west")
+    )
+    tls = Traffic(direction="any", needs_decryption=True)
+    assert not sensor_sees(Sensor(name="s", direction="both", tls_visibility="metadata"), tls)
+    assert sensor_sees(Sensor(name="s", direction="both", tls_visibility="decrypted"), tls)
+
+
+# ------------------------------------------------------------------ fixtures
+
+
+async def _mission(deps: Deps, operation: Operation) -> uuid.UUID:
+    mission = await deps.hunt.create_mission(
+        operation, title="C2 beaconing", input_text="Look for C2 beaconing", actor=ANALYST
+    )
+    return mission.id
+
+
+# ------------------------------------------------------------------ hunt-graph rules
+
+
+async def test_hypothesis_validation_and_missing_telemetry(
+    deps: Deps, operation: Operation
+) -> None:
+    mission_id = await _mission(deps, operation)
+    hunt = deps.hunt
+    with pytest.raises(HuntError, match="T9999"):
+        await hunt.add_hypothesis(
+            mission_id, statement="x", technique_ids=["T9999"], data_sources=["zeek.connection"],
+            actor=ANALYST,
+        )  # fmt: skip
+    with pytest.raises(HuntError, match=r"zeek\.smb.*Available: .*zeek\.connection"):
+        await hunt.add_hypothesis(
+            mission_id, statement="x", technique_ids=[], data_sources=["zeek.smb"], actor=ANALYST
+        )
+    node_id, note = await hunt.add_hypothesis(
+        mission_id,
+        statement="If SMB lateral movement happens we will see it in zeek.smb",
+        technique_ids=["T1059.001"],
+        data_sources=[],
+        missing_telemetry="zeek.smb (east-west SMB)",
+        actor=ANALYST,
+    )
+    assert "INCONCLUSIVE" in note
+    snap = await hunt.snapshot(mission_id)
+    (hyp,) = snap.of("hypothesis")
+    (gap,) = snap.of("gap")
+    assert hyp.props["status"] == "inconclusive" and gap.props["missing"] == "data_source"
+    assert (gap.id, node_id, "derived_from") in snap.edges
+    async with deps.sessions() as session:
+        anchors = await store.anchors_of(session, [node_id])
+    assert [a.kind for a in anchors] == ["technique"]
+
+
+async def test_evidence_chain_and_visibility_rules(deps: Deps, operation: Operation) -> None:
+    mission_id = await _mission(deps, operation)
+    hunt = deps.hunt
+    hyp_id, _ = await hunt.add_hypothesis(
+        mission_id,
+        statement="If C2 beacons, zeek.connection shows regular connections",
+        technique_ids=[],
+        data_sources=["zeek.connection"],
+        traffic=Traffic(direction="north-south"),
+        actor=ANALYST,
+    )
+    intent_id = await hunt.add_intent(
+        mission_id,
+        hypothesis_ref=short(hyp_id),
+        description="check",
+        profile="network",
+        actor=ANALYST,
+    )
+    claimed = await hunt.claim_intent(mission_id)
+    assert claimed is not None and claimed[0] == intent_id
+    assert await hunt.claim_intent(mission_id) is None  # one worker per intent
+
+    ctx = roles.WorkerContext(deps, operation, mission_id, intent_id)
+    rejected = await ctx.esql("FROM secret-hr | LIMIT 1")
+    good = await ctx.esql("FROM logs-zeek* | STATS n = COUNT(*)")
+    with pytest.raises(HuntError, match="did not succeed"):
+        await hunt.record_observation(
+            mission_id, intent_id=intent_id, text="x", ledger_ref=short(rejected.ledger_id),
+            stance="supports", actor=ANALYST,
+        )  # fmt: skip
+    with pytest.raises(HuntError, match="not a query of this mission"):
+        await hunt.record_observation(
+            mission_id, intent_id=intent_id, text="x", ledger_ref="deadbeef", stance="supports",
+            actor=ANALYST,
+        )  # fmt: skip
+    with pytest.raises(HuntError, match="at least one observation"):
+        await hunt.record_finding(
+            mission_id, title="t", description="d", severity="high", technique_ids=[],
+            observation_refs=[], entities=[], actor=ANALYST,
+        )  # fmt: skip
+    with pytest.raises(HuntError, match="still pending or running"):
+        await hunt.conclude_hypothesis(mission_id, short(hyp_id), "inconclusive", "r", ANALYST)
+
+    obs_id = await hunt.record_observation(
+        mission_id, intent_id=intent_id, text="nothing regular", ledger_ref=short(good.ledger_id),
+        stance="refutes", actor=ANALYST,
+    )  # fmt: skip
+    await hunt.finish_intent(mission_id, intent_id, "looked, nothing", failed=False, actor=ANALYST)
+    with pytest.raises(HuntError, match="cannot conclude supported"):
+        await hunt.conclude_hypothesis(mission_id, short(hyp_id), "supported", "r", ANALYST)
+    # the sensor's direction is unknown -> absence of evidence proves nothing
+    with pytest.raises(HuntError, match="no sensor is known to see"):
+        await hunt.conclude_hypothesis(
+            mission_id, short(hyp_id), "refuted", "nothing found", ANALYST
+        )
+    with pytest.raises(HuntError, match="still open"):
+        await hunt.close_mission(mission_id, "s", ANALYST)
+    msg = await hunt.conclude_hypothesis(
+        mission_id, short(hyp_id), "inconclusive", "no view", ANALYST
+    )
+    assert "gap was recorded" in msg
+    snap = await hunt.snapshot(mission_id)
+    assert [g.props["missing"] for g in snap.of("gap")] == ["sensor_visibility"]
+    assert (obs_id, hyp_id, "refutes") in snap.edges
+
+    # once an analyst states what the probe sees, the same evidence is enough to refute
+    async with deps.sessions() as session, session.begin():
+        await store.upsert_node(
+            session, graph=Graph.ENV, scope=str(operation.id), kind="sensor",
+            props=Sensor(name="sonda-dmz", sensor_kind="zeek", direction="north-south"),
+            classification="JAWNE", actor=ANALYST,
+        )  # fmt: skip
+    assert "refuted" in await hunt.conclude_hypothesis(
+        mission_id, short(hyp_id), "refuted", "looked, nothing", ANALYST
+    )
+    await hunt.close_mission(mission_id, "done", ANALYST)
+
+
+# ------------------------------------------------------------------ whole mission
+
+
+async def test_mission_end_to_end_on_mock_llm(deps: Deps, operation: Operation) -> None:
+    deps.llm = scripted_team()
+    deps.settings.engine.planner_debounce_s = 0.0
+    mission_id = await _mission(deps, operation)
+    intake = await roles.run_intake(deps, operation, mission_id)
+    assert intake.terminal_tool == "done"
+    run = await run_mission(deps, operation, mission_id)
+    assert run.intents_run == 1 and not run.forced_close and not run.errors
+
+    snap = await deps.hunt.snapshot(mission_id)
+    assert snap.mission.status == "closed"
+    statuses = sorted(h.props["status"] for h in snap.of("hypothesis"))
+    assert statuses == ["inconclusive", "supported"]
+    (finding,) = snap.of("finding")
+    (obs,) = snap.of("observation")
+    assert finding.props["observation_ids"] == [str(obs.id)]
+    assert [g.props["subject"] for g in snap.of("gap")] == ["zeek.smb"]
+
+    async with deps.sessions() as session:
+        ledger = (await session.execute(select(QueryLedgerRow))).scalars().all()
+        mine = [r for r in ledger if r.mission_id == mission_id]
+        assert len(mine) == 1 and mine[0].intent_id is not None
+        assert str(mine[0].id) == obs.props["ledger_id"]
+        assert mine[0].evidence_ref == obs.props["evidence_ref"]
+        steps = (await session.execute(select(AgentStepRow))).scalars().all()
+        assert {s.role for s in steps} == {"intake", "planner", "worker"}
+        kinds = [e.kind for e in (await session.execute(select(MissionEventRow))).scalars()]
+    assert kinds[0] == "mission.created" and kinds[-1] == "mission.closed"
+    assert "finding.recorded" in kinds and "gap.recorded" in kinds
+
+    report = await build_report(deps, operation, mission_id)
+    assert "## 1. Prepare" in report and "## 4. Knowledge" in report
+    assert "Summary: beaconing" in report and "SUPPORTED" in report and "INCONCLUSIVE" in report
+    assert obs.props["evidence_ref"] in report and "zeek.smb" in report
+    assert (await deps.hunt.get_mission(mission_id)).report_md == report
+
+
+async def test_worker_sees_summaries_not_raw_rows(deps: Deps, operation: Operation) -> None:
+    deps.llm = scripted_team()
+    deps.settings.engine.planner_debounce_s = 0.0
+    mission_id = await _mission(deps, operation)
+    await roles.run_intake(deps, operation, mission_id)
+    await run_mission(deps, operation, mission_id)
+    llm = deps.llm
+    assert isinstance(llm, ScriptedLLM)
+    worker_calls = [
+        c for c in llm.calls if c[1][0]["content"].startswith("You are a threat-hunting")
+    ]
+    biggest = max(len(json.dumps(c[1])) for c in worker_calls)
+    assert biggest < 12_000
+    assert "OUTPUT LANGUAGE" in worker_calls[0][1][0]["content"]
+    assert "tiny ES|QL subset" in worker_calls[0][1][0]["content"]  # backend fragment by capability
+    tool_names = [t["function"]["name"] for t in worker_calls[0][2]]
+    assert (
+        "beacon_stats" in tool_names and "process_tree" not in tool_names and len(tool_names) <= 14
+    )

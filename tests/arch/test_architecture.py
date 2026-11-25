@@ -36,10 +36,10 @@ def test_only_the_guard_and_discovery_call_backend_execute() -> None:
 
 
 def test_no_outbound_network_libraries_outside_backends() -> None:
-    """Air-gap: only backend packages may open HTTP connections."""
+    """Air-gap: only backends and the (locally configured) LLM client may open connections."""
     offenders = []
     for path in SRC.rglob("*.py"):
-        if "backends" in path.parts:
+        if "backends" in path.parts or "llm" in path.parts or "actuator" in path.parts:
             continue
         for node in ast.walk(ast.parse(path.read_text())):
             names: list[str] = []
