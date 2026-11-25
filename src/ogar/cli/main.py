@@ -37,10 +37,14 @@ from ogar.dco import reports as dco_reports
 from ogar.dco.baseline import anomaly_mission_input, compute_baseline
 from ogar.dco.baseline import diff as baseline_diff_fn
 from ogar.dco.terrain import TerrainError, import_terrain
+from ogar.detection import review as detection_review
 from ogar.detection.engineer import DetectionError, engineer_detection
 from ogar.detection.publish import PublishError, export_files, find_candidate, request_publication
 from ogar.discovery.job import run_discovery
 from ogar.domain.models import Actor, Operation, QueryContext, Scope, TimeRange
+from ogar.emulation.atomics import load_tests
+from ogar.emulation.service import EmulationError, request_emulation
+from ogar.emulation.service import verify as verify_emulation
 from ogar.evals.golden import load_golden, render_table, run_golden, write_results
 from ogar.evidence.store import FilesystemEvidenceStore
 from ogar.graphs import store as graph_store
@@ -71,6 +75,7 @@ report_app = typer.Typer(
     no_args_is_help=True, help="Operation reports (SITREP, final, handover, AAR)"
 )
 terrain_app = typer.Typer(no_args_is_help=True, help="Segments and key terrain")
+emulation_app = typer.Typer(no_args_is_help=True, help="Adversary emulation (lab allowlist only)")
 app.add_typer(db_app, name="db")
 app.add_typer(op_app, name="operation")
 app.add_typer(attack_app, name="attack")
@@ -84,6 +89,7 @@ app.add_typer(coverage_app, name="coverage")
 app.add_typer(baseline_app, name="baseline")
 app.add_typer(report_app, name="report")
 app.add_typer(terrain_app, name="terrain")
+app.add_typer(emulation_app, name="emulation")
 
 ConfigOpt = Annotated[Path | None, typer.Option("--config", help="Path to config.yaml")]
 OperationOpt = Annotated[str, typer.Option("--operation", "-o", help="Operation name or id")]
@@ -1171,6 +1177,163 @@ def report_aar(
     config: ConfigOpt = None,
 ) -> None:
     _report(operation, config, "aar", out)
+
+
+@emulation_app.command("tests")
+def emulation_tests(
+    technique: Annotated[str | None, typer.Option("--technique")] = None, config: ConfigOpt = None
+) -> None:
+    """Available emulation tests (built-in lab set + offline Atomic Red Team) and allowed hosts."""
+    settings = load_settings(config)
+    hosts = ", ".join(
+        f"{h.name} ({h.runner}:{h.target}, {h.platform})" for h in settings.emulation.hosts
+    )
+    typer.echo(f"allowed hosts: {hosts or 'NONE - emulation is disabled'}")
+    for test in load_tests(settings.emulation.atomics_path):
+        if technique and test.technique_id.upper() != technique.upper():
+            continue
+        typer.echo(
+            f"{test.guid[:8]}  {test.technique_id:10} {','.join(test.platforms):14} {test.name}"
+        )
+
+
+@emulation_app.command("request")
+def emulation_request(
+    operation: OperationOpt,
+    mission: MissionOpt,
+    candidate: str,
+    test: Annotated[str, typer.Option("--test", help="Test guid prefix or technique id")],
+    host: Annotated[str, typer.Option("--host", help="Host name from emulation.hosts")],
+    arg: Annotated[list[str] | None, typer.Option("--arg", help="name=value test argument")] = None,
+    config: ConfigOpt = None,
+) -> None:
+    """Request an emulation test for a detection candidate (runs only after approval)."""
+    settings = load_settings(config)
+    arguments = dict(a.split("=", 1) for a in arg or [] if "=" in a)
+
+    async def go() -> None:
+        async with runtime(settings) as deps:
+            async with deps.sessions() as session:
+                op = await operations.get_operation(session, operation)
+            try:
+                row = await request_emulation(
+                    deps, op, uuid.UUID(mission), candidate, test_ref=test, host_name=host,
+                    arguments=arguments, actor=_actor(),
+                )  # fmt: skip
+            except (EmulationError, ActionError) as exc:
+                raise _fail(str(exc)) from exc
+            typer.echo(f"requested {row.id} (pending approval): {row.summary}")
+            typer.echo(f"  command: {row.params['command']}")
+
+    _run(go)
+
+
+@emulation_app.command("verify")
+def emulation_verify(operation: OperationOpt, action_id: str, config: ConfigOpt = None) -> None:
+    """After an approved emulation ran: did the detection fire? Prints detected / missed."""
+    settings = load_settings(config)
+
+    async def go() -> None:
+        async with runtime(settings) as deps:
+            async with deps.sessions() as session:
+                op = await operations.get_operation(session, operation)
+            assert deps.actuator is not None
+            row = next((a for a in await deps.actuator.list(op.id) if str(a.id) == action_id), None)
+            if row is None or row.kind != "emulation.run":
+                raise _fail("emulation action not found")
+            result = await verify_emulation(deps, op, row)
+            typer.echo(
+                f"{result.verdict.upper()}: {result.test_name} on {result.host} "
+                f"-> {result.hits} hit(s) (ledger {result.ledger_id})"
+                + (f" | {result.note}" if result.note else "")
+            )
+
+    _run(go)
+
+
+@detection_app.command("stage")
+def detection_stage(
+    mission: MissionOpt, candidate: str, stage: str, config: ConfigOpt = None
+) -> None:
+    """Set the lifecycle stage: requirements | build | tuning | runbook | production."""
+    settings = load_settings(config)
+    if stage not in detection_review.STAGES:
+        raise _fail(f"stage must be one of {', '.join(detection_review.STAGES)}")
+
+    async def go() -> None:
+        async with runtime(settings) as deps:
+            try:
+                node = await find_candidate(deps, uuid.UUID(mission), candidate)
+            except PublishError as exc:
+                raise _fail(str(exc)) from exc
+            props = await detection_review.set_stage(deps, node, stage)  # type: ignore[arg-type]
+            typer.echo(f"{candidate}: stage {props.stage}")
+
+    _run(go)
+
+
+@detection_app.command("feedback")
+def detection_feedback(
+    operation: OperationOpt,
+    mission: MissionOpt,
+    candidate: str,
+    verdict: Annotated[str, typer.Option("--verdict", help="tp | fp")],
+    count: Annotated[int, typer.Option("--count")] = 1,
+    comment: Annotated[str | None, typer.Option("--comment")] = None,
+    config: ConfigOpt = None,
+) -> None:
+    """Record analyst feedback on a detection's alerts (true / false positives)."""
+    settings = load_settings(config)
+    if verdict not in ("tp", "fp"):
+        raise _fail("verdict must be tp or fp")
+
+    async def go() -> None:
+        async with runtime(settings) as deps:
+            async with deps.sessions() as session:
+                op = await operations.get_operation(session, operation)
+            try:
+                node = await find_candidate(deps, uuid.UUID(mission), candidate)
+            except PublishError as exc:
+                raise _fail(str(exc)) from exc
+            await detection_review.add_feedback(
+                deps, op, node, verdict="true_positive" if verdict == "tp" else "false_positive",
+                count=count, comment=comment, actor=_actor(),
+            )  # fmt: skip
+            typer.echo("feedback recorded")
+
+    _run(go)
+
+
+@detection_app.command("review")
+def detection_review_cmd(
+    operation: OperationOpt,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+    config: ConfigOpt = None,
+) -> None:
+    """Detection Review: per-rule metrics and maturity indicators."""
+    settings = load_settings(config)
+
+    async def go() -> None:
+        async with runtime(settings) as deps:
+            async with deps.sessions() as session:
+                op = await operations.get_operation(session, operation)
+            summary = await detection_review.review(deps, op)
+        if as_json:
+            _echo_json(summary.model_dump())
+            return
+        typer.echo(
+            f"{'id':8} {'kind':8} {'stage':12} {'valid':5} {'emul':8} {'repo':8} {'bt hits':>7} {'bt fp':>6} {'alerts':>6} {'tp/fp':>7} {'h→rule':>7}  title"
+        )
+        for r in summary.rules:
+            typer.echo(
+                f"{r.candidate:8} {r.kind:8} {r.stage:12} {'yes' if r.validated else 'no':5} {r.emulation:8} "
+                f"{r.published:8} {r.backtest_hits:>7} {r.backtest_fp_ratio:>6} "
+                f"{r.alerts if r.alerts is not None else '-':>6} {f'{r.true_positives}/{r.false_positives}':>7} "
+                f"{r.hours_hypothesis_to_candidate if r.hours_hypothesis_to_candidate is not None else '-':>7}  {r.title}"
+            )
+        _echo_json(summary.indicators)
+
+    _run(go)
 
 
 @sensor_app.command("set")

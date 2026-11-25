@@ -63,6 +63,8 @@ ignore = ["S101", "RUF001", "RUF002", "RUF003"]
 "src/ogar/coverage/*.py" = ["E501"]
 "src/ogar/cti/*.py" = ["E501"]
 "src/ogar/dco/*.py" = ["E501", "ASYNC230", "ASYNC240"]
+"src/ogar/emulation/*.py" = ["E501"]
+"src/ogar/services/*.py" = ["E501"]
 "src/ogar/actuator/*.py" = ["E501", "ASYNC230", "ASYNC240", "S607"]
 "src/ogar/backends/elastic/actuator.py" = ["E501"]
 
@@ -106,6 +108,7 @@ source_modules = [
     "ogar.detection",
     "ogar.discovery",
     "ogar.domain",
+    "ogar.emulation",
     "ogar.evals",
     "ogar.evidence",
     "ogar.graphs",

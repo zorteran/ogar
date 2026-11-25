@@ -1,0 +1,42 @@
+# Built-in lab emulation tests, in Atomic Red Team's test format. They generate the BEHAVIOUR on
+# the wire or in process telemetry and nothing else: no payloads, no persistence, no real C2.
+# Run only on hosts from emulation.hosts (the lab allowlist), only after approval.
+- attack_technique: T1071.001
+  display_name: "Application Layer Protocol: Web Protocols"
+  atomic_tests:
+    - name: Periodic HTTP check-in (beacon) to a lab endpoint
+      auto_generated_guid: 0a000001-0000-4000-8000-000000000001
+      supported_platforms: [linux]
+      input_arguments:
+        c2_url: {type: url, default: "http://203.0.113.7/api/v1/checkin"}
+        count: {type: integer, default: "12"}
+        interval: {type: integer, default: "5"}
+      executor:
+        name: sh
+        command: |
+          for i in $(seq 1 #{count}); do curl -s -m 3 -o /dev/null "#{c2_url}?id=$i" || true; sleep #{interval}; done
+- attack_technique: T1071.004
+  display_name: "Application Layer Protocol: DNS"
+  atomic_tests:
+    - name: DNS queries with long random labels (tunnelling-like)
+      auto_generated_guid: 0a000002-0000-4000-8000-000000000002
+      supported_platforms: [linux]
+      input_arguments:
+        domain: {type: string, default: "t.example-tunnel.test"}
+        count: {type: integer, default: "40"}
+      executor:
+        name: sh
+        command: |
+          for i in $(seq 1 #{count}); do l=$(head -c 30 /dev/urandom | od -An -tx1 | tr -d ' \n' | cut -c1-48); nslookup "$l.#{domain}" >/dev/null 2>&1 || true; done
+- attack_technique: T1059.004
+  display_name: "Command and Scripting Interpreter: Unix Shell"
+  atomic_tests:
+    - name: Base64-encoded command piped to a shell
+      auto_generated_guid: 0a000003-0000-4000-8000-000000000003
+      supported_platforms: [linux]
+      input_arguments:
+        encoded: {type: string, default: "aWQ7IHVuYW1lIC1h"}
+      executor:
+        name: sh
+        command: |
+          echo #{encoded} | base64 -d | sh

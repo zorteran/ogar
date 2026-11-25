@@ -12,6 +12,7 @@ from ogar.agents.deps import Deps
 from ogar.backends.registry import create_network_backend, create_siem_backend
 from ogar.config import Settings
 from ogar.db.session import make_engine, make_session_factory
+from ogar.emulation import service as emulation
 from ogar.evidence.store import FilesystemEvidenceStore
 from ogar.hunt.events import EventBus
 from ogar.hunt.service import HuntService
@@ -35,6 +36,7 @@ async def runtime(settings: Settings, llm: LLMClient | None = None) -> AsyncIter
     actuator.register(detection_actions.GITLAB_MR, detection_actions.gitlab_merge_request)
     actuator.register(detection_actions.GITLAB_ISSUE, detection_actions.gitlab_issue)
     actuator.register(detection_actions.KIBANA_RULE, detection_actions.kibana_rule_create)
+    actuator.register(emulation.EMULATION_RUN, emulation.execute)
     try:
         yield Deps(
             settings=settings,

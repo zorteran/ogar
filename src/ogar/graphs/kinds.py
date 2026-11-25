@@ -332,9 +332,46 @@ class DetectionCandidate(Props):
     kind: Literal["elastic", "suricata", "sigma"]
     technique_ids: list[str] = Field(default_factory=list)
     status: str = "draft"
+    #: detection lifecycle: requirements -> build -> tuning -> runbook -> production
+    stage: Literal["requirements", "build", "tuning", "runbook", "production"] = "build"
+    stage_history: dict[str, str] = Field(default_factory=dict)  # stage -> ISO timestamp
     artifact_refs: dict[str, str] = Field(default_factory=dict)  # name -> evidence sha256
     validation: dict[str, Any] = Field(default_factory=dict)
     backtest: dict[str, Any] = Field(default_factory=dict)
+
+    def dedup_key(self) -> str:
+        return self.uid
+
+
+class EmulationResult(Props):
+    """Outcome of one emulation test against one detection: detected or missed."""
+
+    uid: str
+    candidate_id: str
+    action_id: str
+    test_name: str
+    technique_id: str | None = None
+    host: str
+    started_at: str
+    finished_at: str
+    verdict: Literal["detected", "missed", "not_run"]
+    hits: int = 0
+    ledger_id: str | None = None
+    note: str | None = None
+
+    def dedup_key(self) -> str:
+        return self.uid
+
+
+class DetectionFeedback(Props):
+    """Analyst verdict on alerts of a detection (feeds the false-positive rate)."""
+
+    uid: str
+    candidate_id: str
+    verdict: Literal["true_positive", "false_positive"]
+    count: int = 1
+    comment: str | None = None
+    author: str
 
     def dedup_key(self) -> str:
         return self.uid
@@ -370,6 +407,8 @@ NODE_KINDS: dict[Graph, dict[str, type[Props]]] = {
         "gap": Gap,
         "note": Note,
         "detection_candidate": DetectionCandidate,
+        "emulation_result": EmulationResult,
+        "detection_feedback": DetectionFeedback,
     },
 }
 

@@ -136,6 +136,31 @@ class DetectionConfig(BaseModel):
     backtest_days: int = 30
 
 
+class EmulationHost(BaseModel):
+    """A lab machine adversary emulation may run on. Anything not listed here is refused."""
+
+    name: str
+    runner: Literal["docker", "ssh"] = "docker"
+    #: docker: container name; ssh: user@host
+    target: str
+    platform: Literal["linux", "windows", "macos"] = "linux"
+    #: values the detection should show for this host (host.name, source.ip ...)
+    entities: list[str] = Field(default_factory=list)
+
+
+class EmulationConfig(BaseModel):
+    #: allowlist of lab hosts; empty = emulation is impossible
+    hosts: list[EmulationHost] = Field(default_factory=list)
+    #: Atomic Red Team "atomics" directory from the offline bundle (optional)
+    atomics_path: Path | None = None
+    command_timeout_s: int = 120
+    #: local command run after a test so telemetry reaches the SIEM (lab: replay captured PCAP)
+    post_command: list[str] = Field(default_factory=list)
+    ssh_options: list[str] = Field(
+        default_factory=lambda: ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes"]
+    )
+
+
 class ClassificationConfig(BaseModel):
     levels: list[str] = Field(default_factory=lambda: ["JAWNE", "ZASTRZEZONE"])
     default: str = "JAWNE"
@@ -163,6 +188,7 @@ class Settings(BaseSettings):
     llm: LlmConfig = Field(default_factory=LlmConfig)
     engine: EngineConfig = Field(default_factory=EngineConfig)
     detection: DetectionConfig = Field(default_factory=DetectionConfig)
+    emulation: EmulationConfig = Field(default_factory=EmulationConfig)
     classification: ClassificationConfig = Field(default_factory=ClassificationConfig)
 
 

@@ -1,0 +1,219 @@
+"""Adversary emulation, lab only: request -> human approval -> run on an allow-listed host ->
+verify whether the detection fired.
+
+The allowlist (``emulation.hosts``) is checked when the action is requested *and* again when
+it executes. There is no code path that runs a test on anything else.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import shlex
+import uuid
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+from ogar.agents.deps import Deps
+from ogar.backends.base import QueryLanguage
+from ogar.config import EmulationHost, Settings
+from ogar.db.models import ActionRequestRow
+from ogar.detection.publish import PublishError, find_candidate
+from ogar.domain.models import Actor, Operation, QueryContext, TimeRange
+from ogar.emulation.atomics import find_test, load_tests
+from ogar.graphs import store
+from ogar.graphs.kinds import EmulationResult, Graph
+from ogar.hunt.service import short
+
+EMULATION_RUN = "emulation.run"
+VERIFIER = Actor(type="system", id="emulation-verify")
+_SHELLS = {
+    "sh": ["sh", "-c"],
+    "bash": ["bash", "-c"],
+    "command_prompt": ["cmd", "/c"],
+    "powershell": ["powershell", "-Command"],
+}
+
+
+class EmulationError(Exception):
+    pass
+
+
+def allowed_host(settings: Settings, name: str) -> EmulationHost:
+    host = next((h for h in settings.emulation.hosts if h.name == name), None)
+    if host is None:
+        allowed = ", ".join(h.name for h in settings.emulation.hosts) or "none"
+        raise EmulationError(
+            f"host {name!r} is not on the emulation allowlist (allowed: {allowed})"
+        )
+    return host
+
+
+def _argv(settings: Settings, host: EmulationHost, executor: str, command: str) -> list[str]:
+    shell = _SHELLS.get(executor)
+    if shell is None:
+        raise EmulationError(f"executor {executor!r} is not supported")
+    if host.runner == "docker":
+        return ["docker", "exec", host.target, *shell, command]
+    remote = " ".join(shlex.quote(part) for part in [*shell, command])
+    return ["ssh", *settings.emulation.ssh_options, host.target, remote]
+
+
+async def _run(argv: list[str], timeout_s: int) -> dict[str, Any]:
+    proc = await asyncio.create_subprocess_exec(
+        *argv, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
+    )
+    try:
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
+    except TimeoutError:
+        proc.kill()
+        return {"exit_code": None, "output": "timed out"}
+    return {"exit_code": proc.returncode, "output": out.decode(errors="replace")[-2000:]}
+
+
+async def execute(
+    settings: Settings, operation: Operation, params: dict[str, Any]
+) -> dict[str, Any]:
+    """Actuator executor for ``emulation.run``."""
+    host = allowed_host(settings, str(params["host"]))  # checked again at execution time
+    started = datetime.now(UTC)
+    timeout = settings.emulation.command_timeout_s
+    result: dict[str, Any] = {"host": host.name, "started_at": started.isoformat()}
+    result["test"] = await _run(
+        _argv(settings, host, params["executor"], params["command"]), timeout
+    )
+    if params.get("cleanup"):
+        result["cleanup"] = await _run(
+            _argv(settings, host, params["executor"], params["cleanup"]), timeout
+        )
+    if settings.emulation.post_command:
+        result["post"] = await _run(list(settings.emulation.post_command), timeout * 3)
+    result["finished_at"] = datetime.now(UTC).isoformat()
+    return result
+
+
+async def request_emulation(
+    deps: Deps,
+    operation: Operation,
+    mission_id: uuid.UUID,
+    candidate_ref: str,
+    *,
+    test_ref: str,
+    host_name: str,
+    arguments: dict[str, str] | None = None,
+    actor: Actor,
+) -> ActionRequestRow:
+    """Queue one emulation test for a detection candidate. Runs only after approval."""
+    assert deps.actuator is not None
+    host = allowed_host(deps.settings, host_name)
+    try:
+        candidate = await find_candidate(deps, mission_id, candidate_ref)
+        test = find_test(load_tests(deps.settings.emulation.atomics_path), test_ref)
+        command, cleanup = test.render(arguments)
+    except (PublishError, LookupError, ValueError) as exc:
+        raise EmulationError(str(exc)) from exc
+    if host.platform not in test.platforms:
+        raise EmulationError(f"test supports {test.platforms}, host {host.name} is {host.platform}")
+    if test.elevation_required:
+        raise EmulationError("tests that need elevation are not run by OGAR")
+    return await deps.actuator.request(
+        operation,
+        kind=EMULATION_RUN,
+        summary=f"Emulate {test.technique_id} '{test.name}' on lab host {host.name} "
+        f"to validate detection '{candidate.props['title']}'",
+        params={
+            "host": host.name,
+            "executor": test.executor,
+            "command": command,
+            "cleanup": cleanup,
+            "test_name": test.name,
+            "test_guid": test.guid,
+            "technique_id": test.technique_id,
+            "candidate": str(candidate.id),
+            "mission": str(mission_id),
+        },
+        actor=actor,
+        mission_id=mission_id,
+    )
+
+
+async def verify(
+    deps: Deps, operation: Operation, action: ActionRequestRow, *, grace_s: int = 60
+) -> EmulationResult:
+    """Did the detection see the emulated behaviour? Runs the rule query through the guard over
+    the test window and counts hits that involve the test host. Deterministic."""
+    params = action.params
+    mission_id = uuid.UUID(params["mission"])
+    candidate = await find_candidate(deps, mission_id, params["candidate"][:8])
+    base = {
+        "uid": uuid.uuid4().hex,
+        "candidate_id": str(candidate.id),
+        "action_id": str(action.id),
+        "test_name": params["test_name"],
+        "technique_id": params.get("technique_id"),
+        "host": params["host"],
+    }
+    if action.status != "executed" or not action.result:
+        result = EmulationResult(
+            **base,
+            started_at="",
+            finished_at="",
+            verdict="not_run",
+            note=f"action is {action.status}",
+        )
+    else:
+        started = datetime.fromisoformat(action.result["started_at"]) - timedelta(seconds=30)
+        finished = datetime.fromisoformat(action.result["finished_at"]) + timedelta(seconds=grace_s)
+        scope = operation.scope
+        window = TimeRange(start=max(started, scope.time_from), end=min(finished, scope.time_to))
+        host = allowed_host(deps.settings, params["host"])
+        rule_blob = candidate.props["artifact_refs"].get("kibana_rule.json")
+        note = None
+        hits = 0
+        ledger_id = None
+        if rule_blob is None:
+            note = "only Elastic rules can be verified against the SIEM (Suricata: check sensor alerts)"
+        else:
+            rule = json.loads(deps.query.load_blob(rule_blob))
+            language = QueryLanguage(rule["language"])
+            outcome = await deps.query.run(
+                QueryContext(operation=operation, actor=VERIFIER, mission_id=mission_id),
+                language=language,
+                text=rule["query"],
+                time_range=window,
+                target=",".join(scope.index_patterns) if language is QueryLanguage.EQL else None,
+                analytic=True,
+            )
+            ledger_id = short(outcome.ledger_id)
+            if not outcome.ok or outcome.evidence_ref is None:
+                note = f"verification query rejected: {outcome.reason}"
+            else:
+                _, rows = deps.query.load_rows(outcome.evidence_ref)
+                needles = [e.lower() for e in host.entities] or [host.name.lower()]
+                hits = sum(
+                    1
+                    for row in rows
+                    if any(n in " ".join(str(c).lower() for c in row) for n in needles)
+                )
+        result = EmulationResult(
+            **base,
+            started_at=window.start.isoformat(),
+            finished_at=window.end.isoformat(),
+            verdict="detected" if hits else "missed",
+            hits=hits,
+            ledger_id=ledger_id,
+            note=note,
+        )
+    async with deps.sessions() as session, session.begin():
+        node_id = await store.upsert_node(
+            session,
+            graph=Graph.HUNT,
+            scope=str(mission_id),
+            kind="emulation_result",
+            props=result,
+            classification=operation.classification,
+            actor=VERIFIER,
+            mission_id=mission_id,
+        )
+        await store.upsert_edges(session, [(node_id, candidate.id, "tests")], actor=VERIFIER)
+    return result
