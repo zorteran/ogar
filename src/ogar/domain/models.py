@@ -37,6 +37,8 @@ class Limits(BaseModel):
     """Per-operation query budget. Enforced by the guard, never by the LLM."""
 
     max_rows: int = Field(default=1000, ge=1, le=10_000)
+    #: row cap for deterministic analytics (raw rows go to evidence, never to an LLM)
+    max_rows_analytics: int = Field(default=10_000, ge=1, le=10_000)
     timeout_s: int = Field(default=60, ge=1, le=600)
     max_window_days: int = Field(default=31, ge=1)
     max_queries_per_intent: int = Field(default=30, ge=1)

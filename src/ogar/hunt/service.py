@@ -1,0 +1,830 @@
+"""Hunt graph service: the only writer of mission state.
+
+Every rule that must hold regardless of what a model says lives here, not in a prompt:
+
+* technique IDs must be valid in the local ATT&CK bundle;
+* an observation must point at a successful ledger row with stored evidence;
+* a finding must point at observations of the same mission;
+* a hypothesis cannot be ``refuted`` when its telemetry is missing or no sensor can see the
+  traffic it is about - only ``inconclusive``, and a ``gap`` is recorded.
+
+Agents refer to nodes and ledger rows by the first 8 hex characters of their id.
+"""
+
+from __future__ import annotations
+
+import uuid
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from typing import Any, Literal
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from ogar.attack.stix_loader import TechniqueStatus, validate_technique_id
+from ogar.audit import log as audit
+from ogar.db.models import GraphNodeRow, MissionRow, PlannerTodoRow, QueryLedgerRow
+from ogar.db.session import SessionFactory
+from ogar.domain.models import Actor, Operation
+from ogar.graphs import store
+from ogar.graphs.kinds import (
+    GLOBAL_SCOPE,
+    Finding,
+    Gap,
+    Graph,
+    Hypothesis,
+    Intent,
+    Lead,
+    Note,
+    Observation,
+    Props,
+    Sensor,
+    Traffic,
+)
+from ogar.hunt.events import EventBus, emit
+
+Verdict = Literal["supported", "refuted", "inconclusive"]
+CLOSED = ("supported", "refuted", "inconclusive")
+
+
+class HuntError(Exception):
+    """A rule was violated. The message is written for the agent that caused it."""
+
+
+def short(node_id: uuid.UUID | str) -> str:
+    return str(node_id).replace("-", "")[:8]
+
+
+def sensor_sees(sensor: Sensor, traffic: Traffic) -> bool:
+    """Visibility is a model: ``unknown`` never counts as seeing."""
+    if sensor.direction == "unknown":
+        return False
+    if traffic.direction != "any" and sensor.direction not in (traffic.direction, "both"):
+        return False
+    return not (traffic.needs_decryption and sensor.tls_visibility != "decrypted")
+
+
+@dataclass
+class Snapshot:
+    mission: MissionRow
+    nodes: dict[str, list[GraphNodeRow]] = field(default_factory=dict)
+    edges: list[tuple[uuid.UUID, uuid.UUID, str]] = field(default_factory=list)
+    todos: list[PlannerTodoRow] = field(default_factory=list)
+
+    def of(self, kind: str) -> list[GraphNodeRow]:
+        return self.nodes.get(kind, [])
+
+
+@dataclass
+class EnvOverview:
+    sources: list[dict[str, Any]]
+    sensors: list[dict[str, Any]]
+
+    def render(self) -> str:
+        lines = ["DATA SOURCES (dataset | family | docs | community_id):"]
+        lines += [
+            f"- {s['dataset']} | {s['family']} | {s['doc_count']} | "
+            f"{'yes' if s['community_id'] else 'no'}"
+            for s in self.sources
+        ] or ["- (none discovered: run discovery)"]
+        lines.append("SENSORS (name | kind | direction | tls | segment):")
+        lines += [
+            f"- {s['name']} | {s['sensor_kind']} | {s['direction']} | {s['tls_visibility']} | "
+            f"{s['segment'] or '?'}"
+            for s in self.sensors
+        ] or ["- (none)"]
+        return "\n".join(lines)
+
+
+class HuntService:
+    def __init__(self, sessions: SessionFactory, bus: EventBus | None = None) -> None:
+        self._sessions = sessions
+        self._bus = bus or EventBus()
+
+    @property
+    def bus(self) -> EventBus:
+        return self._bus
+
+    # ------------------------------------------------------------------ helpers
+
+    async def _mission(self, session: AsyncSession, mission_id: uuid.UUID) -> MissionRow:
+        mission = await session.get(MissionRow, mission_id)
+        if mission is None:
+            raise HuntError(f"mission {mission_id} not found")
+        return mission
+
+    async def _resolve(
+        self, session: AsyncSession, mission_id: uuid.UUID, kind: str, ref: str
+    ) -> GraphNodeRow:
+        ref = ref.strip().lower().replace("-", "")
+        rows = await store.nodes(session, graph=Graph.HUNT, scope=str(mission_id), kind=kind)
+        matches = [r for r in rows if r.id.hex.startswith(ref)] if len(ref) >= 6 else []
+        if len(matches) != 1:
+            known = ", ".join(short(r.id) for r in rows) or "(none yet)"
+            raise HuntError(
+                f"{kind} id {ref!r} not found in this mission. Known {kind} ids: {known}"
+            )
+        return matches[0]
+
+    async def _put(
+        self,
+        session: AsyncSession,
+        mission: MissionRow,
+        kind: str,
+        props: Props,
+        actor: Actor,
+    ) -> uuid.UUID:
+        return await store.upsert_node(
+            session,
+            graph=Graph.HUNT,
+            scope=str(mission.id),
+            kind=kind,
+            props=props,
+            classification=mission.classification,
+            actor=actor,
+            mission_id=mission.id,
+        )
+
+    async def _check_techniques(self, session: AsyncSession, technique_ids: list[str]) -> list[str]:
+        out = []
+        for tid in technique_ids:
+            status = await validate_technique_id(session, tid)
+            if status is not TechniqueStatus.VALID:
+                raise HuntError(
+                    f"technique id {tid!r} is {status.value} in the local ATT&CK bundle; "
+                    "correct it or leave technique_ids empty"
+                )
+            out.append(tid.strip().upper())
+        return out
+
+    def _event(
+        self,
+        session: AsyncSession,
+        mission: MissionRow,
+        kind: str,
+        actor: Actor,
+        **payload: Any,
+    ) -> None:
+        emit(
+            session,
+            kind=kind,
+            actor=actor,
+            mission_id=mission.id,
+            operation_id=mission.operation_id,
+            payload=payload,
+        )
+        audit.record(
+            session,
+            actor=actor,
+            action=kind,
+            outcome="ok",
+            object_ref=f"mission:{mission.id}",
+            operation_id=mission.operation_id,
+            detail=payload,
+        )
+
+    def _notify(self, mission_id: uuid.UUID, kind: str) -> None:
+        self._bus.publish(mission_id, kind)
+
+    # ------------------------------------------------------------------ environment view
+
+    async def env_overview(self, operation: Operation) -> EnvOverview:
+        async with self._sessions() as session:
+            sources = await store.nodes(
+                session, graph=Graph.ENV, scope=str(operation.id), kind="data_source"
+            )
+            sensors = await store.nodes(
+                session, graph=Graph.ENV, scope=str(operation.id), kind="sensor"
+            )
+        return EnvOverview(
+            sources=[s.props for s in sources if s.props.get("doc_count", 0) > 0],
+            sensors=[s.props for s in sensors],
+        )
+
+    # ------------------------------------------------------------------ mission
+
+    async def create_mission(
+        self,
+        operation: Operation,
+        *,
+        title: str,
+        input_text: str,
+        input_kind: str = "text",
+        actor: Actor,
+    ) -> MissionRow:
+        async with self._sessions() as session, session.begin():
+            mission = MissionRow(
+                id=uuid.uuid4(),
+                operation_id=operation.id,
+                title=title[:300],
+                input_kind=input_kind,
+                input_text=input_text,
+                status="open",
+                classification=operation.classification,
+                created_by=str(actor),
+            )
+            session.add(mission)
+            await session.flush()
+            self._event(session, mission, "mission.created", actor, title=title)
+        return mission
+
+    async def get_mission(self, mission_id: uuid.UUID) -> MissionRow:
+        async with self._sessions() as session:
+            return await self._mission(session, mission_id)
+
+    async def set_status(self, mission_id: uuid.UUID, status: str) -> None:
+        async with self._sessions() as session, session.begin():
+            (await self._mission(session, mission_id)).status = status
+
+    async def close_mission(self, mission_id: uuid.UUID, summary: str, actor: Actor) -> None:
+        async with self._sessions() as session, session.begin():
+            mission = await self._mission(session, mission_id)
+            hyps = await store.nodes(
+                session, graph=Graph.HUNT, scope=str(mission_id), kind="hypothesis"
+            )
+            still_open = [short(h.id) for h in hyps if h.props["status"] not in CLOSED]
+            if still_open:
+                raise HuntError(
+                    f"cannot close: hypotheses still open: {', '.join(still_open)}. "
+                    "Conclude each one first."
+                )
+            mission.status = "closed"
+            mission.summary = summary
+            mission.closed_at = datetime.now(UTC)
+            self._event(session, mission, "mission.closed", actor, summary=summary)
+        self._notify(mission_id, "mission.closed")
+
+    async def save_report(self, mission_id: uuid.UUID, report_md: str) -> None:
+        async with self._sessions() as session, session.begin():
+            (await self._mission(session, mission_id)).report_md = report_md
+
+    # ------------------------------------------------------------------ hypotheses
+
+    async def add_hypothesis(
+        self,
+        mission_id: uuid.UUID,
+        *,
+        statement: str,
+        technique_ids: list[str],
+        data_sources: list[str],
+        traffic: Traffic | None = None,
+        missing_telemetry: str | None = None,
+        actor: Actor,
+    ) -> tuple[uuid.UUID, str]:
+        """Create a hypothesis. Returns ``(node_id, note for the caller)``."""
+        async with self._sessions() as session, session.begin():
+            mission = await self._mission(session, mission_id)
+            techniques = await self._check_techniques(session, technique_ids)
+            env = {
+                n.dedup_key: n
+                for n in await store.nodes(
+                    session, graph=Graph.ENV, scope=str(mission.operation_id), kind="data_source"
+                )
+            }
+            wanted = [d.strip().lower() for d in data_sources if d.strip()]
+            unknown = [d for d in wanted if d not in env]
+            if unknown:
+                raise HuntError(
+                    f"data sources not present in this environment: {', '.join(unknown)}. "
+                    f"Available: {', '.join(sorted(env)) or '(none)'}. If the telemetry you need "
+                    "does not exist, pass data_sources=[] and describe it in missing_telemetry."
+                )
+            populated = [d for d in wanted if env[d].props.get("doc_count", 0) > 0]
+            if not populated and not missing_telemetry:
+                raise HuntError(
+                    "no usable data source given. Either list existing data_sources or set "
+                    "missing_telemetry to say which telemetry would be needed."
+                )
+            hyp = Hypothesis(
+                statement=statement.strip(),
+                technique_ids=techniques,
+                data_sources=populated,
+                traffic=traffic,
+            )
+            note = "created, status=open"
+            gap: Gap | None = None
+            if not populated:
+                hyp.status = "inconclusive"
+                hyp.conclusion_reason = f"required telemetry is not available: {missing_telemetry}"
+                gap = Gap(
+                    description=f"No telemetry to test: {statement.strip()} "
+                    f"(needed: {missing_telemetry})",
+                    missing="data_source",
+                    technique_ids=techniques,
+                    subject=missing_telemetry,
+                )
+                note = "created as INCONCLUSIVE: required telemetry is missing; gap recorded"
+            node_id = await self._put(session, mission, "hypothesis", hyp, actor)
+            for tid in techniques:
+                tech = await store.find_node(
+                    session, graph=Graph.THREAT, scope=GLOBAL_SCOPE, kind="technique", dedup_key=tid
+                )
+                if tech is not None:
+                    await store.add_anchor(session, node_id, tech.id, "technique")
+            for name in populated:
+                await store.add_anchor(session, node_id, env[name].id, "telemetry")
+            if gap is not None:
+                gap.hypothesis_id = str(node_id)
+                gap_id = await self._put(session, mission, "gap", gap, actor)
+                await store.upsert_edges(session, [(gap_id, node_id, "derived_from")], actor=actor)
+                self._event(session, mission, "gap.recorded", actor, gap=short(gap_id))
+            self._event(
+                session,
+                mission,
+                "hypothesis.created",
+                actor,
+                hypothesis=short(node_id),
+                statement=hyp.statement,
+                status=hyp.status,
+            )
+        self._notify(mission_id, "hypothesis.created")
+        return node_id, note
+
+    async def _visibility_problem(
+        self, session: AsyncSession, mission: MissionRow, hyp: Hypothesis
+    ) -> str | None:
+        """Why this hypothesis cannot be refuted, or None if it can."""
+        if not hyp.data_sources:
+            return "no telemetry is available for it"
+        if hyp.traffic is None:
+            return None
+        op_scope = str(mission.operation_id)
+        sources = {
+            n.id: n
+            for n in await store.nodes(session, graph=Graph.ENV, scope=op_scope, kind="data_source")
+            if n.dedup_key in hyp.data_sources
+        }
+        sensors = {
+            n.id: Sensor.model_validate(n.props)
+            for n in await store.nodes(session, graph=Graph.ENV, scope=op_scope, kind="sensor")
+        }
+        linked = [
+            sensors[dst]
+            for src, dst, kind in await store.edges_of(session, sources)
+            if kind == "observed_on" and src in sources and dst in sensors
+        ]
+        if any(sensor_sees(s, hyp.traffic) for s in linked):
+            return None
+        wanted = hyp.traffic.direction + (" decrypted" if hyp.traffic.needs_decryption else "")
+        return (
+            f"no sensor is known to see the traffic it is about ({wanted}); "
+            f"sensors on its data sources: "
+            + (", ".join(f"{s.name}[{s.direction}/{s.tls_visibility}]" for s in linked) or "none")
+        )
+
+    async def conclude_hypothesis(
+        self,
+        mission_id: uuid.UUID,
+        hypothesis_ref: str,
+        verdict: Verdict,
+        reason: str,
+        actor: Actor,
+    ) -> str:
+        if not reason.strip():
+            raise HuntError("a reason is required")
+        async with self._sessions() as session, session.begin():
+            mission = await self._mission(session, mission_id)
+            node = await self._resolve(session, mission_id, "hypothesis", hypothesis_ref)
+            hyp = Hypothesis.model_validate(node.props)
+            intents = [
+                i
+                for i in await store.nodes(
+                    session, graph=Graph.HUNT, scope=str(mission_id), kind="intent"
+                )
+                if i.props["hypothesis_id"] == str(node.id)
+            ]
+            intent_ids = {str(i.id) for i in intents}
+            observations = [
+                o
+                for o in await store.nodes(
+                    session, graph=Graph.HUNT, scope=str(mission_id), kind="observation"
+                )
+                if o.props["intent_id"] in intent_ids
+            ]
+            findings = [
+                f
+                for f in await store.nodes(
+                    session, graph=Graph.HUNT, scope=str(mission_id), kind="finding"
+                )
+                if f.props.get("hypothesis_id") == str(node.id)
+            ]
+            if any(i.props["status"] in ("pending", "running") for i in intents):
+                raise HuntError("intents for this hypothesis are still pending or running; wait")
+            note = ""
+            has_support = bool(findings) or any(
+                o.props["stance"] == "supports" for o in observations
+            )
+            if verdict == "supported" and not has_support:
+                raise HuntError(
+                    "cannot conclude supported: no finding and no supporting observation "
+                    "with evidence exists for this hypothesis"
+                )
+            problem = await self._visibility_problem(session, mission, hyp)
+            if verdict == "refuted":
+                if problem:
+                    raise HuntError(
+                        f"cannot conclude refuted: {problem}. Absence of evidence is not "
+                        "evidence of absence here - conclude inconclusive instead."
+                    )
+                if not observations:
+                    raise HuntError(
+                        "cannot conclude refuted: no evidence-backed observation was recorded "
+                        "for this hypothesis, so nothing shows that anyone looked"
+                    )
+            if verdict == "inconclusive" and problem:
+                gap = Gap(
+                    description=f"Cannot decide '{hyp.statement}': {problem}",
+                    missing="sensor_visibility" if hyp.data_sources else "data_source",
+                    technique_ids=hyp.technique_ids,
+                    hypothesis_id=str(node.id),
+                    subject=", ".join(hyp.data_sources) or None,
+                )
+                gap_id = await self._put(session, mission, "gap", gap, actor)
+                await store.upsert_edges(session, [(gap_id, node.id, "derived_from")], actor=actor)
+                self._event(session, mission, "gap.recorded", actor, gap=short(gap_id))
+                note = " A visibility gap was recorded automatically."
+            hyp.status = verdict
+            hyp.conclusion_reason = reason.strip()
+            await store.set_props(session, node, hyp)
+            self._event(
+                session,
+                mission,
+                "hypothesis.concluded",
+                actor,
+                hypothesis=short(node.id),
+                verdict=verdict,
+                reason=reason.strip(),
+            )
+        self._notify(mission_id, "hypothesis.concluded")
+        return f"hypothesis {short(node.id)} concluded: {verdict}.{note}"
+
+    # ------------------------------------------------------------------ intents
+
+    async def add_intent(
+        self,
+        mission_id: uuid.UUID,
+        *,
+        hypothesis_ref: str,
+        description: str,
+        profile: Literal["host", "network", "pcap", "cti"],
+        actor: Actor,
+    ) -> uuid.UUID:
+        async with self._sessions() as session, session.begin():
+            mission = await self._mission(session, mission_id)
+            hyp_node = await self._resolve(session, mission_id, "hypothesis", hypothesis_ref)
+            if hyp_node.props["status"] in CLOSED:
+                raise HuntError(f"hypothesis {short(hyp_node.id)} is already concluded")
+            intent = Intent(
+                uid=uuid.uuid4().hex,
+                hypothesis_id=str(hyp_node.id),
+                description=description.strip(),
+                profile=profile,
+                anchors=list(hyp_node.props.get("data_sources", [])),
+            )
+            node_id = await self._put(session, mission, "intent", intent, actor)
+            await store.upsert_edges(session, [(hyp_node.id, node_id, "spawns")], actor=actor)
+            hyp = Hypothesis.model_validate(hyp_node.props)
+            if hyp.status == "open":
+                hyp.status = "testing"
+                await store.set_props(session, hyp_node, hyp)
+            self._event(
+                session,
+                mission,
+                "intent.created",
+                actor,
+                intent=short(node_id),
+                hypothesis=short(hyp_node.id),
+                profile=profile,
+                description=intent.description,
+            )
+        return node_id
+
+    async def claim_intent(self, mission_id: uuid.UUID) -> tuple[uuid.UUID, Intent] | None:
+        """Atomically take one pending intent (row lock on Postgres)."""
+        async with self._sessions() as session, session.begin():
+            rows = (
+                (
+                    await session.execute(
+                        select(GraphNodeRow)
+                        .where(
+                            GraphNodeRow.graph == Graph.HUNT.value,
+                            GraphNodeRow.scope == str(mission_id),
+                            GraphNodeRow.kind == "intent",
+                        )
+                        .order_by(GraphNodeRow.created_at)
+                        .with_for_update(skip_locked=True)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for row in rows:
+                intent = Intent.model_validate(row.props)
+                if intent.status == "pending":
+                    intent.status = "running"
+                    await store.set_props(session, row, intent)
+                    return row.id, intent
+        return None
+
+    async def finish_intent(
+        self,
+        mission_id: uuid.UUID,
+        intent_id: uuid.UUID,
+        outcome: str,
+        *,
+        failed: bool,
+        actor: Actor,
+    ) -> None:
+        async with self._sessions() as session, session.begin():
+            mission = await self._mission(session, mission_id)
+            node = await store.get_node(session, intent_id)
+            assert node is not None
+            intent = Intent.model_validate(node.props)
+            intent.status = "failed" if failed else "done"
+            intent.outcome = outcome.strip()[:2000]
+            await store.set_props(session, node, intent)
+            kind = "intent.failed" if failed else "intent.done"
+            self._event(
+                session, mission, kind, actor, intent=short(intent_id), outcome=intent.outcome
+            )
+        self._notify(mission_id, kind)
+
+    # ------------------------------------------------------------------ worker outputs
+
+    async def _ledger(
+        self, session: AsyncSession, mission: MissionRow, ledger_ref: str
+    ) -> QueryLedgerRow:
+        ref = ledger_ref.strip().lower().replace("-", "")
+        rows = (
+            (
+                await session.execute(
+                    select(QueryLedgerRow).where(QueryLedgerRow.mission_id == mission.id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        matches = [r for r in rows if r.id.hex.startswith(ref)] if len(ref) >= 6 else []
+        if len(matches) != 1:
+            raise HuntError(
+                f"ledger id {ledger_ref!r} is not a query of this mission. "
+                "Use the ledger_id printed by a query tool."
+            )
+        row = matches[0]
+        if row.status != "ok" or not row.evidence_ref:
+            raise HuntError(
+                f"query {short(row.id)} did not succeed (status {row.status}); "
+                "an observation needs a successful query with stored evidence"
+            )
+        return row
+
+    async def record_observation(
+        self,
+        mission_id: uuid.UUID,
+        *,
+        intent_id: uuid.UUID,
+        text: str,
+        ledger_ref: str,
+        stance: Literal["supports", "refutes", "neutral"],
+        actor: Actor,
+        net_session_refs: list[dict[str, Any]] | None = None,
+    ) -> uuid.UUID:
+        async with self._sessions() as session, session.begin():
+            mission = await self._mission(session, mission_id)
+            ledger = await self._ledger(session, mission, ledger_ref)
+            intent_node = await store.get_node(session, intent_id)
+            if intent_node is None or intent_node.kind != "intent":
+                raise HuntError("unknown intent")
+            obs = Observation(
+                text=text.strip(),
+                intent_id=str(intent_id),
+                ledger_id=str(ledger.id),
+                evidence_ref=ledger.evidence_ref or "",
+                stance=stance,
+                net_session_refs=net_session_refs or [],
+            )
+            node_id = await self._put(session, mission, "observation", obs, actor)
+            edges = [(intent_id, node_id, "yields")]
+            hyp_id = uuid.UUID(intent_node.props["hypothesis_id"])
+            if stance in ("supports", "refutes"):
+                edges.append((node_id, hyp_id, stance))
+            await store.upsert_edges(session, edges, actor=actor)
+            self._event(
+                session,
+                mission,
+                "observation.recorded",
+                actor,
+                observation=short(node_id),
+                intent=short(intent_id),
+                stance=stance,
+                text=obs.text[:300],
+                ledger=short(ledger.id),
+            )
+        self._notify(mission_id, "observation.recorded")
+        return node_id
+
+    async def record_finding(
+        self,
+        mission_id: uuid.UUID,
+        *,
+        title: str,
+        description: str,
+        severity: Literal["info", "low", "medium", "high", "critical"],
+        technique_ids: list[str],
+        observation_refs: list[str],
+        entities: list[str],
+        actor: Actor,
+        intent_id: uuid.UUID | None = None,
+    ) -> uuid.UUID:
+        if not observation_refs:
+            raise HuntError(
+                "a finding needs at least one observation id as evidence; "
+                "record_observation first, then pass its id"
+            )
+        async with self._sessions() as session, session.begin():
+            mission = await self._mission(session, mission_id)
+            observations = [
+                await self._resolve(session, mission_id, "observation", ref)
+                for ref in observation_refs
+            ]
+            techniques = await self._check_techniques(session, technique_ids)
+            hypothesis_id: str | None = None
+            if intent_id is not None:
+                intent_node = await store.get_node(session, intent_id)
+                hypothesis_id = intent_node.props["hypothesis_id"] if intent_node else None
+            finding = Finding(
+                title=title.strip(),
+                description=description.strip(),
+                severity=severity,
+                technique_ids=techniques,
+                observation_ids=[str(o.id) for o in observations],
+                hypothesis_id=hypothesis_id,
+                entities=[e.strip() for e in entities if e.strip()][:20],
+            )
+            node_id = await self._put(session, mission, "finding", finding, actor)
+            edges = [(node_id, o.id, "derived_from") for o in observations]
+            if hypothesis_id:
+                edges.append((node_id, uuid.UUID(hypothesis_id), "supports"))
+            await store.upsert_edges(session, edges, actor=actor)
+            for tid in techniques:
+                tech = await store.find_node(
+                    session, graph=Graph.THREAT, scope=GLOBAL_SCOPE, kind="technique", dedup_key=tid
+                )
+                if tech is not None:
+                    await store.add_anchor(session, node_id, tech.id, "technique")
+            self._event(
+                session,
+                mission,
+                "finding.recorded",
+                actor,
+                finding=short(node_id),
+                title=finding.title,
+                severity=severity,
+            )
+        self._notify(mission_id, "finding.recorded")
+        return node_id
+
+    async def record_gap(
+        self,
+        mission_id: uuid.UUID,
+        *,
+        description: str,
+        missing: Literal["data_source", "sensor_visibility", "field", "retention", "other"],
+        technique_ids: list[str],
+        subject: str | None,
+        actor: Actor,
+        intent_id: uuid.UUID | None = None,
+    ) -> uuid.UUID:
+        async with self._sessions() as session, session.begin():
+            mission = await self._mission(session, mission_id)
+            techniques = await self._check_techniques(session, technique_ids)
+            hypothesis_id = None
+            if intent_id is not None:
+                intent_node = await store.get_node(session, intent_id)
+                hypothesis_id = intent_node.props["hypothesis_id"] if intent_node else None
+            gap = Gap(
+                description=description.strip(),
+                missing=missing,
+                technique_ids=techniques,
+                hypothesis_id=hypothesis_id,
+                subject=subject,
+            )
+            node_id = await self._put(session, mission, "gap", gap, actor)
+            if hypothesis_id:
+                await store.upsert_edges(
+                    session, [(node_id, uuid.UUID(hypothesis_id), "derived_from")], actor=actor
+                )
+            if subject:
+                for kind in ("data_source", "sensor"):
+                    for env_node in await store.nodes(
+                        session, graph=Graph.ENV, scope=str(mission.operation_id), kind=kind
+                    ):
+                        if (
+                            env_node.dedup_key == subject.lower()
+                            or env_node.props.get("name", "").lower() == subject.lower()
+                        ):
+                            await store.add_anchor(session, node_id, env_node.id, "gap_subject")
+            self._event(
+                session,
+                mission,
+                "gap.recorded",
+                actor,
+                gap=short(node_id),
+                description=gap.description,
+            )
+        self._notify(mission_id, "gap.recorded")
+        return node_id
+
+    async def record_lead(
+        self, mission_id: uuid.UUID, *, text: str, actor: Actor, source: str | None = None
+    ) -> uuid.UUID:
+        async with self._sessions() as session, session.begin():
+            mission = await self._mission(session, mission_id)
+            node_id = await self._put(
+                session, mission, "lead", Lead(text=text.strip(), source=source), actor
+            )
+            self._event(
+                session, mission, "lead.recorded", actor, lead=short(node_id), text=text[:300]
+            )
+        self._notify(mission_id, "lead.recorded")
+        return node_id
+
+    async def update_lead(
+        self,
+        mission_id: uuid.UUID,
+        lead_ref: str,
+        *,
+        status: Literal["open", "accepted", "rejected"] | None,
+        assignee: str | None,
+        actor: Actor,
+    ) -> None:
+        async with self._sessions() as session, session.begin():
+            mission = await self._mission(session, mission_id)
+            node = await self._resolve(session, mission_id, "lead", lead_ref)
+            lead = Lead.model_validate(node.props)
+            lead.status = status or lead.status
+            lead.assignee = assignee if assignee is not None else lead.assignee
+            await store.set_props(session, node, lead)
+            self._event(
+                session,
+                mission,
+                "lead.updated",
+                actor,
+                lead=short(node.id),
+                status=lead.status,
+                assignee=lead.assignee,
+            )
+        self._notify(mission_id, "lead.updated")
+
+    async def add_note(
+        self, mission_id: uuid.UUID, *, text: str, actor: Actor, hint: bool = False
+    ) -> uuid.UUID:
+        """Analyst note - a first-class node. ``hint=True`` also wakes the planner."""
+        async with self._sessions() as session, session.begin():
+            mission = await self._mission(session, mission_id)
+            note = Note(uid=uuid.uuid4().hex, text=text.strip(), author=str(actor))
+            node_id = await self._put(session, mission, "note", note, actor)
+            kind = "hint.added" if hint else "note.added"
+            self._event(session, mission, kind, actor, note=short(node_id), text=text[:300])
+        self._notify(mission_id, kind)
+        return node_id
+
+    # ------------------------------------------------------------------ todolist
+
+    async def todo_add(self, mission_id: uuid.UUID, text: str, depends_on: list[int]) -> int:
+        async with self._sessions() as session, session.begin():
+            row = PlannerTodoRow(
+                mission_id=mission_id, text=text.strip(), depends_on={"ids": depends_on}
+            )
+            session.add(row)
+            await session.flush()
+            return row.id
+
+    async def todo_set(self, mission_id: uuid.UUID, todo_id: int, status: str) -> None:
+        async with self._sessions() as session, session.begin():
+            row = await session.get(PlannerTodoRow, todo_id)
+            if row is None or row.mission_id != mission_id:
+                raise HuntError(f"todo {todo_id} not found")
+            row.status = status
+
+    # ------------------------------------------------------------------ read model
+
+    async def snapshot(self, mission_id: uuid.UUID) -> Snapshot:
+        async with self._sessions() as session:
+            mission = await self._mission(session, mission_id)
+            rows = await store.nodes(session, graph=Graph.HUNT, scope=str(mission_id))
+            rows.sort(key=lambda r: r.created_at)
+            nodes: dict[str, list[GraphNodeRow]] = {}
+            for row in rows:
+                nodes.setdefault(row.kind, []).append(row)
+            edges = await store.edges_of(session, [r.id for r in rows])
+            todos = list(
+                (
+                    await session.execute(
+                        select(PlannerTodoRow)
+                        .where(PlannerTodoRow.mission_id == mission_id)
+                        .order_by(PlannerTodoRow.id)
+                    )
+                ).scalars()
+            )
+        return Snapshot(mission=mission, nodes=nodes, edges=edges, todos=todos)

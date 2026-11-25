@@ -29,6 +29,11 @@ def utcnow() -> datetime:
     return datetime.now(UTC)
 
 
+def as_utc(value: datetime) -> datetime:
+    """SQLite returns naive datetimes; Postgres returns aware ones. Normalise to aware UTC."""
+    return value if value.tzinfo else value.replace(tzinfo=UTC)
+
+
 class Base(DeclarativeBase):
     type_annotation_map = {dict[str, Any]: JsonType}  # noqa: RUF012
 
@@ -155,3 +160,94 @@ class AuditLogRow(Base):
     operation_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, index=True)
     outcome: Mapped[str] = mapped_column(String(32))
     detail: Mapped[dict[str, Any]]
+
+
+class MissionRow(Base):
+    __tablename__ = "mission"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    operation_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("operation.id"), index=True)
+    title: Mapped[str] = mapped_column(String(300))
+    input_kind: Mapped[str] = mapped_column(String(32))
+    input_text: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(16))  # open | running | closed
+    summary: Mapped[str | None] = mapped_column(Text)
+    report_md: Mapped[str | None] = mapped_column(Text)
+    classification: Mapped[str] = mapped_column(String(64))
+    created_by: Mapped[str] = mapped_column(String(128))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class PlannerTodoRow(Base):
+    """Planner todolist: survives planner wakes (each wake is a fresh LLM session)."""
+
+    __tablename__ = "planner_todo"
+
+    id: Mapped[int] = mapped_column(BigIntPk, primary_key=True, autoincrement=True)
+    mission_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("mission.id", ondelete="CASCADE"), index=True
+    )
+    text: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(16), default="pending")  # pending|done|dropped
+    depends_on: Mapped[dict[str, Any]] = mapped_column(default=dict)  # {"ids": [..]}
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class AgentStepRow(Base):
+    """Per-step trace of every agent run (LLM turns and tool calls) + token accounting."""
+
+    __tablename__ = "agent_step"
+    __table_args__ = (Index("ix_agent_step_mission", "mission_id", "id"),)
+
+    id: Mapped[int] = mapped_column(BigIntPk, primary_key=True, autoincrement=True)
+    mission_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
+    operation_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
+    intent_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, index=True)
+    role: Mapped[str] = mapped_column(String(32))
+    run_id: Mapped[uuid.UUID] = mapped_column(Uuid)
+    kind: Mapped[str] = mapped_column(String(8))  # llm | tool
+    tool_name: Mapped[str | None] = mapped_column(String(64))
+    tool_args: Mapped[dict[str, Any] | None]
+    text: Mapped[str] = mapped_column(Text)
+    ok: Mapped[bool] = mapped_column(default=True)
+    prompt_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    completion_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    duration_ms: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class MissionEventRow(Base):
+    """Append-only feed for the UI (SSE) and for anyone replaying what happened."""
+
+    __tablename__ = "mission_event"
+    __table_args__ = (Index("ix_mission_event_mission", "mission_id", "id"),)
+
+    id: Mapped[int] = mapped_column(BigIntPk, primary_key=True, autoincrement=True)
+    mission_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
+    operation_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, index=True)
+    ts: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    kind: Mapped[str] = mapped_column(String(48))
+    actor: Mapped[str] = mapped_column(String(128))
+    payload: Mapped[dict[str, Any]]
+
+
+class ActionRequestRow(Base):
+    """A write OGAR wants to make. Nothing is executed until a human approves the row."""
+
+    __tablename__ = "action_request"
+    __table_args__ = (Index("ix_action_request_op", "operation_id", "status"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    operation_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("operation.id"))
+    mission_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
+    kind: Mapped[str] = mapped_column(String(64))
+    summary: Mapped[str] = mapped_column(Text)
+    params: Mapped[dict[str, Any]]
+    status: Mapped[str] = mapped_column(String(16))  # pending|approved|rejected|executed|failed
+    requested_by: Mapped[str] = mapped_column(String(128))
+    requested_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    decided_by: Mapped[str | None] = mapped_column(String(128))
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    result: Mapped[dict[str, Any] | None]
+    classification: Mapped[str] = mapped_column(String(64))
