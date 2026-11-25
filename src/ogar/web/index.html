@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="pl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>OGAR</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header>
+    <div class="brand">OGAR <span>hunt · detekcje · DCO</span></div>
+    <label>Operacja <select id="operation"></select></label>
+    <span id="scope" class="muted"></span>
+    <span class="spacer"></span>
+    <span id="classification" class="badge"></span>
+  </header>
+
+  <main>
+    <aside>
+      <h2>Misje</h2>
+      <form id="new-mission">
+        <textarea id="mission-input" rows="4" placeholder="Hipoteza, technika ATT&amp;CK, opis z CTI, alert…" required minlength="5"></textarea>
+        <button type="submit">Uruchom misję</button>
+      </form>
+      <ul id="missions" class="list"></ul>
+    </aside>
+
+    <section id="mission" hidden>
+      <div class="mission-head">
+        <h1 id="mission-title"></h1>
+        <span id="mission-status" class="badge"></span>
+        <span id="mission-tokens" class="muted"></span>
+      </div>
+      <nav id="tabs">
+        <button data-tab="feed" class="active">Przebieg</button>
+        <button data-tab="graph">Graf</button>
+        <button data-tab="findings">Ustalenia</button>
+        <button data-tab="ledger">Zapytania</button>
+        <button data-tab="report">Raport</button>
+      </nav>
+
+      <div id="tab-feed" class="tab">
+        <div id="hypotheses"></div>
+        <form id="note-form">
+          <input id="note-text" placeholder="Notatka analityka albo wskazówka dla plannera…" required>
+          <label class="inline"><input type="checkbox" id="note-hint"> wskazówka dla plannera</label>
+          <button type="submit">Dodaj</button>
+        </form>
+        <ol id="feed" class="feed"></ol>
+      </div>
+
+      <div id="tab-graph" class="tab" hidden>
+        <div class="legend" id="legend"></div>
+        <div id="cy"></div>
+        <pre id="node-detail" class="detail" hidden></pre>
+      </div>
+
+      <div id="tab-findings" class="tab" hidden>
+        <div id="findings"></div>
+        <h3>Luki telemetryczne</h3>
+        <ul id="gaps" class="list plain"></ul>
+        <h3>Tropy</h3>
+        <ul id="leads" class="list plain"></ul>
+      </div>
+
+      <div id="tab-ledger" class="tab" hidden>
+        <table id="ledger">
+          <thead><tr><th>#</th><th>status</th><th>język</th><th>wyniki</th><th>ms</th><th>zapytanie</th><th>dowód</th></tr></thead>
+          <tbody></tbody>
+        </table>
+        <div id="evidence" class="detail" hidden></div>
+      </div>
+
+      <div id="tab-report" class="tab" hidden>
+        <article id="report" class="report"></article>
+      </div>
+    </section>
+
+    <section id="empty">
+      <p class="muted">Wybierz operację i misję albo uruchom nową.</p>
+    </section>
+  </main>
+
+  <script src="/static/vendor/cytoscape.min.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>

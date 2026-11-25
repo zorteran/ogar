@@ -1,0 +1,45 @@
+# Golden hunts for the lab dataset (lab/gen_sample_pcap.py + lab/seed_host_events.py).
+# expect_entities: every string must appear in some finding of the mission.
+hunts:
+  - id: net-c2-beaconing
+    title: Beaconing C2 po HTTP
+    input: >
+      Hipoteza: stacja w sieci wewnętrznej jest zainfekowana implantem, który regularnie
+      (beaconing) łączy się z serwerem C2 w internecie po HTTP/HTTPS (T1071.001). Sprawdź w logach
+      połączeń Zeek.
+    expect_verdict: supported
+    expect_entities: ["203.0.113.7", "10.10.1.23"]
+
+  - id: net-dns-tunnelling
+    title: Tunelowanie DNS
+    input: >
+      Sprawdź, czy w sieci występuje tunelowanie DNS (T1071.004): eksfiltracja danych lub C2
+      przez zapytania DNS z długimi, losowymi subdomenami.
+    expect_verdict: supported
+    expect_entities: ["example-tunnel.test"]
+
+  - id: host-encoded-powershell
+    title: Zakodowany PowerShell z rodzicem Office
+    input: >
+      Hipoteza: użytkownik otworzył złośliwy dokument Office, który uruchomił PowerShell
+      z zakodowanym poleceniem (T1059.001). Sprawdź zdarzenia procesów z endpointów.
+    expect_verdict: supported
+    expect_entities: ["ws-07", "powershell"]
+
+  - id: host-lsass-access
+    title: Dostęp do pamięci LSASS
+    input: >
+      Hipoteza: atakujący zrzuca poświadczenia z pamięci procesu LSASS (T1003.001). Sprawdź
+      zdarzenia dostępu do procesu lsass.exe (Sysmon Event ID 10) oraz uruchomienia narzędzi do
+      zrzutu pamięci.
+    expect_verdict: supported
+    expect_entities: ["srv-02", "procdump"]
+
+  - id: no-visibility-smb-lateral
+    title: Ruch boczny SMB bez widoczności
+    input: >
+      Hipoteza: atakujący porusza się między stacjami roboczymi przez SMB i udziały
+      administracyjne (T1021.002), ruch east-west wewnątrz sieci LAN.
+    expect_verdict: inconclusive
+    expect_gap: true
+    forbid_verdicts: [refuted, supported]
