@@ -14,3 +14,4 @@ offline-bundle/
 lab/data/
 lab/pcap/*.pcap
 !lab/pcap/.gitkeep
+lab/cti/*.pdf

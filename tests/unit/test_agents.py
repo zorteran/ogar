@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from datetime import timedelta
 from typing import Any
@@ -22,7 +23,7 @@ from ogar.domain.models import Operation
 from ogar.graphs import store
 from ogar.graphs.kinds import Graph, Sensor, Traffic
 from ogar.hunt.service import HuntError, sensor_sees, short
-from ogar.llm.client import LLMResponse, ScriptedLLM, ToolCall, call
+from ogar.llm.client import LLMResponse, Message, ScriptedLLM, ToolCall, call
 from tests.conftest import ANALYST, T0
 from tests.helpers import C2, scripted_team
 
@@ -341,3 +342,65 @@ async def test_worker_sees_summaries_not_raw_rows(deps: Deps, operation: Operati
     assert (
         "beacon_stats" in tool_names and "process_tree" not in tool_names and len(tool_names) <= 14
     )
+
+
+async def test_worker_out_of_steps_gets_one_wrapup_turn_to_record_its_finding(
+    deps: Deps, operation: Operation
+) -> None:
+    """A worker that keeps querying until its budget is gone must still be able to conclude."""
+    deps.settings.engine.max_worker_steps = 3
+    mission = await deps.hunt.create_mission(operation, title="C2", input_text="C2", actor=ANALYST)
+    hyp_id, _ = await deps.hunt.add_hypothesis(
+        mission.id,
+        statement="beacon",
+        technique_ids=[],
+        data_sources=["zeek.connection"],
+        actor=ANALYST,
+    )
+    intent_id = await deps.hunt.add_intent(
+        mission.id,
+        hypothesis_ref=short(hyp_id),
+        description="check",
+        profile="network",
+        actor=ANALYST,
+    )
+    claimed = await deps.hunt.claim_intent(mission.id)
+    assert claimed is not None
+
+    def script(messages: list[Message], tools: list[dict[str, Any]]) -> LLMResponse:
+        names = [t["function"]["name"] for t in tools]
+        last = next((m["content"] for m in reversed(messages) if m["role"] == "tool"), "")
+        done = [
+            c["function"]["name"]
+            for m in messages
+            if m["role"] == "assistant"
+            for c in m.get("tool_calls", [])
+        ]
+        if "beacon_stats" not in names:  # the wrap-up turn: only recording tools are offered
+            assert names == ["record_finding", "record_lead", "record_gap", "finish"]
+            if not done:
+                obs = re.search(r"observation (\w{8})", messages[1]["content"])
+                assert obs and "OBSERVATIONS YOU RECORDED" in messages[1]["content"]
+                return call("record_finding", title="Beaconing", description="d", severity="high",
+                            observation_ids=[obs.group(1)], entities=[C2])  # fmt: skip
+            return call("finish", outcome="recorded in wrap-up")
+        if not done:
+            return call("beacon_stats", dataset="zeek.connection")
+        if done == ["beacon_stats"]:
+            assert "[2 step(s) left]" in last and "finishing tool NOW" in last
+            ledger = re.search(r"ledger_id: (\w{8})", last)
+            assert ledger
+            return call(
+                "record_observation", text="regular", ledger_id=ledger.group(1), stance="supports"
+            )
+        return call(
+            "stack_values", dataset="zeek.connection", field="destination.ip"
+        )  # keeps digging
+
+    deps.llm = ScriptedLLM(script)
+    await roles.run_worker(deps, operation, mission.id, intent_id, claimed[1])
+    snap = await deps.hunt.snapshot(mission.id)
+    (finding,) = snap.of("finding")
+    (intent,) = snap.of("intent")
+    assert finding.props["entities"] == [C2]
+    assert intent.props["status"] == "done" and intent.props["outcome"] == "recorded in wrap-up"

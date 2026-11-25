@@ -120,6 +120,41 @@ services:
     ports: ["127.0.0.1:8005:8005"]
     volumes: *arkime_volumes
 
+  # --- adversary emulation range (profile: emulation) -----------------------------------------
+  # A closed network in a documentation range: a stand-in "C2" web server, a victim the
+  # emulation tests run on (allow-listed in lab/config.lab.yaml), and a capture sidecar that
+  # records the victim's traffic so it can be replayed through Zeek and Suricata.
+  c2:
+    image: python:3.12-alpine
+    profiles: [emulation]
+    command: ["python", "-m", "http.server", "80"]
+    networks:
+      emulation: {ipv4_address: 203.0.113.7}
+
+  victim:
+    image: alpine:3.20
+    profiles: [emulation]
+    command: ["sh", "-c", "apk add --no-cache curl bind-tools >/dev/null 2>&1; sleep infinity"]
+    networks:
+      default: {}
+      emulation: {ipv4_address: 203.0.113.23}
+
+  capture:
+    image: alpine:3.20
+    profiles: [emulation]
+    network_mode: "service:victim"
+    cap_add: [NET_ADMIN, NET_RAW]
+    command: ["sh", "-c", "apk add --no-cache tcpdump >/dev/null 2>&1; exec tcpdump -U -i any -w /pcap/emulation.pcap net 203.0.113.0/24"]
+    volumes:
+      - ./lab/pcap:/pcap
+
+networks:
+  emulation:
+    internal: true
+    ipam:
+      config:
+        - subnet: 203.0.113.0/24
+
 volumes:
   esdata:
   fbdata:

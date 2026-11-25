@@ -45,3 +45,18 @@ network:
     auth: digest
     username: admin
     password: admin        # lab viewer default (docker-compose.lab.yml); never reuse
+detection:
+  repo_path: var/detections-repo        # local rules repository (no GitLab in the lab)
+  kibana_spaces_allowlist: [dev]        # write key: export OGAR_DETECTION__KIBANA_WRITE_API_KEY=...
+  suricata_mode: docker
+  baseline_pcap: lab/pcap/baseline.pcap
+emulation:
+  hosts:
+    - name: lab-victim
+      runner: docker
+      target: ogar-lab-victim-1
+      platform: linux
+      entities: ["203.0.113.23"]
+  post_command: ["lab/replay_pcap.sh", "lab/pcap/emulation.pcap"]
+api:
+  auth: none                            # lab on localhost only

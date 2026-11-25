@@ -2,7 +2,8 @@
 
 OGAR (Orkiestrator Grafowy Analiz i Reguł): system wieloagentowy do threat huntingu, detection
 engineeringu, analizy pokrycia ATT&CK i wsparcia DCO. Dane: Elastic (SIEM), Zeek/Suricata, Arkime.
-Stan: **Etap 0 (fundament bez LLM) ukończony**; roadmapa i specyfikacja w `docs/`.
+Stan: **Etapy 0–7 zaimplementowane**; co zweryfikowano na labie, a co tylko testami — patrz
+`docs/CHANGELOG.md`.
 
 ## Komendy
 
@@ -17,6 +18,8 @@ docker compose up -d postgres             # baza runtime
 docker compose -f docker-compose.lab.yml up -d    # lab: ES, Kibana, Filebeat
 lab/replay_pcap.sh lab/pcap/sample.pcap [--arkime]   # PCAP przez Zeek/Suricata/Arkime
 scripts/demo_stage0.sh                    # demo DoD Etapu 0 na labie
+uv run ogar eval -o <operacja>            # golden hunts na skonfigurowanym LLM
+uv run ogar serve                         # API + UI (127.0.0.1:8787)
 ```
 
 Nowa migracja: zmień `src/ogar/db/models.py`, potem `alembic revision --autogenerate` przez
@@ -67,7 +70,13 @@ przenosimy wyłącznie idee; wszystko piszemy od zera.
 
 ## Mapa kodu
 
-`domain/` modele bez I/O · `db/` SQLAlchemy + Alembic · `guard/` inspekcja ES|QL, polityka,
-zakres · `services/query.py` potok guarda · `backends/` interfejsy + `memory/` + `elastic/` ·
-`evidence/` store sha256 + streszczenia · `graphs/` kindy i store · `attack/` loader STIX ·
-`discovery/` job → environment graph · `cli/` · `api/`.
+Tabela pakietów jest w `docs/ARCHITECTURE.md` §2. Najważniejsze wejścia:
+`services/query.py` (guard SIEM) · `services/network.py` (guard Arkime) · `hunt/service.py`
+(inwarianty hunt graph) · `agents/loop.py` + `agents/roles.py` + `agents/engine.py` ·
+`actuator/service.py` (approval gate) · `cli/main.py`.
+
+## Praca z LLM przy testach
+
+Testy jednostkowe używają `ScriptedLLM` (`tests/helpers.py::scripted_team` gra wszystkie role).
+Do prób na prawdziwym modelu: `OGAR_CONFIG=lab/config.lab.yaml` i `OGAR_LLM__BASE_URL=...`
+(endpoint OpenAI-compatible w sieci właściciela; nigdy API chmurowe).

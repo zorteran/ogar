@@ -1,0 +1,5 @@
+type,name,cidrs,hosts,ips,segment,criticality,owner,note
+segment,LAN,10.10.1.0/24,,,,,,stacje robocze i serwery labu
+segment,EMULACJA,203.0.113.0/24,,,,,,zamknięta sieć emulacji
+key_terrain,Serwer plików,,srv-02,10.10.1.50,LAN,critical,IT,zasoby jednostki
+key_terrain,Stacja dowódcy,,ws-07,10.10.1.23,LAN,high,S6,

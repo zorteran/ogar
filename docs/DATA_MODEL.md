@@ -1,6 +1,7 @@
 # Model danych OGAR
 
-Legenda: ✔ wdrożone w Etapie 0 · ◻ zaprojektowane, wdrożenie w kolejnych etapach.
+Stan po Etapach 0–7. Sekcje 1–4 opisują rdzeń z Etapu 0 (✔ = wdrożone już wtedy, ◻ = wdrożone
+w późniejszych etapach, opis w sekcji 5).
 Uzasadnienie kształtu: [ADR-003](adr/ADR-003-model-grafow.md).
 
 ## 1. Tabele pierwszej klasy
@@ -68,7 +69,7 @@ Krawędzie: `provides` (data_stream → data_source) ✔, `observed_on` (data_so
 
 Krawędzie: `uses`, `subtechnique_of`, `attributed_to` ✔; `reported_in`, `indicates` ◻.
 
-### Hunt graph (per misja) ◻
+### Hunt graph (per misja) — wdrożony w Etapie 1
 
 Węzły: `mission, hypothesis, intent, query, observation, finding, lead, gap,
 detection_candidate, note`. Krawędzie: `spawns, tests, executed_as, yields, supports, refutes,
@@ -99,3 +100,50 @@ Wynik zapytania to kanoniczny JSON `{columns, rows, truncated}`
 - Upserty zakładają jednego piszącego per (graf, zakres); ograniczenia UNIQUE są bezpiecznikiem.
 - Jedna sonda z dwoma silnikami (Zeek i Suricata pod tą samą `observer.name`) to dziś dwa
   węzły `sensor`; scalenie w „sondę fizyczną" rozważymy przy mapie widoczności (Etap 5).
+
+## 5. Uzupełnienia po Etapach 1–7
+
+### Tabele
+
+| Tabela | Kolumny (skrót) | Etap |
+|---|---|---|
+| `mission` | `id, operation_id, title, input_kind, input_text, status, summary, report_md, window_from, window_to, parent_mission_id, classification, created_by, created_at, closed_at` | 1, 7 |
+| `planner_todo` | `id, mission_id, text, status, depends_on, created_at` | 1 |
+| `agent_step` | ślad każdego kroku agenta: `mission_id, operation_id, intent_id, role, run_id, kind (llm/tool), tool_name, tool_args, text, ok, prompt_tokens, completion_tokens, duration_ms` | 1 |
+| `mission_event` | feed dla UI/SSE: `id, mission_id, operation_id, ts, kind, actor, payload` | 1 |
+| `action_request` | approval gate: `id, operation_id, mission_id, kind, summary, params, status (pending/approved/rejected/executed/failed), requested_by, decided_by, result` | 2 |
+| `hunt_schedule` | `id, operation_id, mission_id, interval_hours, window_hours, enabled, last_run_at, last_mission_id` | 7 |
+| `hunt_memory` | `id, operation_id, mission_id, kind, text, text_hash, meta, embedding (JSON), embedding_vec (pgvector)` | 7 |
+| `api_token` | `id, name, role, token_sha256, revoked, last_used_at` | 7 |
+| `operation.environment` | środowisko, do którego należy operacja | 7 |
+
+`input_kind` misji: `text`, `alert`, `coverage_gap`, `anomaly`, `ioc_sweep`, `mcp`.
+
+### Kindy węzłów
+
+- **hunt**: `hypothesis` (statement, technique_ids, data_sources, traffic, status,
+  conclusion_reason), `intent` (profile, status, outcome), `observation` (text, ledger_id,
+  evidence_ref, stance, net_session_refs), `finding` (title, description, severity,
+  technique_ids, observation_ids, entities), `lead` (status, assignee), `gap` (missing,
+  subject), `note`, `detection_candidate` (kind, status, stage, stage_history, artifact_refs,
+  validation, backtest), `emulation_result` (verdict detected/missed/not_run),
+  `detection_feedback` (true/false positive).
+- **env**: dodatkowo `threat_focus` (aktorzy, techniki, raporty istotne dla operacji),
+  `key_terrain`, `baseline` (sekcje: top talkers, usługi, cele, DNS, TLS, UA, auth, procesy).
+- **threat**: dodatkowo `tactic`, `cti_report`, `ioc` (status active/expired/false_positive,
+  sightings). Technika ma `data_sources` = komponenty danych ATT&CK wyprowadzone ze strategii
+  detekcji (ATT&CK ≥ 18 nie ma już `x_mitre_data_sources`).
+
+### `net_session_ref`
+
+Nie jest osobną tabelą: to lista w `observation.props.net_session_refs` —
+`community_id, src_ip, src_port, dst_ip, dst_port, protocol, first_packet, sensor, arkime_node,
+arkime_id, pcap_evidence_ref, deep_link`. Powstaje w `pivot_community_id` i `arkime_sessions`,
+program dołącza ją do obserwacji cytującej dany `ledger_id`.
+
+### Archiwum operacji
+
+`ogar operation export` → `tar.gz`: `manifest.json` (wersja formatu, liczby wierszy i sha256 per
+tabela), `tables/*.jsonl`, `evidence/<sha256>`. Import weryfikuje sumy przed zapisem, zachowuje
+UUID-y, mapuje węzły istniejące pod tym samym kluczem dedup (globalny threat graph) i jest
+idempotentny. `archive.digest()` daje odcisk treści operacji niezależny od id zastępczych.

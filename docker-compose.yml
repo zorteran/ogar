@@ -27,6 +27,20 @@ services:
       - evidence:/app/var/evidence
     ports: ["127.0.0.1:8787:8787"]
 
+  # recurring hunts: runs due schedules once an hour (enable with --profile scheduler)
+  scheduler:
+    build: .
+    profiles: [scheduler]
+    depends_on:
+      postgres: {condition: service_healthy}
+    environment:
+      OGAR_DATABASE__URL: postgresql+asyncpg://ogar:${OGAR_PG_PASSWORD:-ogar}@postgres:5432/ogar
+      OGAR_SIEM__ELASTIC__API_KEY: ${OGAR_SIEM__ELASTIC__API_KEY:-}
+    command: ["sh", "-c", "while true; do ogar schedule run-due; sleep 3600; done"]
+    volumes:
+      - ./config.yaml:/app/config.yaml:ro
+      - evidence:/app/var/evidence
+
 volumes:
   pgdata:
   evidence:

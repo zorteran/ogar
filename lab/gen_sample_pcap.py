@@ -6,7 +6,7 @@ Contents, all inside the last ~2 hours so a fresh operation window covers it:
   * DNS: ordinary lookups plus long random labels under t.example-tunnel.test
   * a few ordinary HTTP requests to other servers as background
 
-Usage: gen_sample_pcap.py OUT.pcap [--seed N]
+Usage: gen_sample_pcap.py OUT.pcap [--seed N] [--baseline]
 """
 
 from __future__ import annotations
@@ -120,12 +120,15 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out")
     parser.add_argument("--seed", type=int, default=7)
+    parser.add_argument(
+        "--baseline", action="store_true", help="benign traffic only (no beacon, no tunnelling)"
+    )
     args = parser.parse_args()
     rng = random.Random(args.seed)
     start = time.time() - 2 * 3600
     w = Writer()
     port = 40000
-    for i in range(60):  # beacon, 60 s +- 2 s jitter
+    for i in range(0 if args.baseline else 60):  # beacon, 60 s +- 2 s jitter
         w.http(start + i * 60 + rng.uniform(-2, 2), C2, port, "cdn-update.example.test",
                f"/api/v1/checkin?id={rng.randrange(10**6)}", rng.randbytes(48))  # fmt: skip
         port += 1
@@ -139,7 +142,7 @@ def main() -> None:
         w.dns(start + rng.uniform(0, 3500), 50000 + txid, txid, f"www{i % 12}.example.test",
               f"198.51.100.{10 + i % 50}")  # fmt: skip
         txid += 1
-    for i in range(120):  # tunnelling-like DNS
+    for i in range(0 if args.baseline else 120):  # tunnelling-like DNS
         label = "".join(rng.choices("abcdefghijklmnopqrstuvwxyz0123456789", k=48))
         w.dns(start + 600 + i * 5 + rng.uniform(0, 1), 50000 + txid, txid,
               f"{label}.t.example-tunnel.test", "203.0.113.53")  # fmt: skip

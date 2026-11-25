@@ -22,3 +22,52 @@ siem:
 classification:
   levels: [JAWNE, ZASTRZEZONE]
   default: JAWNE
+
+# name of the environment this instance talks to; operations created here are bound to it
+environment: default
+
+api:
+  host: 127.0.0.1
+  port: 8787
+  auth: token                   # token | none (none only on loopback); tokens: ogar user add
+  # tls_cert: /etc/ogar/tls/ogar.crt
+  # tls_key: /etc/ogar/tls/ogar.key
+
+llm:                            # OpenAI-compatible endpoint inside your network (LiteLLM/vLLM)
+  base_url: http://127.0.0.1:4000/v1
+  default_model: ogar-worker
+  models:
+    intake: ogar-planner
+    planner: ogar-planner
+    worker: ogar-worker
+    reporter: ogar-reporter
+    extractor: ogar-extractor
+    detection_engineer: ogar-worker
+    mainagent: ogar-planner
+  context_budget: 32000
+  max_tokens: 8000
+  # embedding_model: ogar-embed          # optional; hunt memory works lexically without it
+  # role_params:                         # extra request fields per role, e.g. thinking off
+  #   reporter: {chat_template_kwargs: {enable_thinking: false}}
+
+engine:
+  workers: 3
+  max_planner_wakes: 6
+  max_intents_per_hypothesis: 2
+  max_worker_steps: 14
+
+network:                        # Arkime through the viewer API; omit to run without PCAP
+  backend: arkime
+  arkime:
+    url: https://arkime.example.internal:8005
+    auth: digest                # digest | basic | header | none
+    username: ogar-ro           # password: OGAR_NETWORK__ARKIME__PASSWORD
+
+detection:
+  repo_path: var/detections-repo
+  kibana_spaces_allowlist: []   # e.g. [dev]; write key: OGAR_DETECTION__KIBANA_WRITE_API_KEY
+  suricata_mode: none           # docker | binary | none
+  # gitlab: {url: https://gitlab.example.internal, project: soc/detection-rules}   # token in env
+
+emulation:
+  hosts: []                     # lab allowlist; empty = emulation impossible

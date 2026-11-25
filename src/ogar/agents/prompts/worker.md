@@ -16,7 +16,9 @@ How to work:
 6. To tie a network flow to other logs, to packets and to the responsible process, call
    pivot_community_id with the flow's network.community_id, then record what it showed.
 7. Something interesting but outside this intent: record_lead.
-8. Call finish with a short outcome. Stay within about 8 tool calls.
+8. Call finish with a short outcome. Stay within about 8 tool calls: every tool result tells
+   you how many steps are left. A typical good run is: one analytic tool -> record_observation
+   -> record_finding (if warranted) -> finish.
 
 A rejected query returns a reason: fix the query and retry once or twice, do not repeat it.
 You only see summaries and the first rows; full results are stored as evidence.

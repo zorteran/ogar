@@ -102,6 +102,7 @@ async def run_agent(
     context_budget: int = 32_000,
     recorder: Recorder | None = None,
     llm_params: dict[str, Any] | None = None,
+    announce_budget: bool = False,
 ) -> AgentResult:
     by_name = {t.name: t for t in tools}
     schemas = [t.schema() for t in tools]
@@ -118,7 +119,7 @@ async def run_agent(
             await recorder(step)
 
     nudges = 0
-    for _ in range(max_steps):
+    for step_no in range(max_steps):
         _shrink(messages, context_budget)
         started = time.monotonic()
         response = await llm.chat(model=model, messages=messages, tools=schemas, params=llm_params)
@@ -190,6 +191,12 @@ async def run_agent(
                 result.invalid_tool_calls += 1
             if len(out) > MAX_TOOL_RESULT_CHARS:
                 out = out[:MAX_TOOL_RESULT_CHARS] + "\n[truncated]"
+            if announce_budget:
+                # small models lose track of their budget: the program keeps count for them
+                left = max_steps - step_no - 1
+                out += f"\n[{left} step(s) left]" + (
+                    " Record your conclusions and call the finishing tool NOW." if left <= 3 else ""
+                )
             messages.append({"role": "tool", "tool_call_id": tool_call.id, "content": out})
             await note(
                 Step(

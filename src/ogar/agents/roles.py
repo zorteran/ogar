@@ -337,7 +337,41 @@ async def run_worker(
         recorder=deps.recorder(
             role="worker", mission_id=mission_id, operation_id=operation.id, intent_id=intent_id
         ),
+        announce_budget=True,
     )
+    if result.stop_reason == "max_steps":
+        # Out of steps with evidence possibly on the table: one short wrap-up turn in which the
+        # worker can only record what it already established and finish.
+        mine = [
+            o
+            for o in (await deps.hunt.snapshot(mission_id)).of("observation")
+            if o.props["intent_id"] == str(intent_id)
+        ]
+        recorded = "\n".join(
+            f"- observation {short(o.id)} ({o.props['stance']}): {o.props['text'][:400]}"
+            for o in mine
+        )
+        wrap = await run_agent(
+            deps.llm,
+            model=deps.settings.llm.model_for("worker"),
+            llm_params=deps.settings.llm.params_for("worker"),
+            system=prompts.load("worker_wrapup") + deps.language_directive(),
+            user=f"{user}\n\nOBSERVATIONS YOU RECORDED:\n{recorded or '(none)'}",
+            tools=[
+                t
+                for t in build_worker_tools(ctx, intent.profile)
+                if t.name in ("record_finding", "record_gap", "record_lead", "finish")
+            ],
+            max_steps=4,
+            context_budget=deps.settings.llm.context_budget,
+            recorder=deps.recorder(
+                role="worker", mission_id=mission_id, operation_id=operation.id, intent_id=intent_id
+            ),
+        )
+        result.steps += wrap.steps
+        result.prompt_tokens += wrap.prompt_tokens
+        result.completion_tokens += wrap.completion_tokens
+        result.invalid_tool_calls += wrap.invalid_tool_calls
     finish = next((s for s in reversed(result.steps) if s.tool_name == "finish" and s.ok), None)
     outcome = finish.text if finish else f"worker stopped without finishing ({result.stop_reason})"
     await deps.hunt.finish_intent(

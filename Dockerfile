@@ -13,6 +13,7 @@ COPY --from=build /install /usr/local
 WORKDIR /app
 RUN mkdir -p /app/var/evidence && chown -R ogar /app/var
 USER ogar
-ENV OGAR_CONFIG=/app/config.yaml PYTHONUNBUFFERED=1
+# inside the container the API listens on all interfaces; compose publishes it on 127.0.0.1 only
+ENV OGAR_CONFIG=/app/config.yaml OGAR_API__HOST=0.0.0.0 PYTHONUNBUFFERED=1
 EXPOSE 8787
-CMD ["uvicorn", "ogar.api.app:app", "--host", "0.0.0.0", "--port", "8787"]
+CMD ["ogar", "serve"]

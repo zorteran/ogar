@@ -1,8 +1,8 @@
 # Architektura OGAR
 
-Dokument opisuje architekturę docelową i zaznacza, co jest wdrożone po Etapie 0.
-Decyzje z uzasadnieniem: [ADR-001](adr/ADR-001-stack.md), [ADR-002](adr/ADR-002-petla-agentowa.md),
-[ADR-003](adr/ADR-003-model-grafow.md), [ADR-004](adr/ADR-004-abstrakcja-backendow.md).
+Dokument opisuje architekturę po Etapach 0–7. Decyzje z uzasadnieniem są w [ADR-ach](adr/)
+(001 stack, 002 pętla agentowa, 003 grafy, 004 backendy, 005 UI, 006 zdarzenia i silnik,
+007 profile workera, 008 detekcje i actuator, 009 drugi SIEM i środowiska, 010 pamięć, MCP).
 
 ## 1. Idee przeniesione z ARTEX
 
@@ -11,15 +11,15 @@ listing katalogów, kodu nie kopiujemy. Przenosimy wzorce:
 
 | Wzorzec | W OGAR |
 |---|---|
-| Planner jako jedyny producent intencji, budzony zdarzeniami grafu z debounce; większość wybudzeń kończy się zerem intencji; każde wybudzenie to świeża sesja | planner misji (Etap 1) |
+| Planner jako jedyny producent intencji, budzony zdarzeniami grafu z debounce; większość wybudzeń kończy się zerem intencji; każde wybudzenie to świeża sesja | planner misji |
 | Worker wykonuje dokładnie jedną intencję pobraną przez „claim" | worker z profilem `host` / `network` / `cti` |
 | Dwa grafy: współdzielony i per zadanie, spięte anchorami | environment/threat graph + hunt graph + `hunt_anchor` |
 | Strukturę (klucze dedup, relacje) liczy program, nie agent | `graphs/kinds.py`, `services/query.py` |
-| Trwała todolist plannera z zależnościami | todolist per misja (Etap 1) |
-| Przeszukiwanie trace'ów innych workerów | `search_worker_traces` (Etap 1) |
+| Trwała todolist plannera z zależnościami | todolist per misja |
+| Przeszukiwanie trace'ów innych workerów | `search_worker_traces`, `get_worker_trace` |
 | Guard z listą blokad i znacznikiem w audycie | potok guarda + `audit_log` (`query.blocked`) |
 | Nagrywające proxy MITM | query ledger (każde zapytanie do SIEM/Arkime) |
-| Dyrektywa języka doklejana kodem | `language: pl|en` w konfiguracji (Etap 1) |
+| Dyrektywa języka doklejana kodem | `language: pl|en` w konfiguracji, dyrektywa w `agents/deps.py` |
 
 ## 2. Komponenty
 
@@ -34,19 +34,27 @@ CLI / API (FastAPI) ──► services ──► Guard ──► SiemBackend / N
                  Postgres 16 (+pgvector), audit log, LISTEN/NOTIFY*          (* = kolejne etapy)
 ```
 
-| Pakiet | Rola | Etap 0 |
-|---|---|---|
-| `ogar.domain` | modele bez I/O: `Operation`, `Scope`, `Limits`, `Actor`, `TimeRange` | ✔ |
-| `ogar.db` | SQLAlchemy 2 (async), migracje Alembic | ✔ |
-| `ogar.guard` | inspekcja ES|QL, polityka komend, sprawdzanie zakresu | ✔ |
-| `ogar.services.query` | potok guarda — jedyne wejście do backendu SIEM | ✔ |
-| `ogar.backends` | interfejsy, `memory`, `elastic` | ✔ (Arkime: Etap 2) |
-| `ogar.evidence` | store content-addressed, deterministyczne streszczenia | ✔ |
-| `ogar.graphs` | kindy węzłów/krawędzi, store z upsertem po kluczu dedup | ✔ (env, threat) |
-| `ogar.attack` | loader ATT&CK STIX, walidacja technique ID | ✔ |
-| `ogar.discovery` | job budujący environment graph | ✔ |
-| `ogar.agents` | intake, planner, worker, reporter… | Etap 1+ |
-| `ogar.actuator` | akcje zapisujące z approval gate | Etap 2/3 |
+| Pakiet | Rola |
+|---|---|
+| `ogar.domain` | modele bez I/O: `Operation`, `Scope`, `Limits`, `Actor`, `TimeRange` |
+| `ogar.db` | SQLAlchemy 2 (async), migracje Alembic 0001–0004 |
+| `ogar.guard` | inspekcja ES|QL i PPL, allowlista komend, sprawdzanie zakresu |
+| `ogar.services.query` / `.network` | potok guarda dla SIEM i dla Arkime — jedyne wejścia do backendów |
+| `ogar.backends` | interfejsy, `memory`, `elastic`, `opensearch` (PPL), `arkime`; wspólny read-only transport |
+| `ogar.evidence` | store content-addressed (sha256), deterministyczne streszczenia |
+| `ogar.graphs` | kindy węzłów/krawędzi (env, threat, hunt), store z upsertem po kluczu dedup |
+| `ogar.attack` | loader ATT&CK STIX (techniki, taktyki, komponenty danych), walidacja technique ID |
+| `ogar.discovery` | job budujący environment graph |
+| `ogar.hunt` | serwis hunt graph z inwariantami, zdarzenia, misje z alertów, re-run/diff/harmonogramy |
+| `ogar.analytics` | prymitywy: beaconing, DNS, Community ID; renderowanie wyników dla LLM |
+| `ogar.llm`, `ogar.agents` | klient OpenAI-compatible, pętla agentowa, role: intake, planner, worker, reporter, detection_engineer, extractor, mainagent; silnik misji |
+| `ogar.detection` | artefakty reguł, backtest, Suricata, publikacja, Detection Review |
+| `ogar.actuator` | approval gate i executory akcji zapisujących |
+| `ogar.cti`, `ogar.coverage` | ekstrakcja raportów, IOC i sweep; macierz pokrycia, warstwy Navigatora, misje z luk |
+| `ogar.dco` | fazy i checklisty, teren, baseline i anomalie, SITREP/raport/pakiet/AAR, archiwum operacji |
+| `ogar.emulation` | testy Atomic Red Team na hostach z allowlisty, weryfikacja detected/missed |
+| `ogar.memory` | pamięć huntów (embeddingi lub leksykalnie) |
+| `ogar.mcpserver`, `ogar.api`, `ogar.web`, `ogar.cli` | serwer MCP, API z RBAC i SSE, UI bez builda, CLI |
 
 ## 3. Potok guarda
 
@@ -97,17 +105,54 @@ graph: data streamy, źródła danych (`event.dataset`), pola, sondy, istniejąc
 - Reguły z Kibany (tylko odczyt) → `existing_rule` + krawędzie `covers_technique` do threat
   graph; ID techniki nieobecne w lokalnym bundlu trafia do ostrzeżeń, nie do grafu.
 
-## 5. Agenci (Etap 1+, szkic)
+## 5. Agenci i silnik misji
 
-`mission_intake` → hipotezy; `planner` (jedyny producent intencji, wybudzany `LISTEN/NOTIFY`
-z debounce) → intencje z `anchor_ids` i profilem; `worker` × N wykonuje jedną intencję przez
-`QueryService`; `detection_engineer`, `reporter`, `extractor`, `mainagent`. Pętla agentowa:
-ADR-002. Hipotezy zamyka `conclude_hypothesis`; store odmawia `refuted`, gdy żadna sonda nie
-widzi ruchu, którego hipoteza dotyczy.
+| Rola | Co robi | Narzędzia (mały zestaw, ścisłe JSON Schema) |
+|---|---|---|
+| `mission_intake` | wejście (tekst, technika, CTI, alert, anomalia) → 1–2 hipotezy; sprawdza telemetrię w environment graph; dostaje wspomnienia z pamięci huntów | `propose_hypothesis`, `done` |
+| `planner` | jedyny producent intencji; rozstrzyga hipotezy; zamyka misję | `assign_intent`, `conclude_hypothesis`, `todo_add`, `todo_done`, `close_mission`, `done` |
+| `worker` | jedna intencja, profil `network` / `pcap` / `host` / `cti` (ADR-007) | zapytania i analityka przez guard, `pivot_community_id`, `record_*`, `finish` |
+| `detection_engineer` | finding → reguła + walidacja + backtest + triage guide | `propose_elastic_rule`, `propose_suricata_rule` |
+| `extractor` | raport CTI → TTP z dosłownym cytatem | `report_ttp`, `search_techniques`, `done` |
+| `reporter` | tylko akapit podsumowania; treść raportów składa program | — |
+| `mainagent` | czat HITL w misji: odpowiedzi ze stanu, hipoteza, wskazówka, decyzja o tropie | `add_hypothesis`, `add_hint`, `set_lead`, `answer` |
+
+Silnik (ADR-006): intake → [wybudzenie plannera → workery wykonują intencje → zmiana grafu →
+debounce → kolejne wybudzenie]* → zamknięcie → raport PEAK → zapis do pamięci huntów.
+Każde wybudzenie plannera to świeża sesja nad bieżącym stanem; ciągłość daje graf i todolist.
+
+Reguły egzekwowane w `hunt/service.py`, niezależnie od tego, co „wymyśli" model:
+
+- technique ID musi być ważne w lokalnym bundlu ATT&CK;
+- obserwacja wymaga udanego zapytania z ledgera z zapisanym dowodem; finding wymaga obserwacji;
+- hipoteza bez dostępnej telemetrii powstaje od razu jako `inconclusive` z węzłem `gap`;
+- `refuted` jest odrzucane, gdy żadna sonda nie widzi ruchu, którego hipoteza dotyczy
+  (widoczność `unknown` nigdy nie liczy się jako „widzi") — zostaje `inconclusive` + `gap`;
+- limit intencji na hipotezę i budżet zapytań per intent/misja.
+
+## 5a. Sieć ↔ host
+
+`pivot_community_id` w jednym wywołaniu zwraca skorelowane: logi Zeek, alerty/flow Suricaty,
+zdarzenia sieciowe z endpointów (z procesem odpowiedzialnym za ruch) oraz sesje Arkime z
+referencją PCAP w evidence store i deep linkiem do UI. Fallback bez Community ID: 5-tuple.
+Nazwę pola Community ID w Arkime system odczytuje z API viewera.
+
+## 5b. Detekcje, CTI, pokrycie, DCO
+
+- **Detekcje** (ADR-008): kandydat = reguła + testy/backtest + triage guide; publikacja tylko
+  jako akcja czekająca na „Approve".
+- **Coverage engine**: technika × (telemetria host? telemetria sieciowa i która sonda? reguła?
+  hunt? wynik), liczona z trzech grafów; cztery warstwy ATT&CK Navigator; misje z luk według
+  priorytetu (relewancja aktora/raportu × brak pokrycia × dostępność telemetrii).
+- **IOC sweep**: deterministyczny, bez LLM, z własnym cyklem życia wskaźników.
+- **Tryb DCO**: fazy z checklistami liczonymi z faktów, baseline i anomalie (key terrain
+  podnosi wynik), SITREP, raport końcowy, pakiet przekazania (ZIP), AAR, eksport/import operacji
+  z weryfikacją bezstratności (`digest`).
 
 ## 6. Wdrożenie
 
-`docker-compose.yml`: `postgres` (pgvector) + `api`, porty na 127.0.0.1. Konfiguracja:
+`docker-compose.yml`: `postgres` (pgvector) + `api` (`ogar serve`), porty na 127.0.0.1; API
+wymaga tokenu z rolą (ADR-009), TLS włącza `api.tls_cert`/`api.tls_key`. Konfiguracja:
 `config.yaml` + zmienne `OGAR_*` (sekrety tylko w środowisku). Lab: `docker-compose.lab.yml`
 (Elasticsearch, Kibana, Filebeat, jednorazowe Zeek/Suricata/Arkime) i `lab/replay_pcap.sh`.
 Paczkę do sieci izolowanej buduje `scripts/fetch_offline_bundle.sh`.
