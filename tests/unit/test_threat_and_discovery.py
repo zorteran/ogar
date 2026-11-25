@@ -47,7 +47,7 @@ async def test_stix_loader_builds_threat_graph_and_is_idempotent(sessions: Sessi
         again = await load_bundle(session, BUNDLE, classification="JAWNE", actor=SYSTEM)
     assert again.edges == 0
     async with sessions() as session:
-        assert await session.scalar(select(func.count()).select_from(GraphNodeRow)) == 8
+        assert await session.scalar(select(func.count()).select_from(GraphNodeRow)) == 9
         tool = await store.find_node(
             session, graph=Graph.THREAT, scope=GLOBAL_SCOPE, kind="malware", dedup_key="S0002"
         )

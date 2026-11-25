@@ -84,9 +84,53 @@ class EcsField(Props):
         return self.name
 
 
+class ThreatFocus(Props):
+    """What matters to the protected organisation: actors, reports, techniques of interest."""
+
+    actor_ids: list[str] = Field(default_factory=list)
+    technique_ids: list[str] = Field(default_factory=list)
+    report_ids: list[str] = Field(default_factory=list)
+
+    def dedup_key(self) -> str:
+        return "focus"
+
+
+class KeyTerrain(Props):
+    """A system or service the mission of the protected organisation depends on."""
+
+    name: str
+    terrain_kind: str = "system"  # system | service | data | account
+    hosts: list[str] = Field(default_factory=list)
+    ips: list[str] = Field(default_factory=list)
+    segment: str | None = None
+    criticality: Literal["low", "medium", "high", "critical"] = "high"
+    owner: str | None = None
+    note: str | None = None
+
+    def dedup_key(self) -> str:
+        return self.name.lower()
+
+
+class Baseline(Props):
+    """Deterministic reference picture of normal activity for one time window."""
+
+    label: str
+    window_from: str
+    window_to: str
+    computed_at: str
+    #: section -> [[key, count], ...] (top talkers, services, external destinations, ...)
+    sections: dict[str, list[tuple[str, int]]] = Field(default_factory=dict)
+    skipped: dict[str, str] = Field(default_factory=dict)
+    ledger_ids: list[str] = Field(default_factory=list)
+
+    def dedup_key(self) -> str:
+        return self.label.lower()
+
+
 class NetworkSegment(Props):
     name: str
     cidrs: list[str] = Field(default_factory=list)
+    description: str | None = None
 
     def dedup_key(self) -> str:
         return self.name.lower()
@@ -115,13 +159,52 @@ class Technique(Props):
     stix_id: str
     tactics: list[str] = Field(default_factory=list)
     platforms: list[str] = Field(default_factory=list)
+    #: ATT&CK data component names that can reveal the technique (e.g. "Process Creation")
     data_sources: list[str] = Field(default_factory=list)
+    summary: str = ""
     is_subtechnique: bool = False
     revoked: bool = False
     deprecated: bool = False
 
     def dedup_key(self) -> str:
         return self.technique_id.upper()
+
+
+class Tactic(Props):
+    tactic_id: str  # TA0011
+    name: str
+    shortname: str  # command-and-control (as used in technique kill-chain phases)
+
+    def dedup_key(self) -> str:
+        return self.shortname
+
+
+class CtiReport(Props):
+    title: str
+    sha256: str
+    source: str = ""
+    media_type: str = "text/plain"
+    technique_ids: list[str] = Field(default_factory=list)
+    actor_ids: list[str] = Field(default_factory=list)
+    ioc_count: int = 0
+
+    def dedup_key(self) -> str:
+        return self.sha256
+
+
+class Ioc(Props):
+    """Indicator with its own lifecycle, separate from hunts and detections."""
+
+    ioc_type: Literal["ipv4", "domain", "url", "sha256", "sha1", "md5", "email"]
+    value: str
+    status: Literal["active", "expired", "false_positive"] = "active"
+    first_reported: str | None = None
+    expires: str | None = None
+    last_sighting: str | None = None
+    sightings: int = 0
+
+    def dedup_key(self) -> str:
+        return f"{self.ioc_type}:{self.value.lower()}"
 
 
 class ThreatEntity(Props):
@@ -264,10 +347,16 @@ NODE_KINDS: dict[Graph, dict[str, type[Props]]] = {
         "sensor": Sensor,
         "ecs_field": EcsField,
         "network_segment": NetworkSegment,
+        "threat_focus": ThreatFocus,
+        "key_terrain": KeyTerrain,
+        "baseline": Baseline,
         "existing_rule": ExistingRule,
     },
     Graph.THREAT: {
         "technique": Technique,
+        "tactic": Tactic,
+        "cti_report": CtiReport,
+        "ioc": Ioc,
         "actor": ThreatEntity,
         "malware": ThreatEntity,
         "campaign": ThreatEntity,

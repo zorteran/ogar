@@ -19,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ogar.audit import log as audit
 from ogar.domain.models import Actor
 from ogar.graphs import store
-from ogar.graphs.kinds import GLOBAL_SCOPE, Graph, Props, Technique, ThreatEntity
+from ogar.graphs.kinds import GLOBAL_SCOPE, Graph, Props, Tactic, Technique, ThreatEntity
 
 TECHNIQUE_ID_RE = re.compile(r"^T\d{4}(?:\.\d{3})?$")
 
@@ -60,6 +60,27 @@ def _flags(obj: dict[str, Any]) -> dict[str, bool]:
     }
 
 
+def _technique_components(objects: list[dict[str, Any]]) -> dict[str, set[str]]:
+    """technique STIX id -> data component names, via detection strategies and analytics.
+
+    ATT&CK v18+ dropped ``x_mitre_data_sources`` from techniques: a detection strategy
+    ``detects`` a technique, lists analytics, and each analytic references data components.
+    """
+    by_id = {o["id"]: o for o in objects if "id" in o}
+    out: dict[str, set[str]] = {}
+    for rel in objects:
+        if rel.get("type") != "relationship" or rel.get("relationship_type") != "detects":
+            continue
+        strategy = by_id.get(rel.get("source_ref", ""), {})
+        names = out.setdefault(rel.get("target_ref", ""), set())
+        for analytic_ref in strategy.get("x_mitre_analytic_refs", []):
+            for log in by_id.get(analytic_ref, {}).get("x_mitre_log_source_references", []):
+                component = by_id.get(log.get("x_mitre_data_component_ref", ""), {})
+                if component.get("name"):
+                    names.add(component["name"])
+    return out
+
+
 def parse_bundle(
     bundle: dict[str, Any],
 ) -> tuple[dict[str, list[tuple[str, Props]]], list[tuple[str, str, str]]]:
@@ -68,11 +89,13 @@ def parse_bundle(
         raise ValueError("not a STIX bundle")
     by_kind: dict[str, list[tuple[str, Props]]] = {
         "technique": [],
+        "tactic": [],
         "actor": [],
         "malware": [],
         "campaign": [],
     }
     relationships: list[tuple[str, str, str]] = []
+    components = _technique_components(bundle["objects"])
     for obj in bundle["objects"]:
         otype = obj.get("type")
         if otype == "attack-pattern":
@@ -92,12 +115,27 @@ def parse_bundle(
                             if p.get("kill_chain_name") == "mitre-attack"
                         ],
                         platforms=obj.get("x_mitre_platforms", []),
-                        data_sources=obj.get("x_mitre_data_sources", []),
+                        data_sources=obj.get("x_mitre_data_sources")
+                        or sorted(components.get(obj["id"], ())),
+                        summary=" ".join(str(obj.get("description", "")).split())[:300],
                         is_subtechnique=bool(obj.get("x_mitre_is_subtechnique", False)),
                         **_flags(obj),
                     ),
                 )
             )
+        elif otype == "x-mitre-tactic":
+            ext = _external_id(obj)
+            if ext and obj.get("x_mitre_shortname"):
+                by_kind["tactic"].append(
+                    (
+                        obj["id"],
+                        Tactic(
+                            tactic_id=ext,
+                            name=obj.get("name", ""),
+                            shortname=obj["x_mitre_shortname"],
+                        ),
+                    )
+                )
         elif otype in _ENTITY_KIND:
             ext = _external_id(obj)
             if ext is None:

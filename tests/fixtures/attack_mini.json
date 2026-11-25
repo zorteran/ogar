@@ -16,6 +16,8 @@
      "external_references": [{"source_name": "mitre-attack", "external_id": "T1064"}]},
     {"type": "attack-pattern", "id": "attack-pattern--5", "name": "CAPEC only",
      "external_references": [{"source_name": "capec", "external_id": "CAPEC-1"}]},
+    {"type": "x-mitre-tactic", "id": "x-mitre-tactic--1", "name": "Execution", "x_mitre_shortname": "execution",
+     "external_references": [{"source_name": "mitre-attack", "external_id": "TA0002"}]},
     {"type": "intrusion-set", "id": "intrusion-set--1", "name": "APT Test", "aliases": ["APT Test", "Fancy Test"],
      "external_references": [{"source_name": "mitre-attack", "external_id": "G0001"}]},
     {"type": "malware", "id": "malware--1", "name": "TestRAT",
