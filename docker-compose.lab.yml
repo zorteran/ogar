@@ -1,0 +1,103 @@
+# OGAR development lab: Elasticsearch + Kibana + Filebeat (Zeek/Suricata modules) and one-shot
+# Zeek / Suricata / Arkime containers that replay PCAPs (see lab/replay_pcap.sh).
+#
+#   docker compose -f docker-compose.lab.yml up -d
+#   lab/replay_pcap.sh lab/pcap/sample.pcap
+#
+# Lab only. Passwords below are throw-away defaults; nothing here is meant for a real network.
+name: ogar-lab
+
+x-elastic-version: &es_image docker.elastic.co/elasticsearch/elasticsearch:${ELASTIC_VERSION:-9.3.0}
+
+services:
+  elasticsearch:
+    image: *es_image
+    environment:
+      discovery.type: single-node
+      ES_JAVA_OPTS: -Xms1g -Xmx1g
+      ELASTIC_PASSWORD: ${LAB_ELASTIC_PASSWORD:-ogar-lab-elastic}
+      xpack.security.enabled: "true"
+      xpack.security.http.ssl.enabled: "false"
+      xpack.security.authc.api_key.enabled: "true"
+      xpack.license.self_generated.type: basic
+    ports: ["127.0.0.1:9200:9200"]
+    volumes: [esdata:/usr/share/elasticsearch/data]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s -u elastic:$$ELASTIC_PASSWORD http://localhost:9200/_cluster/health | grep -qE 'green|yellow'"]
+      interval: 5s
+      retries: 60
+
+  # sets the kibana_system password once Elasticsearch is up
+  es-setup:
+    image: *es_image
+    depends_on:
+      elasticsearch: {condition: service_healthy}
+    environment:
+      ELASTIC_PASSWORD: ${LAB_ELASTIC_PASSWORD:-ogar-lab-elastic}
+      KIBANA_PASSWORD: ${LAB_KIBANA_PASSWORD:-ogar-lab-kibana}
+    command: >
+      bash -c 'curl -sf -u elastic:$$ELASTIC_PASSWORD -H "Content-Type: application/json"
+      -X POST http://elasticsearch:9200/_security/user/kibana_system/_password
+      -d "{\"password\":\"$$KIBANA_PASSWORD\"}" && echo " kibana_system password set"'
+    restart: "no"
+
+  kibana:
+    image: docker.elastic.co/kibana/kibana:${ELASTIC_VERSION:-9.3.0}
+    depends_on:
+      es-setup: {condition: service_completed_successfully}
+    environment:
+      ELASTICSEARCH_HOSTS: http://elasticsearch:9200
+      ELASTICSEARCH_USERNAME: kibana_system
+      ELASTICSEARCH_PASSWORD: ${LAB_KIBANA_PASSWORD:-ogar-lab-kibana}
+      XPACK_ENCRYPTEDSAVEDOBJECTS_ENCRYPTIONKEY: ogar-lab-0123456789abcdef0123456789abcdef
+      TELEMETRY_OPTIN: "false"
+    ports: ["127.0.0.1:5601:5601"]
+
+  filebeat:
+    image: docker.elastic.co/beats/filebeat:${ELASTIC_VERSION:-9.3.0}
+    depends_on:
+      elasticsearch: {condition: service_healthy}
+    user: root
+    command: ["filebeat", "-e", "--strict.perms=false"]
+    environment:
+      ELASTIC_PASSWORD: ${LAB_ELASTIC_PASSWORD:-ogar-lab-elastic}
+    volumes:
+      - ./lab/filebeat/filebeat.yml:/usr/share/filebeat/filebeat.yml:ro
+      - ./lab/data:/lab-data:ro
+      - fbdata:/usr/share/filebeat/data
+
+  zeek:
+    image: zeek/zeek:lts
+    profiles: [replay]
+    working_dir: /lab-data/zeek
+    volumes:
+      - ./lab/pcap:/pcap:ro
+      - ./lab/data:/lab-data
+
+  suricata:
+    image: jasonish/suricata:latest
+    profiles: [replay]
+    entrypoint: ["suricata"]
+    volumes:
+      - ./lab/pcap:/pcap:ro
+      - ./lab/data:/lab-data
+      - ./lab/suricata/local.rules:/etc/suricata/rules/local.rules:ro
+
+  arkime:
+    image: ghcr.io/arkime/arkime/arkime:v5-latest
+    profiles: [arkime]
+    depends_on:
+      elasticsearch: {condition: service_healthy}
+    environment:
+      ARKIME__elasticsearch: http://elasticsearch:9200
+      ARKIME__elasticsearchBasicAuth: elastic:${LAB_ELASTIC_PASSWORD:-ogar-lab-elastic}
+      ARKIME__passwordSecret: ogar-lab-arkime
+      ARKIME__pcapDir: /lab-data/arkime-pcap
+    ports: ["127.0.0.1:8005:8005"]
+    volumes:
+      - ./lab/pcap:/pcap:ro
+      - ./lab/data:/lab-data
+
+volumes:
+  esdata:
+  fbdata:

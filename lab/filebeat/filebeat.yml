@@ -1,0 +1,26 @@
+# Lab shipper: Zeek JSON logs and Suricata EVE -> Elasticsearch (ECS, via Filebeat modules).
+filebeat.modules:
+  - module: zeek
+    connection: {enabled: true, var.paths: ["/lab-data/zeek/conn.log"]}
+    dns: {enabled: true, var.paths: ["/lab-data/zeek/dns.log"]}
+    http: {enabled: true, var.paths: ["/lab-data/zeek/http.log"]}
+    ssl: {enabled: true, var.paths: ["/lab-data/zeek/ssl.log"]}
+    x509: {enabled: true, var.paths: ["/lab-data/zeek/x509.log"]}
+    files: {enabled: true, var.paths: ["/lab-data/zeek/files.log"]}
+    notice: {enabled: true, var.paths: ["/lab-data/zeek/notice.log"]}
+    weird: {enabled: true, var.paths: ["/lab-data/zeek/weird.log"]}
+  - module: suricata
+    eve: {enabled: true, var.paths: ["/lab-data/suricata/eve.json"]}
+
+processors:
+  - add_fields:
+      target: observer
+      fields: {name: sonda-lab-01}
+
+output.elasticsearch:
+  hosts: ["http://elasticsearch:9200"]
+  username: elastic
+  password: "${ELASTIC_PASSWORD}"
+
+setup.ilm.enabled: false
+logging.level: warning

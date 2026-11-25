@@ -1,0 +1,16 @@
+# OGAR config for the local lab (docker-compose.lab.yml). The API key comes from the
+# environment: export OGAR_SIEM__ELASTIC__API_KEY="$(lab/make_api_key.sh 'filebeat-*')"
+language: pl
+database:
+  url: postgresql+asyncpg://ogar:ogar@127.0.0.1:5432/ogar
+evidence:
+  root: var/evidence
+siem:
+  backend: elastic
+  elastic:
+    url: http://127.0.0.1:9200
+    kibana_url: http://127.0.0.1:5601
+    kibana_space: default
+classification:
+  levels: [JAWNE, ZASTRZEZONE]
+  default: JAWNE
