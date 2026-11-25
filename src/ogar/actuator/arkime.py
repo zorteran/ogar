@@ -1,0 +1,47 @@
+"""Arkime actions: tag the sessions a mission points at, start a packet hunt."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any
+
+from ogar.backends.registry import create_arkime_writer
+from ogar.config import Settings
+from ogar.domain.models import Operation, TimeRange
+
+TAG_SESSIONS = "arkime.tag_sessions"
+PACKET_HUNT = "arkime.hunt"
+
+
+async def tag_sessions(
+    settings: Settings, operation: Operation, params: dict[str, Any]
+) -> dict[str, Any]:
+    writer = create_arkime_writer(settings)
+    try:
+        result: dict[str, Any] = await writer.add_tags(
+            list(params["session_ids"]), list(params["tags"])
+        )
+        return result
+    finally:
+        await writer.aclose()
+
+
+async def packet_hunt(
+    settings: Settings, operation: Operation, params: dict[str, Any]
+) -> dict[str, Any]:
+    window = TimeRange(
+        start=max(datetime.fromisoformat(params["time_from"]), operation.scope.time_from),
+        end=min(datetime.fromisoformat(params["time_to"]), operation.scope.time_to),
+    )
+    writer = create_arkime_writer(settings)
+    try:
+        result: dict[str, Any] = await writer.create_hunt(
+            name=str(params["name"]),
+            expression=str(params["expression"]),
+            search=str(params["search"]),
+            time_range=window,
+            total=int(params.get("total", 1000)),
+        )
+        return result
+    finally:
+        await writer.aclose()

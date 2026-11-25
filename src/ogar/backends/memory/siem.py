@@ -228,20 +228,51 @@ class MemorySiemBackend:
 
     @staticmethod
     def _where(toks: list[Token], doc: Doc, need: Any) -> bool:
-        ok = True
-        i = 0
-        while i < len(toks):
-            if toks[i].text.upper() == "AND":
-                i += 1
-                continue
-            if i + 2 >= len(toks) or toks[i + 1].text not in ("==", "!="):
-                raise _Invalid("memory backend WHERE supports only `field ==|!= literal [AND ...]`")
-            name = need(toks[i].text.strip("`"))
-            value = _literal(toks[i + 2])
-            match = doc.get(name) == value
-            ok = ok and (match if toks[i + 1].text == "==" else not match)
-            i += 3
-        return ok
+        """``field ==|!= literal`` terms combined with AND / OR and parentheses."""
+        pos = 0
+
+        def peek() -> str:
+            return toks[pos].text.upper() if pos < len(toks) else ""
+
+        def factor() -> bool:
+            nonlocal pos
+            if peek() == "(":
+                pos += 1
+                value = expr()
+                if peek() != ")":
+                    raise _Invalid("unbalanced parentheses in WHERE")
+                pos += 1
+                return value
+            if pos + 2 >= len(toks) or toks[pos + 1].text not in ("==", "!="):
+                raise _Invalid(
+                    "memory backend WHERE supports only `field ==|!= literal` with AND/OR"
+                )
+            name = need(toks[pos].text.strip("`"))
+            match = doc.get(name) == _literal(toks[pos + 2])
+            result = match if toks[pos + 1].text == "==" else not match
+            pos += 3
+            return result
+
+        def term() -> bool:
+            nonlocal pos
+            value = factor()
+            while peek() == "AND":
+                pos += 1
+                value = factor() and value
+            return value
+
+        def expr() -> bool:
+            nonlocal pos
+            value = term()
+            while peek() == "OR":
+                pos += 1
+                value = term() or value
+            return value
+
+        result = expr()
+        if pos != len(toks):
+            raise _Invalid(f"unexpected token {toks[pos].text!r} in WHERE")
+        return result
 
     @staticmethod
     def _stats(cmd: Command, rows: list[Doc], need: Any) -> tuple[list[Doc], list[str]]:

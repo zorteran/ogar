@@ -60,7 +60,8 @@ class MemoryNetworkBackend:
         keep = {
             k: v
             for k, v in sess.items()
-            if k not in ("node", "id", "payload") and (fields is None or k in fields)
+            if k not in ("node", "id", "payload")
+            and (not fields or k in fields or k in ("firstPacket", "communityId"))
         }
         return NetSession(node=sess["node"], id=sess["id"], fields=keep)
 
