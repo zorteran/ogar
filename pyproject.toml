@@ -51,7 +51,10 @@ ignore = ["S101", "RUF001", "RUF002", "RUF003"]
 "tests/**" = ["S", "B011", "E501"]
 "src/ogar/db/alembic/**" = ["E501"]
 "src/ogar/cli/**" = ["B008"]
-"lab/**" = ["E501", "S"]
+"lab/**" = ["E501", "S", "SIM105"]
+"src/ogar/agents/reporter.py" = ["E501"]
+"src/ogar/evals/golden.py" = ["E501"]
+"src/ogar/agents/worker_tools.py" = ["E501"]
 
 [tool.mypy]
 python_version = "3.12"
@@ -72,9 +75,12 @@ addopts = "-m 'not integration' -q"
 root_package = "ogar"
 
 [[tool.importlinter.contracts]]
-name = "Elastic-specific code stays inside ogar.backends.elastic"
+name = "Backend-specific code stays inside its backend package"
 type = "forbidden"
 source_modules = [
+    "ogar.actuator",
+    "ogar.agents",
+    "ogar.analytics",
     "ogar.api",
     "ogar.attack",
     "ogar.audit",
@@ -86,9 +92,12 @@ source_modules = [
     "ogar.db",
     "ogar.discovery",
     "ogar.domain",
+    "ogar.evals",
     "ogar.evidence",
     "ogar.graphs",
     "ogar.guard",
+    "ogar.hunt",
+    "ogar.llm",
     "ogar.services",
 ]
-forbidden_modules = ["ogar.backends.elastic"]
+forbidden_modules = ["ogar.backends.elastic", "ogar.backends.arkime"]

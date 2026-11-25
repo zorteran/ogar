@@ -57,7 +57,8 @@ Nowa migracja: zmień `src/ogar/db/models.py`, potem `alembic revision --autogen
 - Klucze dedup, hashe zapytań, relacje strukturalne liczy program (`graphs/kinds.py`,
   `services/query.py`), nigdy LLM.
 - Decyzje architektoniczne → nowy ADR w `docs/adr/`. Zmiany → `docs/CHANGELOG.md`.
-- Praca etapami: po etapie testy zielone, changelog, demo-skrypt i **stop do akceptacji**.
+- Praca etapami: po etapie testy zielone, changelog, demo-skrypt, commit — i od razu kolejny
+  etap (właściciel zrezygnował z akceptacji między etapami 2026-11-25).
 
 ## Licencje
 
