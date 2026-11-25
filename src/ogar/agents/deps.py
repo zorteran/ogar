@@ -1,0 +1,71 @@
+"""What agents need to do their job, bundled once."""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+
+from ogar.actuator.service import Actuator
+from ogar.agents.loop import Step
+from ogar.config import Settings
+from ogar.db.models import AgentStepRow
+from ogar.db.session import SessionFactory
+from ogar.hunt.service import HuntService
+from ogar.llm.client import LLMClient
+from ogar.services.network import NetworkService
+from ogar.services.query import QueryService
+
+LANGUAGE_NAMES = {"pl": "Polish", "en": "English"}
+
+
+@dataclass
+class Deps:
+    settings: Settings
+    sessions: SessionFactory
+    llm: LLMClient
+    hunt: HuntService
+    query: QueryService
+    net: NetworkService | None = None
+    actuator: Actuator | None = None
+
+    def language_directive(self) -> str:
+        """Appended by code to every system prompt (internal prompts stay English)."""
+        name = LANGUAGE_NAMES[self.settings.language]
+        return (
+            f"\n\nOUTPUT LANGUAGE: every text meant for humans (statements, descriptions, "
+            f"titles, reasons, summaries, reports) MUST be written in {name}. Field names, "
+            "query text, identifiers and technique IDs stay as they are."
+        )
+
+    def recorder(
+        self,
+        *,
+        role: str,
+        mission_id: uuid.UUID | None,
+        operation_id: uuid.UUID | None,
+        intent_id: uuid.UUID | None = None,
+    ) -> Callable[[Step], Awaitable[None]]:
+        run_id = uuid.uuid4()
+
+        async def record(step: Step) -> None:
+            async with self.sessions() as session, session.begin():
+                session.add(
+                    AgentStepRow(
+                        mission_id=mission_id,
+                        operation_id=operation_id,
+                        intent_id=intent_id,
+                        role=role,
+                        run_id=run_id,
+                        kind=step.kind,
+                        tool_name=step.tool_name,
+                        tool_args=step.tool_args,
+                        text=step.text[:8000],
+                        ok=step.ok,
+                        prompt_tokens=step.prompt_tokens,
+                        completion_tokens=step.completion_tokens,
+                        duration_ms=step.duration_ms,
+                    )
+                )
+
+        return record

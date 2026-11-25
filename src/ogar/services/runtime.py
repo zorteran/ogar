@@ -1,0 +1,49 @@
+"""Composition root: build the object graph from settings. CLI, API and engine all use this."""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+from ogar.actuator import arkime as arkime_actions
+from ogar.actuator.service import Actuator
+from ogar.agents.deps import Deps
+from ogar.backends.registry import create_network_backend, create_siem_backend
+from ogar.config import Settings
+from ogar.db.session import make_engine, make_session_factory
+from ogar.evidence.store import FilesystemEvidenceStore
+from ogar.hunt.events import EventBus
+from ogar.hunt.service import HuntService
+from ogar.llm.client import LLMClient, OpenAIChatClient
+from ogar.services.network import NetworkService
+from ogar.services.query import QueryService
+
+
+@asynccontextmanager
+async def runtime(settings: Settings, llm: LLMClient | None = None) -> AsyncIterator[Deps]:
+    engine = make_engine(settings.database.url)
+    sessions = make_session_factory(engine)
+    backend = create_siem_backend(settings)
+    network = create_network_backend(settings)
+    own_llm = OpenAIChatClient(settings.llm) if llm is None else None
+    store = FilesystemEvidenceStore(settings.evidence.root)
+    actuator = Actuator(sessions, settings)
+    actuator.register(arkime_actions.TAG_SESSIONS, arkime_actions.tag_sessions)
+    actuator.register(arkime_actions.PACKET_HUNT, arkime_actions.packet_hunt)
+    try:
+        yield Deps(
+            settings=settings,
+            sessions=sessions,
+            llm=llm or own_llm,  # type: ignore[arg-type]
+            hunt=HuntService(sessions, EventBus()),
+            query=QueryService(sessions, backend, store),
+            net=NetworkService(sessions, network, store) if network is not None else None,
+            actuator=actuator,
+        )
+    finally:
+        if own_llm is not None:
+            await own_llm.aclose()
+        await backend.aclose()
+        if network is not None:
+            await network.aclose()
+        await engine.dispose()

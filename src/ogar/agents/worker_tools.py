@@ -1,0 +1,768 @@
+"""Worker tools. Small sets per profile, strict schemas, bounded text results.
+
+Every tool that touches data goes through ``QueryService`` (guard, ledger, evidence) and
+prints the ``ledger_id`` the worker must cite in ``record_observation``.
+"""
+
+from __future__ import annotations
+
+import re
+import uuid
+from datetime import datetime, timedelta
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+
+from ogar.agents.deps import Deps
+from ogar.agents.loop import Tool, ToolError
+from ogar.analytics import primitives
+from ogar.analytics.community_id import community_id_v1
+from ogar.analytics.render import render_cell, render_outcome, short_id
+from ogar.backends.base import NetSession, QueryLanguage
+from ogar.db.models import AgentStepRow, GraphNodeRow
+from ogar.domain.models import Actor, Operation, QueryContext, TimeRange
+from ogar.hunt.service import HuntError, short
+from ogar.services.network import NetOutcome, NetworkService, session_ref
+from ogar.services.query import QueryOutcome
+
+_NAME = re.compile(r"^[A-Za-z0-9_.\-]+$")
+_FIELD = re.compile(r"^[@A-Za-z_][A-Za-z0-9_.@]*$")
+#: ECS fields shown by the flow pivot, when the environment has them
+PIVOT_FIELDS = (
+    "@timestamp", "event.dataset", "event.action", "source.ip", "source.port", "destination.ip",
+    "destination.port", "network.transport", "network.bytes", "rule.name", "url.original",
+    "dns.question.name", "tls.server.name", "host.name", "process.name", "process.pid",
+    "process.entity_id", "process.executable", "user.name",
+)  # fmt: skip
+
+
+def _dataset(value: str) -> str:
+    if not _NAME.match(value):
+        raise ToolError(f"invalid dataset name {value!r}")
+    return value
+
+
+def _field(value: str) -> str:
+    if not _FIELD.match(value):
+        raise ToolError(f"invalid field name {value!r}")
+    return value
+
+
+def _quote(value: str) -> str:
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+class WorkerContext:
+    def __init__(
+        self, deps: Deps, operation: Operation, mission_id: uuid.UUID, intent_id: uuid.UUID
+    ) -> None:
+        self.deps = deps
+        self.operation = operation
+        self.mission_id = mission_id
+        self.intent_id = intent_id
+        self.actor = Actor(type="agent", id=f"worker:{short(intent_id)}")
+        self.query_ctx = QueryContext(
+            operation=operation, actor=self.actor, mission_id=mission_id, intent_id=intent_id
+        )
+        self.source = ", ".join(operation.scope.index_patterns)
+        #: ledger id (8 hex) -> network session refs found by that call, attached to observations
+        self.net_refs: dict[str, list[dict[str, Any]]] = {}
+
+    async def esql(
+        self, text: str, *, time_range: TimeRange | None = None, analytic: bool = False
+    ) -> QueryOutcome:
+        return await self.deps.query.run(
+            self.query_ctx,
+            language=QueryLanguage.ESQL,
+            text=text,
+            time_range=time_range,
+            analytic=analytic,
+        )
+
+    def rows(self, outcome: QueryOutcome) -> tuple[list[str], list[list[object]]]:
+        if not outcome.ok or outcome.evidence_ref is None:
+            raise ToolError(f"query rejected: {outcome.reason}")
+        return self.deps.query.load_rows(outcome.evidence_ref)
+
+
+# ------------------------------------------------------------------ argument models
+
+
+class EsqlArgs(BaseModel):
+    query: str = Field(description="Full ES|QL query starting with FROM <allowed index pattern>.")
+
+
+class FindFieldsArgs(BaseModel):
+    contains: str = Field(description="Substring of the field name, e.g. 'dns.question'.")
+    dataset: str | None = Field(
+        default=None, description="If set, also count non-null values per field in this dataset."
+    )
+
+
+class StackArgs(BaseModel):
+    dataset: str = Field(description="event.dataset value, e.g. 'zeek.http'.")
+    field: str = Field(description="Field to stack (count per value).")
+    rare: bool = Field(default=False, description="true = least frequent first (rare values).")
+    where: str | None = Field(default=None, description="Optional extra ES|QL condition.")
+
+
+class BeaconArgs(BaseModel):
+    dataset: str = Field(description="Connection-level dataset, e.g. 'zeek.connection'.")
+    where: str | None = Field(default=None, description="Optional extra ES|QL condition.")
+
+
+class DnsArgs(BaseModel):
+    dataset: str = Field(description="DNS dataset, e.g. 'zeek.dns'.")
+
+
+class LongConnArgs(BaseModel):
+    dataset: str = Field(description="Connection-level dataset.")
+    min_seconds: int = Field(default=600, ge=1)
+
+
+class TimelineArgs(BaseModel):
+    host: str = Field(description="host.name value.")
+    timestamp: str = Field(description="ISO 8601 timestamp to centre on.")
+    window_minutes: int = Field(default=5, ge=1, le=120)
+
+
+class ProcessTreeArgs(BaseModel):
+    entity_id: str = Field(description="process.entity_id of the process of interest.")
+
+
+class FirstSeenArgs(BaseModel):
+    dataset: str
+    field: str
+    value: str
+
+
+class PivotArgs(BaseModel):
+    community_id: str | None = Field(
+        default=None, description="network.community_id of the flow, e.g. '1:abc...='."
+    )
+    source_ip: str | None = Field(default=None, description="Only if no community_id is known.")
+    source_port: int | None = None
+    destination_ip: str | None = None
+    destination_port: int | None = None
+    protocol: Literal["tcp", "udp"] = "tcp"
+
+
+class ArkimeSessionsArgs(BaseModel):
+    expression: str = Field(
+        description="Arkime expression, e.g. ip.dst == 203.0.113.7 && port.dst == 80"
+    )
+    fields: list[str] = Field(default_factory=list, description="Extra Arkime fields to show.")
+    limit: int = Field(default=20, ge=1, le=100)
+
+
+class ArkimeUniqueArgs(BaseModel):
+    field: str = Field(description="Arkime field to count values of, e.g. host.dns.")
+    expression: str = Field(default="", description="Optional Arkime expression filter.")
+
+
+class ArkimeSessionArgs(BaseModel):
+    node: str
+    session_id: str
+
+
+class ArkimePayloadArgs(BaseModel):
+    node: str
+    session_id: str
+    max_bytes: int = Field(default=600, ge=1, le=4000)
+
+
+class ObservationArgs(BaseModel):
+    text: str = Field(description="What the data shows, with concrete values.")
+    ledger_id: str = Field(description="ledger_id printed by the query that shows it.")
+    stance: Literal["supports", "refutes", "neutral"] = Field(
+        description="Relation to the hypothesis."
+    )
+
+
+class FindingArgs(BaseModel):
+    title: str
+    description: str = Field(description="What happened, where, when; cite concrete values.")
+    severity: Literal["info", "low", "medium", "high", "critical"]
+    technique_ids: list[str] = Field(default_factory=list, description="ATT&CK IDs like T1071.004.")
+    observation_ids: list[str] = Field(description="Ids returned by record_observation.")
+    entities: list[str] = Field(
+        default_factory=list, description="Key IPs, domains, hosts, users, process names."
+    )
+
+
+class LeadArgs(BaseModel):
+    text: str = Field(description="Something worth a separate look, outside this intent.")
+
+
+class GapArgs(BaseModel):
+    description: str
+    missing: Literal["data_source", "sensor_visibility", "field", "retention", "other"]
+    subject: str | None = Field(default=None, description="Dataset or sensor name concerned.")
+
+
+class TraceSearchArgs(BaseModel):
+    query: str = Field(description="Text to look for in other workers' steps.")
+
+
+class TraceGetArgs(BaseModel):
+    intent_id: str = Field(description="Intent id (8 hex chars) from search_worker_traces.")
+
+
+class FinishArgs(BaseModel):
+    outcome: str = Field(description="2-4 sentences: what you checked and what you concluded.")
+
+
+# ------------------------------------------------------------------ tool builders
+
+
+def build_worker_tools(ctx: WorkerContext, profile: str) -> list[Tool]:
+    hunt = ctx.deps.hunt
+
+    async def esql_query(args: EsqlArgs) -> str:
+        return render_outcome(await ctx.esql(args.query))
+
+    async def find_fields(args: FindFieldsArgs) -> str:
+        fields = await ctx.deps.query.known_fields(ctx.operation.scope.index_patterns)
+        needle = args.contains.lower()
+        matches = sorted(n for n in fields if needle in n.lower())[:40]
+        if not matches:
+            return f"no field name contains {args.contains!r}"
+        if args.dataset is None:
+            return "\n".join(f"{n} ({'/'.join(fields[n].types)})" for n in matches)
+        counted = matches[:15]
+        stats = ", ".join(f"c{i} = COUNT({f})" for i, f in enumerate(counted))
+        outcome = await ctx.esql(
+            f"FROM {ctx.source} | WHERE event.dataset == {_quote(_dataset(args.dataset))} "
+            f"| STATS total = COUNT(*), {stats}"
+        )
+        columns, rows = ctx.rows(outcome)
+        row = dict(zip(columns, rows[0], strict=False)) if rows else {}
+        lines = [f"dataset {args.dataset}: {row.get('total', 0)} documents; non-null values:"]
+        lines += [f"  {f}: {row.get(f'c{i}', 0)}" for i, f in enumerate(counted)]
+        return "\n".join(lines)
+
+    async def stack_values(args: StackArgs) -> str:
+        where = f" AND ({args.where})" if args.where else ""
+        order = "ASC" if args.rare else "DESC"
+        outcome = await ctx.esql(
+            f"FROM {ctx.source} | WHERE event.dataset == {_quote(_dataset(args.dataset))}{where} "
+            f"| STATS count = COUNT(*) BY {_field(args.field)} | SORT count {order} | LIMIT 25"
+        )
+        return render_outcome(outcome)
+
+    async def beacon_stats(args: BeaconArgs) -> str:
+        where = f" AND ({args.where})" if args.where else ""
+        outcome = await ctx.esql(
+            f"FROM {ctx.source} | WHERE event.dataset == {_quote(_dataset(args.dataset))}{where} "
+            "| KEEP @timestamp, source.ip, destination.ip, destination.port | SORT @timestamp ASC",
+            analytic=True,
+        )
+        columns, rows = ctx.rows(outcome)
+        idx = {name: i for i, name in enumerate(columns)}
+        events = [
+            (
+                r[idx["@timestamp"]],
+                str(r[idx["source.ip"]]),
+                str(r[idx["destination.ip"]]),
+                r[idx["destination.port"]],
+            )
+            for r in rows
+            if r[idx["source.ip"]] and r[idx["destination.ip"]]
+        ]
+        found = primitives.beacon_stats(events)  # type: ignore[arg-type]
+        head = f"ledger_id: {short_id(outcome.ledger_id)} | connections analysed: {len(events)}"
+        if outcome.summary and outcome.summary.truncated:
+            head += " (TRUNCATED: narrow with `where`)"
+        if not found:
+            return head + "\nno source/destination pair with >= 8 connections"
+        lines = [head, "score 0..1 (1 = perfectly regular and persistent):"]
+        lines += [
+            f"  score={c.score} {c.source} -> {c.destination}:{c.port} conns={c.connections} "
+            f"median_interval={c.median_interval_s}s jitter_cv={c.jitter_cv} "
+            f"over={c.duration_s}s"
+            for c in found
+        ]
+        return "\n".join(lines)
+
+    async def dns_stats(args: DnsArgs) -> str:
+        known = await ctx.deps.query.known_fields(ctx.operation.scope.index_patterns)
+        reg = "dns.question.registered_domain"
+        by = f"dns.question.name, {reg}" if reg in known else "dns.question.name"
+        outcome = await ctx.esql(
+            f"FROM {ctx.source} | WHERE event.dataset == {_quote(_dataset(args.dataset))} "
+            f"AND dns.question.name IS NOT NULL | STATS count = COUNT(*) BY {by} | SORT count DESC",
+            analytic=True,
+        )
+        columns, rows = ctx.rows(outcome)
+        idx = {name: i for i, name in enumerate(columns)}
+        names = [
+            (
+                str(r[idx["dns.question.name"]]),
+                int(r[idx["count"]]),  # type: ignore[call-overload]
+                str(r[idx[reg]]) if reg in idx and r[idx[reg]] else None,
+            )
+            for r in rows
+        ]
+        found = primitives.dns_stats(names)
+        head = f"ledger_id: {short_id(outcome.ledger_id)} | distinct query names: {len(names)}"
+        if not found:
+            return head + "\nno domain with >= 10 queries"
+        lines = [head, "score 0..1 (1 = many unique, long, high-entropy subdomains):"]
+        lines += [
+            f"  score={d.score} {d.domain} queries={d.queries} unique_names={d.unique_names} "
+            f"avg_subdomain_len={d.avg_subdomain_len} max_label_len={d.max_label_len} "
+            f"entropy={d.avg_entropy}" + (f" e.g. {d.examples[-1]}" if d.examples else "")
+            for d in found
+        ]
+        return "\n".join(lines)
+
+    async def long_connections(args: LongConnArgs) -> str:
+        nanos = args.min_seconds * 1_000_000_000
+        outcome = await ctx.esql(
+            f"FROM {ctx.source} | WHERE event.dataset == {_quote(_dataset(args.dataset))} "
+            f"AND event.duration >= {nanos} "
+            "| EVAL seconds = event.duration / 1000000000 "
+            "| KEEP @timestamp, source.ip, destination.ip, destination.port, seconds, "
+            "network.bytes, network.community_id | SORT seconds DESC | LIMIT 25"
+        )
+        return render_outcome(outcome)
+
+    async def timeline_around(args: TimelineArgs) -> str:
+        try:
+            centre = datetime.fromisoformat(args.timestamp.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise ToolError(f"timestamp is not ISO 8601: {args.timestamp}") from exc
+        if centre.tzinfo is None:
+            raise ToolError("timestamp needs a timezone, e.g. 2026-11-25T18:30:00Z")
+        delta = timedelta(minutes=args.window_minutes)
+        scope = ctx.operation.scope
+        window = TimeRange(
+            start=max(centre - delta, scope.time_from), end=min(centre + delta, scope.time_to)
+        )
+        outcome = await ctx.esql(
+            f"FROM {ctx.source} | WHERE host.name == {_quote(args.host)} "
+            "| KEEP @timestamp, event.dataset, event.action, process.name, process.command_line, "
+            "process.parent.name, user.name, destination.ip, file.path "
+            "| SORT @timestamp ASC | LIMIT 200",
+            time_range=window,
+        )
+        return render_outcome(outcome)
+
+    async def process_tree(args: ProcessTreeArgs) -> str:
+        eid = _quote(args.entity_id)
+        outcome = await ctx.esql(
+            f"FROM {ctx.source} | WHERE process.entity_id == {eid} "
+            f"OR process.parent.entity_id == {eid} "
+            "| KEEP @timestamp, host.name, process.entity_id, process.parent.entity_id, "
+            "process.name, process.command_line, process.parent.name, user.name, event.action "
+            "| SORT @timestamp ASC | LIMIT 100"
+        )
+        return render_outcome(outcome)
+
+    async def first_seen(args: FirstSeenArgs) -> str:
+        outcome = await ctx.esql(
+            f"FROM {ctx.source} | WHERE event.dataset == {_quote(_dataset(args.dataset))} "
+            f"AND {_field(args.field)} == {_quote(args.value)} "
+            "| STATS first_seen = MIN(@timestamp), last_seen = MAX(@timestamp), count = COUNT(*)"
+        )
+        return render_outcome(outcome)
+
+    # ---------------------------------------------------------------- network evidence
+
+    def _session_line(sess: NetSession) -> str:
+        f = sess.fields
+        extra = " ".join(
+            f"{k}={render_cell(v)}"
+            for k, v in f.items()
+            if not k.startswith(("source.", "destination.", "network.", "client.", "server."))
+            and k not in ("firstPacket", "lastPacket", "ipProtocol", "nodehost")
+        )
+        return (
+            f"  {sess.node}/{sess.id} first={f.get('firstPacket')} "
+            f"{f.get('source.ip')}:{f.get('source.port')} -> "
+            f"{f.get('destination.ip')}:{f.get('destination.port')} "
+            f"bytes={f.get('network.bytes')} community_id={f.get('network.community_id')} {extra}"
+        ).rstrip()
+
+    def _net() -> NetworkService:
+        if ctx.deps.net is None:
+            raise ToolError("no network-evidence backend (Arkime) is configured")
+        return ctx.deps.net
+
+    def _net_fail(outcome: NetOutcome) -> ToolError:
+        return ToolError(f"ledger_id: {short_id(outcome.ledger_id)} REJECTED: {outcome.reason}")
+
+    async def arkime_sessions(args: ArkimeSessionsArgs) -> str:
+        outcome = await _net().sessions(
+            ctx.query_ctx, args.expression, fields=args.fields, limit=args.limit
+        )
+        if not outcome.ok:
+            raise _net_fail(outcome)
+        key = short_id(outcome.ledger_id)
+        ctx.net_refs[key] = [
+            session_ref(s, outcome.deep_link).model_dump() for s in outcome.sessions[:10]
+        ]
+        lines = [f"ledger_id: {key} | sessions: {len(outcome.sessions)}"]
+        lines += [_session_line(s) for s in outcome.sessions[:20]]
+        return "\n".join(lines)
+
+    async def arkime_unique(args: ArkimeUniqueArgs) -> str:
+        outcome = await _net().unique(ctx.query_ctx, args.field, args.expression)
+        if not outcome.ok:
+            raise _net_fail(outcome)
+        lines = [
+            f"ledger_id: {short_id(outcome.ledger_id)} | distinct values: {len(outcome.unique)}"
+        ]
+        lines += [f"  {v.value} x{v.count}" for v in outcome.unique]
+        return "\n".join(lines)
+
+    async def arkime_session_detail(args: ArkimeSessionArgs) -> str:
+        outcome = await _net().session_detail(ctx.query_ctx, args.node, args.session_id)
+        if not outcome.ok:
+            raise _net_fail(outcome)
+        fields = outcome.sessions[0].fields
+        body = "\n".join(f"  {k}: {render_cell(v)}" for k, v in sorted(fields.items()))
+        return f"ledger_id: {short_id(outcome.ledger_id)}\n{body}"[:4000]
+
+    async def arkime_payload_preview(args: ArkimePayloadArgs) -> str:
+        outcome = await _net().payload_preview(
+            ctx.query_ctx, args.node, args.session_id, args.max_bytes
+        )
+        if not outcome.ok or outcome.payload is None:
+            raise _net_fail(outcome)
+        text = "".join(chr(b) if 32 <= b < 127 or b in (10, 13) else "." for b in outcome.payload)
+        return (
+            f"ledger_id: {short_id(outcome.ledger_id)} | first {len(outcome.payload)} bytes "
+            f"(client side, non-printable shown as '.'):\n{text}"
+        )
+
+    async def pivot_community_id(args: PivotArgs) -> str:
+        tuple_given = all(
+            v is not None
+            for v in (args.source_ip, args.source_port, args.destination_ip, args.destination_port)
+        )
+        cid = args.community_id
+        if cid is None:
+            if not tuple_given:
+                raise ToolError("give community_id, or the full 5-tuple if no community_id exists")
+            try:
+                cid = community_id_v1(
+                    args.source_ip or "",
+                    args.destination_ip or "",
+                    args.source_port or 0,
+                    args.destination_port or 0,
+                    args.protocol,
+                )
+            except ValueError as exc:
+                raise ToolError(f"invalid address: {exc}") from exc
+        known = await ctx.deps.query.known_fields(ctx.operation.scope.index_patterns)
+        keep = [f for f in PIVOT_FIELDS if f in known]
+        cond = f"network.community_id == {_quote(cid)}"
+        if tuple_given:  # fallback for sources that do not carry a community id
+            parts = {
+                "source.ip": _quote(args.source_ip or ""),
+                "destination.ip": _quote(args.destination_ip or ""),
+                "source.port": str(args.source_port),
+                "destination.port": str(args.destination_port),
+            }
+            five = " AND ".join(f"{f} == {v}" for f, v in parts.items() if f in known)
+            if five:
+                cond = f"({cond}) OR ({five})"
+        outcome = await ctx.esql(
+            f"FROM {ctx.source} | WHERE {cond} | KEEP {', '.join(keep)} "
+            "| SORT @timestamp ASC | LIMIT 200"
+        )
+        columns, rows = ctx.rows(outcome)
+        docs = [dict(zip(columns, row, strict=False)) for row in rows]
+        key = short_id(outcome.ledger_id)
+        lines = [f"ledger_id: {key} | community_id: {cid} | correlated log events: {len(docs)}"]
+        by_dataset: dict[str, list[dict[str, Any]]] = {}
+        for doc in docs:
+            by_dataset.setdefault(str(doc.get("event.dataset")), []).append(doc)
+        for dataset, items in sorted(by_dataset.items()):
+            lines.append(f"{dataset}: {len(items)} event(s)")
+            for doc in items[:3]:
+                shown = {k: v for k, v in doc.items() if v is not None and k != "event.dataset"}
+                lines.append("  " + " | ".join(f"{k}={render_cell(v)}" for k, v in shown.items()))
+        owners = sorted(
+            {
+                f"host={d.get('host.name')} process={d.get('process.name')} "
+                f"pid={d.get('process.pid')} entity_id={d.get('process.entity_id')} "
+                f"user={d.get('user.name')}"
+                for d in docs
+                if d.get("process.name")
+            }
+        )
+        if owners:
+            lines.append("PROCESS RESPONSIBLE FOR THIS FLOW (from endpoint telemetry):")
+            lines += [f"  {o}" for o in owners[:5]]
+        else:
+            lines.append("no endpoint event carries this flow: process attribution not possible")
+        refs: list[dict[str, Any]] = []
+        net = ctx.deps.net
+        if net is not None:
+            exp = await net.community_id_expression()
+            if exp is not None:
+                expression = f'{exp} == "{cid}"'
+            elif tuple_given:
+                expression = (
+                    f"ip.src == {args.source_ip} && ip.dst == {args.destination_ip} && "
+                    f"port.src == {args.source_port} && port.dst == {args.destination_port}"
+                )
+            else:
+                expression = ""
+            if expression:
+                found = await net.sessions(ctx.query_ctx, expression, limit=10)
+                if found.ok:
+                    sessions = found.sessions
+                    pcap_ref = None
+                    if sessions:
+                        node = sessions[0].node
+                        ids = [s.id for s in sessions if s.node == node][:5]
+                        pcap = await net.export_pcap(ctx.query_ctx, node, ids, max_bytes=5_000_000)
+                        pcap_ref = pcap.evidence_ref if pcap.ok else None
+                    for sess in sessions:
+                        ref = session_ref(sess, found.deep_link)
+                        ref.pcap_evidence_ref = pcap_ref
+                        refs.append(ref.model_dump())
+                    lines.append(
+                        f"Arkime sessions: {len(sessions)} (arkime ledger_id "
+                        f"{short_id(found.ledger_id)})"
+                        + (f", PCAP stored sha256 {pcap_ref[:16]}…" if pcap_ref else "")
+                    )
+                    lines += [_session_line(s) for s in sessions[:5]]
+                    if found.deep_link:
+                        lines.append(f"  Arkime UI: {found.deep_link}")
+                else:
+                    lines.append(f"Arkime lookup rejected: {found.reason}")
+        else:
+            lines.append("Arkime is not configured: no PCAP-level evidence")
+        ctx.net_refs[key] = refs
+        return "\n".join(lines)
+
+    async def record_observation(args: ObservationArgs) -> str:
+        try:
+            node_id = await hunt.record_observation(
+                ctx.mission_id,
+                intent_id=ctx.intent_id,
+                text=args.text,
+                ledger_ref=args.ledger_id,
+                stance=args.stance,
+                actor=ctx.actor,
+                net_session_refs=ctx.net_refs.get(args.ledger_id.strip().lower()[:8]),
+            )
+        except HuntError as exc:
+            raise ToolError(str(exc)) from exc
+        return f"observation recorded, id: {short(node_id)}"
+
+    async def record_finding(args: FindingArgs) -> str:
+        try:
+            node_id = await hunt.record_finding(
+                ctx.mission_id,
+                title=args.title,
+                description=args.description,
+                severity=args.severity,
+                technique_ids=args.technique_ids,
+                observation_refs=args.observation_ids,
+                entities=args.entities,
+                actor=ctx.actor,
+                intent_id=ctx.intent_id,
+            )
+        except HuntError as exc:
+            raise ToolError(str(exc)) from exc
+        return f"finding recorded, id: {short(node_id)}"
+
+    async def record_lead(args: LeadArgs) -> str:
+        node_id = await hunt.record_lead(
+            ctx.mission_id, text=args.text, actor=ctx.actor, source=f"intent:{short(ctx.intent_id)}"
+        )
+        return f"lead recorded, id: {short(node_id)}"
+
+    async def record_gap(args: GapArgs) -> str:
+        try:
+            node_id = await hunt.record_gap(
+                ctx.mission_id,
+                description=args.description,
+                missing=args.missing,
+                technique_ids=[],
+                subject=args.subject,
+                actor=ctx.actor,
+                intent_id=ctx.intent_id,
+            )
+        except HuntError as exc:
+            raise ToolError(str(exc)) from exc
+        return f"gap recorded, id: {short(node_id)}"
+
+    async def search_worker_traces(args: TraceSearchArgs) -> str:
+        async with ctx.deps.sessions() as session:
+            rows = (
+                (
+                    await session.execute(
+                        select(AgentStepRow)
+                        .where(
+                            AgentStepRow.mission_id == ctx.mission_id,
+                            AgentStepRow.role == "worker",
+                            AgentStepRow.kind == "tool",
+                            AgentStepRow.intent_id != ctx.intent_id,
+                            AgentStepRow.text.ilike(f"%{args.query}%"),
+                        )
+                        .order_by(AgentStepRow.id.desc())
+                        .limit(8)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        if not rows:
+            return "no other worker step mentions that"
+        return "\n".join(
+            f"intent {short(r.intent_id or uuid.UUID(int=0))} step {r.id} {r.tool_name}: "
+            f"{' '.join(r.text.split())[:240]}"
+            for r in rows
+        )
+
+    async def get_worker_trace(args: TraceGetArgs) -> str:
+        async with ctx.deps.sessions() as session:
+            intents = (
+                (
+                    await session.execute(
+                        select(GraphNodeRow).where(
+                            GraphNodeRow.scope == str(ctx.mission_id), GraphNodeRow.kind == "intent"
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            ref = args.intent_id.lower().replace("-", "")
+            match = [i for i in intents if i.id.hex.startswith(ref)]
+            if len(match) != 1:
+                raise ToolError(f"intent {args.intent_id!r} not found")
+            steps = (
+                (
+                    await session.execute(
+                        select(AgentStepRow)
+                        .where(AgentStepRow.intent_id == match[0].id, AgentStepRow.kind == "tool")
+                        .order_by(AgentStepRow.id)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        lines = [f"intent {short(match[0].id)}: {match[0].props['description']}"]
+        lines += [f"- {s.tool_name} {s.tool_args}: {' '.join(s.text.split())[:400]}" for s in steps]
+        return "\n".join(lines)[:5000]
+
+    async def finish(args: FinishArgs) -> str:
+        return args.outcome
+
+    common_head = [
+        Tool(
+            "esql_query", "Run one ES|QL query (read-only, scope enforced).", EsqlArgs, esql_query
+        ),
+        Tool(
+            "find_fields",
+            "Find field names; with dataset, shows which are actually populated.",
+            FindFieldsArgs,
+            find_fields,
+        ),
+        Tool(
+            "stack_values",
+            "Count documents per value of a field in a dataset (frequent or rare values).",
+            StackArgs,
+            stack_values,
+        ),
+    ]
+    network = [
+        Tool(
+            "beacon_stats",
+            "Rank source->destination pairs by timing regularity (C2 beaconing).",
+            BeaconArgs,
+            beacon_stats,
+        ),
+        Tool(
+            "dns_stats",
+            "Per-domain DNS statistics: volume, unique names, label length, entropy (tunnelling).",
+            DnsArgs,
+            dns_stats,
+        ),
+        Tool(
+            "long_connections", "Longest connections in a dataset.", LongConnArgs, long_connections
+        ),
+    ]
+    host = [
+        Tool(
+            "timeline_around",
+            "Events on one host around a timestamp.",
+            TimelineArgs,
+            timeline_around,
+        ),
+        Tool(
+            "process_tree",
+            "A process, and its children, by process.entity_id.",
+            ProcessTreeArgs,
+            process_tree,
+        ),
+        Tool("first_seen", "First/last time a field value was seen.", FirstSeenArgs, first_seen),
+    ]
+    common_tail = [
+        Tool(
+            "search_worker_traces",
+            "Search what other workers of this mission already saw.",
+            TraceSearchArgs,
+            search_worker_traces,
+        ),
+        Tool(
+            "get_worker_trace", "Steps of another worker's intent.", TraceGetArgs, get_worker_trace
+        ),
+        Tool(
+            "record_observation",
+            "Record what a query showed. Needs the ledger_id of that query.",
+            ObservationArgs,
+            record_observation,
+        ),
+        Tool(
+            "record_finding",
+            "Record confirmed malicious/suspicious activity. Needs observation ids.",
+            FindingArgs,
+            record_finding,
+        ),
+        Tool("record_lead", "Record something worth a separate hunt.", LeadArgs, record_lead),
+        Tool("record_gap", "Record missing telemetry/visibility.", GapArgs, record_gap),
+        Tool("finish", "End this intent with a short outcome.", FinishArgs, finish, terminal=True),
+    ]
+    pivot = Tool(
+        "pivot_community_id",
+        "Correlate one flow across Zeek, Suricata, endpoint events and Arkime (with PCAP).",
+        PivotArgs,
+        pivot_community_id,
+    )
+    pcap = [
+        Tool(
+            "arkime_sessions",
+            "Search Arkime sessions (full packet capture index).",
+            ArkimeSessionsArgs,
+            arkime_sessions,
+        ),
+        Tool("arkime_unique", "Count values of an Arkime field.", ArkimeUniqueArgs, arkime_unique),
+        Tool(
+            "arkime_session_detail",
+            "All decoded fields of one Arkime session.",
+            ArkimeSessionArgs,
+            arkime_session_detail,
+        ),
+        Tool(
+            "arkime_payload_preview",
+            "First bytes the client sent in one session.",
+            ArkimePayloadArgs,
+            arkime_payload_preview,
+        ),
+    ]
+    if profile == "network":
+        return [*common_head, *network, pivot, *common_tail]
+    if profile == "pcap":
+        return [common_head[0], *pcap, pivot, *common_tail]
+    if profile == "host":
+        return [*common_head, *host, pivot, *common_tail]
+    return [*common_head, *common_tail]

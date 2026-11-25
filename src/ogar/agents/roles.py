@@ -1,0 +1,337 @@
+"""Agent roles for stage 1: mission_intake, planner, worker, reporter."""
+
+from __future__ import annotations
+
+import re
+import uuid
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+from ogar.agents import prompts
+from ogar.agents.deps import Deps
+from ogar.agents.loop import AgentResult, Tool, ToolError, run_agent
+from ogar.agents.worker_tools import WorkerContext, build_worker_tools
+from ogar.domain.models import Actor, Operation
+from ogar.graphs.kinds import GLOBAL_SCOPE, Graph, Intent, Traffic
+from ogar.graphs.store import find_node
+from ogar.hunt.service import CLOSED, HuntError, Snapshot, short
+
+TECHNIQUE_RE = re.compile(r"\bT\d{4}(?:\.\d{3})?\b", re.IGNORECASE)
+
+INTAKE = Actor(type="agent", id="mission_intake")
+PLANNER = Actor(type="agent", id="planner")
+
+
+async def _backend_fragment(deps: Deps) -> str:
+    caps = await deps.query.backend_capabilities()
+    return prompts.backend_fragment(caps.backend, tuple(lang.value for lang in caps.languages))
+
+
+# ------------------------------------------------------------------ mission_intake
+
+
+class TrafficArgs(BaseModel):
+    direction: Literal["north-south", "east-west", "any"] = "any"
+    needs_decryption: bool = False
+
+
+class ProposeHypothesisArgs(BaseModel):
+    statement: str = Field(description="If ..., then in <data source> we will see ... in <fields>.")
+    technique_ids: list[str] = Field(default_factory=list)
+    data_sources: list[str] = Field(
+        default_factory=list, description="Exact dataset names from the list; [] if none fits."
+    )
+    missing_telemetry: str | None = Field(
+        default=None, description="Needed telemetry that is not available (when data_sources=[])."
+    )
+    traffic: TrafficArgs | None = Field(
+        default=None, description="Only for network hypotheses; null for host hypotheses."
+    )
+
+
+class DoneArgs(BaseModel):
+    note: str = Field(default="", description="Optional one-line note.")
+
+
+async def _technique_context(deps: Deps, text: str) -> str:
+    """Deterministic lookup of technique IDs mentioned in the input (no guessing by the LLM)."""
+    lines = []
+    async with deps.sessions() as session:
+        for tid in sorted({m.upper() for m in TECHNIQUE_RE.findall(text)})[:6]:
+            node = await find_node(
+                session, graph=Graph.THREAT, scope=GLOBAL_SCOPE, kind="technique", dedup_key=tid
+            )
+            if node is None:
+                lines.append(f"- {tid}: NOT in the local ATT&CK bundle (do not use this id)")
+            else:
+                p = node.props
+                lines.append(
+                    f"- {tid} {p['name']} | tactics: {', '.join(p['tactics'])} | "
+                    f"data sources: {', '.join(p['data_sources'][:6]) or 'n/a'}"
+                )
+    return "\n".join(lines)
+
+
+async def run_intake(deps: Deps, operation: Operation, mission_id: uuid.UUID) -> AgentResult:
+    mission = await deps.hunt.get_mission(mission_id)
+    env = await deps.hunt.env_overview(operation)
+
+    async def propose(args: ProposeHypothesisArgs) -> str:
+        try:
+            node_id, note = await deps.hunt.add_hypothesis(
+                mission_id,
+                statement=args.statement,
+                technique_ids=args.technique_ids,
+                data_sources=args.data_sources,
+                traffic=Traffic(**args.traffic.model_dump()) if args.traffic else None,
+                missing_telemetry=args.missing_telemetry,
+                actor=INTAKE,
+            )
+        except HuntError as exc:
+            raise ToolError(str(exc)) from exc
+        return f"hypothesis {short(node_id)}: {note}"
+
+    async def done(args: DoneArgs) -> str:
+        if not (await deps.hunt.snapshot(mission_id)).of("hypothesis"):
+            raise ToolError("no hypothesis proposed yet; call propose_hypothesis first")
+        return "ok"
+
+    techniques = await _technique_context(deps, mission.input_text)
+    user = (
+        f"MISSION INPUT ({mission.input_kind}):\n{mission.input_text}\n\n"
+        + (f"ATT&CK CONTEXT:\n{techniques}\n\n" if techniques else "")
+        + env.render()
+    )
+    return await run_agent(
+        deps.llm,
+        model=deps.settings.llm.model_for("intake"),
+        llm_params=deps.settings.llm.params_for("intake"),
+        system=prompts.load("mission_intake") + deps.language_directive(),
+        user=user,
+        tools=[
+            Tool(
+                "propose_hypothesis",
+                "Create one testable hypothesis.",
+                ProposeHypothesisArgs,
+                propose,
+            ),
+            Tool("done", "Finish intake.", DoneArgs, done, terminal=True),
+        ],
+        max_steps=10,
+        context_budget=deps.settings.llm.context_budget,
+        recorder=deps.recorder(role="intake", mission_id=mission_id, operation_id=operation.id),
+    )
+
+
+# ------------------------------------------------------------------ planner
+
+
+class AssignIntentArgs(BaseModel):
+    hypothesis_id: str = Field(description="8-char hypothesis id from the state.")
+    description: str = Field(
+        description="One concrete question for a worker, with datasets to use."
+    )
+    profile: Literal["host", "network", "pcap", "cti"]
+
+
+class ConcludeArgs(BaseModel):
+    hypothesis_id: str
+    verdict: Literal["supported", "refuted", "inconclusive"]
+    reason: str = Field(description="Why, citing findings/observations by id.")
+
+
+class TodoAddArgs(BaseModel):
+    text: str
+    depends_on: list[int] = Field(default_factory=list)
+
+
+class TodoDoneArgs(BaseModel):
+    todo_id: int
+
+
+class CloseArgs(BaseModel):
+    summary: str = Field(description="2-4 sentences for the mission record.")
+
+
+def render_state(snapshot: Snapshot, *, limit_chars: int = 9000) -> str:
+    """The planner's whole world: bounded, id-first, newest facts last."""
+    lines = [
+        f"MISSION: {snapshot.mission.title}",
+        f"INPUT: {snapshot.mission.input_text[:600]}",
+        "",
+    ]
+    intents = snapshot.of("intent")
+    observations = snapshot.of("observation")
+    findings = snapshot.of("finding")
+    for hyp in snapshot.of("hypothesis"):
+        p = hyp.props
+        lines.append(f"HYPOTHESIS {short(hyp.id)} [{p['status']}] {p['statement']}")
+        lines.append(
+            f"  data sources: {', '.join(p['data_sources']) or 'NONE'}"
+            + (f" | traffic: {p['traffic']['direction']}" if p.get("traffic") else "")
+            + (f" | reason: {p['conclusion_reason']}" if p.get("conclusion_reason") else "")
+        )
+        for intent in (i for i in intents if i.props["hypothesis_id"] == str(hyp.id)):
+            ip = intent.props
+            lines.append(
+                f"  INTENT {short(intent.id)} [{ip['status']}/{ip['profile']}] {ip['description']}"
+            )
+            if ip.get("outcome"):
+                lines.append(f"    outcome: {ip['outcome'][:500]}")
+            for obs in (o for o in observations if o.props["intent_id"] == str(intent.id)):
+                op = obs.props
+                lines.append(
+                    f"    OBSERVATION {short(obs.id)} ({op['stance']}): {op['text'][:300]}"
+                )
+        for finding in (f for f in findings if f.props.get("hypothesis_id") == str(hyp.id)):
+            fp = finding.props
+            lines.append(f"  FINDING {short(finding.id)} [{fp['severity']}] {fp['title']}")
+    for kind, label in (("lead", "LEAD"), ("gap", "GAP"), ("note", "ANALYST NOTE")):
+        for node in snapshot.of(kind):
+            text = node.props.get("text") or node.props.get("description", "")
+            status = f" [{node.props['status']}]" if "status" in node.props else ""
+            lines.append(f"{label} {short(node.id)}{status}: {text[:300]}")
+    todos = [t for t in snapshot.todos if t.status == "pending"]
+    if todos:
+        lines.append("TODO:")
+        lines += [f"  {t.id}. {t.text}" for t in todos]
+    text = "\n".join(lines)
+    return text if len(text) <= limit_chars else text[:limit_chars] + "\n[state truncated]"
+
+
+async def run_planner(
+    deps: Deps, operation: Operation, mission_id: uuid.UUID, *, must_conclude: bool = False
+) -> tuple[AgentResult, int]:
+    """One planner wake (a fresh session). Returns the result and how many intents it created."""
+    created = 0
+    hunt = deps.hunt
+
+    async def assign(args: AssignIntentArgs) -> str:
+        nonlocal created
+        try:
+            node_id = await hunt.add_intent(
+                mission_id,
+                hypothesis_ref=args.hypothesis_id,
+                description=args.description,
+                profile=args.profile,
+                actor=PLANNER,
+            )
+        except HuntError as exc:
+            raise ToolError(str(exc)) from exc
+        created += 1
+        return f"intent {short(node_id)} queued for a {args.profile} worker"
+
+    async def conclude(args: ConcludeArgs) -> str:
+        try:
+            return await hunt.conclude_hypothesis(
+                mission_id, args.hypothesis_id, args.verdict, args.reason, PLANNER
+            )
+        except HuntError as exc:
+            raise ToolError(str(exc)) from exc
+
+    async def todo_add(args: TodoAddArgs) -> str:
+        return f"todo {await hunt.todo_add(mission_id, args.text, args.depends_on)} added"
+
+    async def todo_done(args: TodoDoneArgs) -> str:
+        try:
+            await hunt.todo_set(mission_id, args.todo_id, "done")
+        except HuntError as exc:
+            raise ToolError(str(exc)) from exc
+        return "ok"
+
+    async def close(args: CloseArgs) -> str:
+        try:
+            await hunt.close_mission(mission_id, args.summary, PLANNER)
+        except HuntError as exc:
+            raise ToolError(str(exc)) from exc
+        return "mission closed"
+
+    async def done(args: DoneArgs) -> str:
+        return "ok"
+
+    tools = [
+        Tool("assign_intent", "Queue one intent for a worker.", AssignIntentArgs, assign),
+        Tool("conclude_hypothesis", "Set the verdict of a hypothesis.", ConcludeArgs, conclude),
+        Tool("todo_add", "Remember a planned step for later wakes.", TodoAddArgs, todo_add),
+        Tool("todo_done", "Mark a todo as done.", TodoDoneArgs, todo_done),
+        Tool(
+            "close_mission",
+            "Close the mission (all hypotheses concluded).",
+            CloseArgs,
+            close,
+            terminal=True,
+        ),
+        Tool("done", "End this wake without closing the mission.", DoneArgs, done, terminal=True),
+    ]
+    if must_conclude:
+        tools = [t for t in tools if t.name not in ("assign_intent", "todo_add")]
+    env = await hunt.env_overview(operation)
+    state = render_state(await hunt.snapshot(mission_id))
+    extra = (
+        "\n\nNo more work can be assigned. Conclude every hypothesis that is still open or "
+        "testing, then call close_mission."
+        if must_conclude
+        else ""
+    )
+    result = await run_agent(
+        deps.llm,
+        model=deps.settings.llm.model_for("planner"),
+        llm_params=deps.settings.llm.params_for("planner"),
+        system=prompts.load("planner") + deps.language_directive(),
+        user=f"{state}\n\n{env.render()}{extra}",
+        tools=tools,
+        max_steps=deps.settings.engine.max_planner_steps,
+        context_budget=deps.settings.llm.context_budget,
+        recorder=deps.recorder(role="planner", mission_id=mission_id, operation_id=operation.id),
+    )
+    return result, created
+
+
+# ------------------------------------------------------------------ worker
+
+
+async def run_worker(
+    deps: Deps, operation: Operation, mission_id: uuid.UUID, intent_id: uuid.UUID, intent: Intent
+) -> AgentResult:
+    ctx = WorkerContext(deps, operation, mission_id, intent_id)
+    snapshot = await deps.hunt.snapshot(mission_id)
+    hyp = next(h for h in snapshot.of("hypothesis") if str(h.id) == intent.hypothesis_id)
+    scope = operation.scope
+    user = (
+        f"INTENT: {intent.description}\n"
+        f"HYPOTHESIS: {hyp.props['statement']}\n"
+        f"DATASETS TO USE: {', '.join(hyp.props['data_sources']) or '(none listed)'}\n"
+        f"QUERY TEMPLATE: FROM {', '.join(scope.index_patterns)} "
+        f'| WHERE event.dataset == "<dataset>" AND <condition> | ... | LIMIT 20\n'
+        "(FROM takes the index patterns above, never a dataset name)\n"
+        f"TIME WINDOW (applied automatically): {scope.time_from.isoformat()} .. "
+        f"{scope.time_to.isoformat()}\n\n" + (await deps.hunt.env_overview(operation)).render()
+    )
+    system = (
+        "\n\n".join([prompts.load("worker"), await _backend_fragment(deps)])
+        + deps.language_directive()
+    )
+    result = await run_agent(
+        deps.llm,
+        model=deps.settings.llm.model_for("worker"),
+        llm_params=deps.settings.llm.params_for("worker"),
+        system=system,
+        user=user,
+        tools=build_worker_tools(ctx, intent.profile),
+        max_steps=deps.settings.engine.max_worker_steps,
+        context_budget=deps.settings.llm.context_budget,
+        recorder=deps.recorder(
+            role="worker", mission_id=mission_id, operation_id=operation.id, intent_id=intent_id
+        ),
+    )
+    finish = next((s for s in reversed(result.steps) if s.tool_name == "finish" and s.ok), None)
+    outcome = finish.text if finish else f"worker stopped without finishing ({result.stop_reason})"
+    await deps.hunt.finish_intent(
+        mission_id, intent_id, outcome, failed=finish is None, actor=ctx.actor
+    )
+    return result
+
+
+def open_hypotheses(snapshot: Snapshot) -> list[str]:
+    return [short(h.id) for h in snapshot.of("hypothesis") if h.props["status"] not in CLOSED]
