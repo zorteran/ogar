@@ -5,6 +5,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from typing import Any
 
 from ogar.actuator.service import Actuator
 from ogar.agents.loop import Step
@@ -28,6 +29,8 @@ class Deps:
     query: QueryService
     net: NetworkService | None = None
     actuator: Actuator | None = None
+    #: test hook for the embeddings endpoint
+    embedding_transport: Any = None
 
     def language_directive(self) -> str:
         """Appended by code to every system prompt (internal prompts stay English)."""

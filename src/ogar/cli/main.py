@@ -47,10 +47,13 @@ from ogar.emulation.service import EmulationError, request_emulation
 from ogar.emulation.service import verify as verify_emulation
 from ogar.evals.golden import load_golden, render_table, run_golden, write_results
 from ogar.evidence.store import FilesystemEvidenceStore
+from ogar.export.docx import markdown_to_docx
 from ogar.graphs import store as graph_store
 from ogar.graphs.kinds import Baseline, Graph, KeyTerrain, Sensor
-from ogar.hunt import alerts
-from ogar.services import operations
+from ogar.hunt import alerts, recurring
+from ogar.hunt.service import HuntError
+from ogar.memory import store as memory_store
+from ogar.services import auth, operations
 from ogar.services.query import QueryService
 from ogar.services.runtime import runtime
 
@@ -76,6 +79,9 @@ report_app = typer.Typer(
 )
 terrain_app = typer.Typer(no_args_is_help=True, help="Segments and key terrain")
 emulation_app = typer.Typer(no_args_is_help=True, help="Adversary emulation (lab allowlist only)")
+schedule_app = typer.Typer(no_args_is_help=True, help="Recurring hunts")
+memory_app = typer.Typer(no_args_is_help=True, help="Hunt memory")
+user_app = typer.Typer(no_args_is_help=True, help="API tokens and roles")
 app.add_typer(db_app, name="db")
 app.add_typer(op_app, name="operation")
 app.add_typer(attack_app, name="attack")
@@ -90,6 +96,9 @@ app.add_typer(baseline_app, name="baseline")
 app.add_typer(report_app, name="report")
 app.add_typer(terrain_app, name="terrain")
 app.add_typer(emulation_app, name="emulation")
+app.add_typer(schedule_app, name="schedule")
+app.add_typer(memory_app, name="memory")
+app.add_typer(user_app, name="user")
 
 ConfigOpt = Annotated[Path | None, typer.Option("--config", help="Path to config.yaml")]
 OperationOpt = Annotated[str, typer.Option("--operation", "-o", help="Operation name or id")]
@@ -158,7 +167,7 @@ def operation_create(
     ] = None,
     config: ConfigOpt = None,
 ) -> None:
-    """Create an operation with its scope."""
+    """Create an operation with its scope (bound to this instance's environment)."""
     settings = load_settings(config)
 
     async def go() -> None:
@@ -177,6 +186,7 @@ def operation_create(
                 classifications=settings.classification,
                 actor=_actor(),
                 team=team,
+                environment=settings.environment,
             )
         typer.echo(f"operation {op.name} created: {op.id}")
 
@@ -350,6 +360,7 @@ async def _run_mission(
         typer.echo(f"  hypothesis [{hyp.props['status']}] {hyp.props['statement']}")
     run = await run_mission(deps, op, mission.id)
     report = await build_report(deps, op, mission.id)
+    await memory_store.remember_mission(deps, mission.id)
     target = out or Path("var/reports") / f"{mission.id}.md"
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(report, encoding="utf-8")
@@ -1334,6 +1345,231 @@ def detection_review_cmd(
         _echo_json(summary.indicators)
 
     _run(go)
+
+
+@mission_app.command("rerun")
+def mission_rerun(
+    operation: OperationOpt,
+    mission: MissionOpt,
+    time_from: Annotated[str, typer.Option("--from")],
+    time_to: Annotated[str, typer.Option("--to")],
+    config: ConfigOpt = None,
+) -> None:
+    """Re-run a mission's hypotheses on a new time window and diff against the original."""
+    settings = load_settings(config)
+
+    async def go() -> None:
+        async with runtime(settings) as deps:
+            async with deps.sessions() as session:
+                op = await operations.get_operation(session, operation)
+            window = TimeRange(start=_parse_ts(time_from), end=_parse_ts(time_to))
+            try:
+                new = await recurring.clone_for_window(
+                    deps, op, uuid.UUID(mission), window, actor=_actor()
+                )
+            except HuntError as exc:
+                raise _fail(str(exc)) from exc
+            typer.echo(f"mission {new.id}")
+            await run_mission(deps, op, new.id)
+            await build_report(deps, op, new.id)
+            await memory_store.remember_mission(deps, new.id)
+            typer.echo((await recurring.diff_missions(deps, uuid.UUID(mission), new.id)).render())
+
+    _run(go)
+
+
+@mission_app.command("diff")
+def mission_diff(previous: str, current: str, config: ConfigOpt = None) -> None:
+    """What changed between two runs of the same hunt."""
+    settings = load_settings(config)
+
+    async def go() -> None:
+        async with runtime(settings) as deps:
+            typer.echo(
+                (
+                    await recurring.diff_missions(deps, uuid.UUID(previous), uuid.UUID(current))
+                ).render()
+            )
+
+    _run(go)
+
+
+@schedule_app.command("add")
+def schedule_add(
+    operation: OperationOpt,
+    mission: MissionOpt,
+    every_hours: Annotated[int, typer.Option("--every-hours")] = 24,
+    window_hours: Annotated[int, typer.Option("--window-hours")] = 24,
+    config: ConfigOpt = None,
+) -> None:
+    """Re-run a mission every N hours on a sliding window."""
+    settings = load_settings(config)
+
+    async def go() -> None:
+        async with runtime(settings) as deps:
+            async with deps.sessions() as session:
+                op = await operations.get_operation(session, operation)
+            row = await recurring.add_schedule(
+                deps,
+                op,
+                uuid.UUID(mission),
+                interval_hours=every_hours,
+                window_hours=window_hours,
+                actor=_actor(),
+            )
+            typer.echo(f"schedule {row.id}: every {every_hours} h over the last {window_hours} h")
+
+    _run(go)
+
+
+@schedule_app.command("run-due")
+def schedule_run_due(config: ConfigOpt = None) -> None:
+    """Run every schedule that is due (call from cron / a systemd timer)."""
+    settings = load_settings(config)
+
+    async def go() -> None:
+        async with runtime(settings) as deps:
+            due = await recurring.due_schedules(deps)
+            typer.echo(f"{len(due)} schedule(s) due")
+            for schedule in due:
+                async with deps.sessions() as session:
+                    op = await operations.get_operation(session, schedule.operation_id)
+                window = recurring.schedule_window(schedule, op)
+                if window is None:
+                    typer.echo(f"  {schedule.id}: outside the operation window, skipped")
+                    continue
+                new = await recurring.clone_for_window(
+                    deps, op, schedule.mission_id, window, actor=recurring.SCHEDULER
+                )
+                await run_mission(deps, op, new.id)
+                await build_report(deps, op, new.id)
+                await memory_store.remember_mission(deps, new.id)
+                previous = schedule.last_mission_id or schedule.mission_id
+                diff = await recurring.diff_missions(deps, previous, new.id)
+                await recurring.mark_run(deps, schedule.id, new.id)
+                typer.echo(
+                    f"  {schedule.id}: mission {new.id}\n    "
+                    + diff.render().replace("\n", "\n    ")
+                )
+                if diff.new_findings or diff.new_entities:
+                    await deps.hunt.record_lead(
+                        new.id, text="Recurring hunt found something new: " + diff.render(),
+                        actor=recurring.SCHEDULER, source="schedule",
+                    )  # fmt: skip
+
+    _run(go)
+
+
+@memory_app.command("remember")
+def memory_remember(mission: MissionOpt, config: ConfigOpt = None) -> None:
+    """Store what a closed mission established in the hunt memory."""
+    settings = load_settings(config)
+
+    async def go() -> None:
+        async with runtime(settings) as deps:
+            typer.echo(
+                f"{await memory_store.remember_mission(deps, uuid.UUID(mission))} new memories"
+            )
+
+    _run(go)
+
+
+@memory_app.command("recall")
+def memory_recall(
+    query: str, k: Annotated[int, typer.Option("-k")] = 5, config: ConfigOpt = None
+) -> None:
+    """What do past hunts say about this?"""
+    settings = load_settings(config)
+
+    async def go() -> None:
+        async with runtime(settings) as deps:
+            for m in await memory_store.recall(deps, query, k=k):
+                typer.echo(
+                    f"[{m.score:>5}] {m.kind:10} {m.text[:160]}  ({m.meta.get('mission', '?')})"
+                )
+
+    _run(go)
+
+
+@user_app.command("add")
+def user_add(
+    name: str,
+    role: Annotated[
+        str, typer.Option("--role", help="viewer | analyst | lead | admin")
+    ] = "analyst",
+    config: ConfigOpt = None,
+) -> None:
+    """Create an API token. It is printed once."""
+    settings = load_settings(config)
+
+    async def go() -> None:
+        async with _db(settings) as sessions, sessions() as session, session.begin():
+            try:
+                token = await auth.create_token(session, name=name, role=role, actor=_actor())
+            except auth.AuthError as exc:
+                raise _fail(str(exc)) from exc
+        typer.echo(f"token for {name} ({role}) - shown once, store it safely:")
+        typer.echo(token)
+
+    _run(go)
+
+
+@user_app.command("revoke")
+def user_revoke(name: str, config: ConfigOpt = None) -> None:
+    settings = load_settings(config)
+
+    async def go() -> None:
+        async with _db(settings) as sessions, sessions() as session, session.begin():
+            try:
+                await auth.revoke_token(session, name=name, actor=_actor())
+            except auth.AuthError as exc:
+                raise _fail(str(exc)) from exc
+        typer.echo(f"{name}: revoked")
+
+    _run(go)
+
+
+@app.command()
+def serve(config: ConfigOpt = None) -> None:
+    """Run the API and UI (binds to api.host, 127.0.0.1 by default; TLS when configured)."""
+    import uvicorn
+
+    settings = load_settings(config)
+    if settings.api.auth == "none" and settings.api.host not in ("127.0.0.1", "localhost", "::1"):
+        raise _fail("api.auth is 'none': refusing to listen on a non-loopback address")
+    uvicorn.run(
+        "ogar.api.app:app",
+        host=settings.api.host,
+        port=settings.api.port,
+        ssl_certfile=str(settings.api.tls_cert) if settings.api.tls_cert else None,
+        ssl_keyfile=str(settings.api.tls_key) if settings.api.tls_key else None,
+    )
+
+
+@app.command("mcp")
+def mcp_serve(config: ConfigOpt = None) -> None:
+    """Run the MCP server on stdio (tools: list_operations, create_mission, get_findings, coverage, run_query)."""
+    from ogar.mcpserver.server import serve as serve_mcp
+
+    serve_mcp(load_settings(config))
+
+
+@report_app.command("docx")
+def report_docx(
+    markdown_file: Path,
+    out: Annotated[Path | None, typer.Option("--out")] = None,
+    config: ConfigOpt = None,
+) -> None:
+    """Convert a generated Markdown report to DOCX."""
+    settings = load_settings(config)
+    target = out or markdown_file.with_suffix(".docx")
+    target.write_bytes(
+        markdown_to_docx(
+            markdown_file.read_text(encoding="utf-8"),
+            classification=settings.classification.default,
+        )
+    )
+    typer.echo(str(target))
 
 
 @sensor_app.command("set")

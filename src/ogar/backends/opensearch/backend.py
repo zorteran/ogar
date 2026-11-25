@@ -1,0 +1,231 @@
+"""OpenSearch (PPL) implementation of :class:`ogar.backends.base.SiemBackend`.
+
+Proof that the backend abstraction holds for a SIEM with a different query language: the only
+things that differ from Elastic are in this package and in ``guard/ppl_inspect.py``.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+import httpx
+
+from ogar.backends.base import (
+    BackendError,
+    Capabilities,
+    Column,
+    DatasetInfo,
+    DiscoveryReport,
+    FieldInfo,
+    QueryLanguage,
+    QueryRequest,
+    QueryResult,
+    RuleInfo,
+    StreamInfo,
+    ValidationResult,
+)
+from ogar.backends.http import ReadOnlyHttp, error_reason
+from ogar.config import ElasticConfig
+from ogar.domain.models import TimeRange
+from ogar.guard import ppl_inspect
+
+_T = r"(?!_)[A-Za-z0-9_.\-*:,]+"
+ALLOWLIST: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("GET", re.compile(r"/")),
+    ("POST", re.compile(r"/_plugins/_ppl")),
+    ("POST", re.compile(r"/_plugins/_ppl/_explain")),
+    ("POST", re.compile(rf"/{_T}/_search")),
+    ("GET", re.compile(rf"/{_T}/_field_caps")),
+    ("GET", re.compile(rf"/_resolve/index/{_T}")),
+)
+_NON_LEAF = {"object", "nested"}
+
+
+class OpenSearchBackend:
+    name = "opensearch"
+
+    def __init__(self, config: ElasticConfig, transport: httpx.AsyncBaseTransport | None = None):
+        self._cfg = config
+        headers = {}
+        if config.api_key:
+            headers["Authorization"] = f"Basic {config.api_key.get_secret_value()}"
+        self._http = ReadOnlyHttp(
+            config.url,
+            ALLOWLIST,
+            verify=str(config.ca_path) if config.ca_path else config.verify_tls,
+            extra_headers=headers,
+            transport=transport,
+        )
+
+    async def _json(self, method: str, path: str, **kw: Any) -> dict[str, Any]:
+        response = await self._http.request(method, path, **kw)
+        if response.status_code >= 400:
+            raise BackendError(error_reason(response))
+        data: dict[str, Any] = response.json()
+        return data
+
+    async def capabilities(self) -> Capabilities:
+        info = await self._json("GET", "/")
+        return Capabilities(
+            backend=self.name,
+            version=str(info.get("version", {}).get("number")),
+            languages=(QueryLanguage.PPL,),
+            dry_run=True,
+        )
+
+    async def field_caps(self, patterns: list[str]) -> dict[str, FieldInfo]:
+        data = await self._json(
+            "GET",
+            f"/{','.join(patterns)}/_field_caps",
+            params={"fields": "*", "ignore_unavailable": "true", "allow_no_indices": "true"},
+        )
+        fields: dict[str, FieldInfo] = {}
+        for name, by_type in data.get("fields", {}).items():
+            types = tuple(sorted(t for t in by_type if t not in _NON_LEAF))
+            if name.startswith("_") or not types:
+                continue
+            fields[name] = FieldInfo(
+                name=name,
+                types=types,
+                searchable=all(by_type[t].get("searchable", False) for t in types),
+                aggregatable=all(by_type[t].get("aggregatable", False) for t in types),
+            )
+        return fields
+
+    def _query(self, request: QueryRequest, *, limit: int | None) -> str:
+        """Impose the time window right after the source clause, and the row cap at the end."""
+        if request.language is not QueryLanguage.PPL:
+            raise BackendError(f"language {request.language.value} is not supported")
+        info = ppl_inspect.inspect(request.text)
+        ts = f"`{self._cfg.timestamp_field}`"
+        start = request.time_range.start.strftime("%Y-%m-%d %H:%M:%S")
+        end = request.time_range.end.strftime("%Y-%m-%d %H:%M:%S")
+        window = f"where {ts} >= TIMESTAMP('{start}') and {ts} < TIMESTAMP('{end}')"
+        parts = [info.head, window, *([info.tail] if info.tail else [])]
+        if limit is not None:
+            parts.append(f"head {limit}")
+        return " | ".join(parts)
+
+    async def validate(self, request: QueryRequest) -> ValidationResult:
+        response = await self._http.request(
+            "POST", "/_plugins/_ppl/_explain", json={"query": self._query(request, limit=None)}
+        )
+        # the explain endpoint answers a semantically invalid query with HTTP 500 and a text body
+        explain_failed = response.status_code == 500 and "Failed to explain" in response.text
+        if response.status_code == 400 or explain_failed:
+            return ValidationResult(ok=False, error=_ppl_error(response))
+        if response.status_code >= 400:
+            raise BackendError(_ppl_error(response))
+        return ValidationResult(ok=True)
+
+    async def execute(self, request: QueryRequest) -> QueryResult:
+        response = await self._http.request(
+            "POST",
+            "/_plugins/_ppl",
+            json={"query": self._query(request, limit=request.max_rows + 1)},
+            timeout_s=request.timeout_s,
+        )
+        if response.status_code >= 400:
+            raise BackendError(_ppl_error(response))
+        data = response.json()
+        rows: list[list[Any]] = data.get("datarows", [])
+        return QueryResult(
+            columns=[
+                Column(name=c["name"], type=c.get("type", "unknown"))
+                for c in data.get("schema", [])
+            ],
+            rows=rows[: request.max_rows],
+            truncated=len(rows) > request.max_rows,
+        )
+
+    async def discover(self, patterns: list[str], time_range: TimeRange) -> DiscoveryReport:
+        expr = ",".join(patterns)
+        resolved = await self._json("GET", f"/_resolve/index/{expr}")
+        streams = [
+            StreamInfo(name=i["name"], kind="data_stream") for i in resolved.get("data_streams", [])
+        ]
+        streams += [
+            StreamInfo(name=i["name"], kind="index")
+            for i in resolved.get("indices", [])
+            if "data_stream" not in i and not i["name"].startswith(".")
+        ]
+
+        def terms(field: str, size: int = 20) -> dict[str, Any]:
+            return {"terms": {"field": field, "size": size}}
+
+        body = {
+            "size": 0,
+            "query": {
+                "range": {
+                    self._cfg.timestamp_field: {
+                        "gte": time_range.start.isoformat(),
+                        "lt": time_range.end.isoformat(),
+                    }
+                }
+            },
+            "aggs": {
+                "datasets": {
+                    "terms": {"field": "event.dataset", "size": 500, "missing": "(none)"},
+                    "aggs": {
+                        "module": terms("event.module", 3),
+                        "observer_type": terms("observer.type"),
+                        "observer_vendor": terms("observer.vendor"),
+                        "observer_name": terms("observer.name", 100),
+                        "host_os_type": terms("host.os.type"),
+                        "index": terms("_index", 50),
+                        "community_id": {"filter": {"exists": {"field": "network.community_id"}}},
+                        "ns_zeek": {"filter": {"exists": {"field": "zeek"}}},
+                        "ns_suricata": {"filter": {"exists": {"field": "suricata"}}},
+                    },
+                }
+            },
+        }
+        data = await self._json(
+            "POST", f"/{expr}/_search", params={"ignore_unavailable": "true"}, json=body
+        )
+
+        def keys(bucket: dict[str, Any], agg: str) -> list[str]:
+            return [str(b["key"]) for b in bucket.get(agg, {}).get("buckets", [])]
+
+        datasets = []
+        for bucket in data.get("aggregations", {}).get("datasets", {}).get("buckets", []):
+            modules = keys(bucket, "module")
+            datasets.append(
+                DatasetInfo(
+                    dataset=str(bucket["key"]),
+                    module=modules[0] if modules else None,
+                    doc_count=int(bucket["doc_count"]),
+                    observer_types=keys(bucket, "observer_type"),
+                    observer_vendors=keys(bucket, "observer_vendor"),
+                    observer_names=keys(bucket, "observer_name"),
+                    host_os_types=keys(bucket, "host_os_type"),
+                    indices=keys(bucket, "index"),
+                    community_id_count=int(bucket.get("community_id", {}).get("doc_count", 0)),
+                    namespaces=[
+                        ns
+                        for ns in ("zeek", "suricata")
+                        if bucket.get(f"ns_{ns}", {}).get("doc_count", 0)
+                    ],
+                )
+            )
+        return DiscoveryReport(streams=streams, datasets=datasets)
+
+    async def list_rules(self) -> list[RuleInfo]:
+        return []
+
+    def deep_link(self, request: QueryRequest) -> str | None:
+        return None
+
+    async def aclose(self) -> None:
+        await self._http.aclose()
+
+
+def _ppl_error(response: httpx.Response) -> str:
+    try:
+        err = response.json().get("error", {})
+    except ValueError:
+        return f"HTTP {response.status_code}: {response.text[:300]}"
+    if isinstance(err, dict):
+        return str(err.get("details") or err.get("reason") or err)[:600]
+    return str(err)[:600]

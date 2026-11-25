@@ -157,7 +157,7 @@ async def deps(sessions: SessionFactory, operation: Operation, tmp_path: Path) -
         await load_bundle(session, BUNDLE, classification="JAWNE", actor=SYSTEM)
     await run_discovery(sessions, backend, operation, actor=SYSTEM)
     return Deps(
-        settings=Settings(language="en"),
+        settings=Settings(language="en", api={"auth": "none"}),
         sessions=sessions,
         llm=ScriptedLLM([]),
         hunt=HuntService(sessions),

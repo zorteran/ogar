@@ -161,3 +161,30 @@ def call(tool: str, /, **arguments: Any) -> LLMResponse:
         prompt_tokens=100,
         completion_tokens=20,
     )
+
+
+async def embed_texts(
+    config: LlmConfig, texts: list[str], transport: httpx.AsyncBaseTransport | None = None
+) -> list[list[float]] | None:
+    """Embeddings from the configured endpoint; None when no embedding model is configured."""
+    if config.embedding_model is None or not texts:
+        return None
+    headers = (
+        {"Authorization": f"Bearer {config.api_key.get_secret_value()}"} if config.api_key else {}
+    )
+    try:
+        async with httpx.AsyncClient(
+            base_url=config.base_url.rstrip("/"),
+            headers=headers,
+            timeout=120,
+            trust_env=False,
+            transport=transport,
+        ) as client:
+            response = await client.post(
+                "/embeddings", json={"model": config.embedding_model, "input": texts}
+            )
+            response.raise_for_status()
+            data = sorted(response.json()["data"], key=lambda d: d["index"])
+            return [list(map(float, d["embedding"])) for d in data]
+    except (httpx.HTTPError, KeyError, ValueError) as exc:
+        raise LLMError(f"embedding call failed: {exc}") from exc

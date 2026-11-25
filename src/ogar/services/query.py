@@ -34,7 +34,7 @@ from ogar.db.session import SessionFactory
 from ogar.domain.models import QueryContext, TimeRange
 from ogar.evidence import store as evidence
 from ogar.evidence.summary import ResultSummary, summarize
-from ogar.guard import esql_inspect
+from ogar.guard import esql_inspect, ppl_inspect
 from ogar.guard.policy import PolicyViolation, check_esql_policy
 from ogar.guard.scope import ScopeViolation, check_targets, check_time_range
 
@@ -99,7 +99,9 @@ class QueryService:
         sessions: SessionFactory,
         backend: SiemBackend,
         store: evidence.EvidenceStore,
+        environment: str = "default",
     ) -> None:
+        self._environment = environment
         self._sessions = sessions
         self._backend = backend
         self._store = store
@@ -162,6 +164,12 @@ class QueryService:
     ) -> QueryRequest:
         scope = ctx.operation.scope
         limits = scope.limits
+        if ctx.operation.environment != self._environment:
+            raise _Rejected(
+                QueryStatus.REJECTED_SCOPE,
+                f"operation belongs to environment {ctx.operation.environment!r}, this instance "
+                f"is connected to {self._environment!r}",
+            )
         caps = await self._backend.capabilities()
         if language not in caps.languages:
             raise _Rejected(
@@ -184,6 +192,13 @@ class QueryService:
                 raise _Rejected(QueryStatus.REJECTED_POLICY, str(exc)) from exc
             targets = info.targets
             referenced = info.referenced_fields
+        elif language is QueryLanguage.PPL:
+            try:
+                targets = ppl_inspect.inspect(text).targets
+            except esql_inspect.EsqlSyntaxError as exc:
+                raise _Rejected(QueryStatus.REJECTED_VALIDATION, f"syntax: {exc}") from exc
+            except PolicyViolation as exc:
+                raise _Rejected(QueryStatus.REJECTED_POLICY, str(exc)) from exc
         else:
             targets = [t.strip() for t in (target or "").split(",") if t.strip()]
 
@@ -205,7 +220,9 @@ class QueryService:
             language=language,
             text=text,
             time_range=window,
-            target=",".join(targets) if language is not QueryLanguage.ESQL else None,
+            target=",".join(targets)
+            if language not in (QueryLanguage.ESQL, QueryLanguage.PPL)
+            else None,
             max_rows=min(max_rows or cap, cap),
             timeout_s=limits.timeout_s,
         )

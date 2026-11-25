@@ -34,8 +34,10 @@ class ElasticConfig(BaseModel):
 
 
 class SiemConfig(BaseModel):
-    backend: Literal["elastic", "memory"] = "elastic"
+    backend: Literal["elastic", "opensearch", "memory"] = "elastic"
     elastic: ElasticConfig = Field(default_factory=ElasticConfig)
+    #: same connection options as Elastic; api_key carries base64(user:password) for Basic auth
+    opensearch: ElasticConfig = Field(default_factory=ElasticConfig)
 
 
 class ArkimeConfig(BaseModel):
@@ -75,6 +77,8 @@ class LlmConfig(BaseModel):
         }
     )
     default_model: str = "ogar-worker"
+    #: model for /v1/embeddings (hunt memory); None = lexical recall only
+    embedding_model: str | None = None
     context_budget: int = 32_000
     max_tokens: int = 8_000  # generous: thinking models spend output tokens on reasoning
     temperature: float = 0.2
@@ -177,10 +181,22 @@ class ClassificationConfig(BaseModel):
         return value
 
 
+class ApiConfig(BaseModel):
+    host: str = "127.0.0.1"
+    port: int = 8787
+    #: token = every request needs a bearer token with a role; none = trusted localhost only
+    auth: Literal["token", "none"] = "token"
+    tls_cert: Path | None = None
+    tls_key: Path | None = None
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="OGAR_", env_nested_delimiter="__", extra="forbid")
 
     language: Literal["pl", "en"] = "pl"
+    #: name of the environment this instance talks to; operations are bound to one
+    environment: str = "default"
+    api: ApiConfig = Field(default_factory=ApiConfig)
     database: DatabaseConfig = Field(default_factory=DatabaseConfig)
     evidence: EvidenceConfig = Field(default_factory=EvidenceConfig)
     siem: SiemConfig = Field(default_factory=SiemConfig)

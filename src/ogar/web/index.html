@@ -37,6 +37,7 @@
         <button data-tab="findings">Ustalenia</button>
         <button data-tab="ledger">Zapytania</button>
         <button data-tab="report">Raport</button>
+        <button data-tab="actions">Akcje i fazy</button>
       </nav>
 
       <div id="tab-feed" class="tab">
@@ -46,6 +47,11 @@
           <label class="inline"><input type="checkbox" id="note-hint"> wskazówka dla plannera</label>
           <button type="submit">Dodaj</button>
         </form>
+        <form id="chat-form">
+          <input id="chat-text" placeholder="Zapytaj asystenta misji albo zleć: dodaj hipotezę, oceń trop…" required>
+          <button type="submit">Zapytaj</button>
+        </form>
+        <pre id="chat-reply" class="detail" hidden></pre>
         <ol id="feed" class="feed"></ol>
       </div>
 
@@ -69,6 +75,13 @@
           <tbody></tbody>
         </table>
         <div id="evidence" class="detail" hidden></div>
+      </div>
+
+      <div id="tab-actions" class="tab" hidden>
+        <h3>Akcje zapisujące (approval gate)</h3>
+        <div id="actions"></div>
+        <h3>Fazy operacji</h3>
+        <div id="checklist"></div>
       </div>
 
       <div id="tab-report" class="tab" hidden>

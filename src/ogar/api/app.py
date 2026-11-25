@@ -16,16 +16,18 @@ from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import FileResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from sqlalchemy import select, text
 
-from ogar.agents import roles
+from ogar.actuator.service import ActionError
+from ogar.agents import mainagent, roles
 from ogar.agents.deps import Deps
 from ogar.agents.engine import run_mission
 from ogar.agents.reporter import build_report, mission_tokens
 from ogar.config import get_settings
+from ogar.coverage import engine as coverage_engine
 from ogar.db.models import (
     AgentStepRow,
     GraphNodeRow,
@@ -33,11 +35,14 @@ from ogar.db.models import (
     MissionRow,
     QueryLedgerRow,
 )
+from ogar.dco import phases
+from ogar.detection import review as detection_review
 from ogar.domain.models import Actor, Operation
+from ogar.export.docx import markdown_to_docx
 from ogar.graphs import store
 from ogar.graphs.kinds import Graph
 from ogar.hunt.service import HuntError, short
-from ogar.services import operations
+from ogar.services import auth, operations
 from ogar.services.runtime import runtime
 
 log = logging.getLogger("ogar.api")
@@ -62,8 +67,25 @@ def _deps(request: Request) -> Deps:
     return deps
 
 
-def _actor(request: Request) -> Actor:
-    return Actor(type="human", id=request.headers.get("x-ogar-user", "ui")[:64] or "ui")
+async def _authorize(request: Request, needed: str = "viewer") -> Actor:
+    """Who is calling, and may they? With ``api.auth: none`` (trusted localhost) everyone is an
+    admin named by the X-Ogar-User header; otherwise a bearer token with a sufficient role."""
+    deps = _deps(request)
+    if deps.settings.api.auth == "none":
+        return Actor(type="human", id=request.headers.get("x-ogar-user", "ui")[:64] or "ui")
+    header = request.headers.get("authorization", "")
+    if not header.lower().startswith("bearer "):
+        raise HTTPException(status_code=401, detail="bearer token required")
+    async with deps.sessions() as session, session.begin():
+        try:
+            actor, role = await auth.authenticate(session, header[7:].strip())
+        except auth.AuthError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
+    if not auth.allows(role, needed):
+        raise HTTPException(
+            status_code=403, detail=f"role {role!r} may not do this ({needed} needed)"
+        )
+    return actor
 
 
 async def _operation(deps: Deps, ref: str | uuid.UUID) -> Operation:
@@ -109,12 +131,14 @@ async def healthz(request: Request) -> dict[str, str]:
 
 @app.get("/api/operations")
 async def list_operations(request: Request) -> list[Operation]:
+    await _authorize(request)
     async with _deps(request).sessions() as session:
         return await operations.list_operations(session)
 
 
 @app.get("/api/operations/{operation_id}/environment")
 async def environment(request: Request, operation_id: uuid.UUID) -> dict[str, Any]:
+    await _authorize(request)
     deps = _deps(request)
     op = await _operation(deps, operation_id)
     async with deps.sessions() as session:
@@ -132,6 +156,7 @@ async def environment(request: Request, operation_id: uuid.UUID) -> dict[str, An
 async def operation_ledger(
     request: Request, operation_id: uuid.UUID, limit: int = 200
 ) -> list[dict[str, Any]]:
+    await _authorize(request)
     deps = _deps(request)
     await _operation(deps, operation_id)
     async with deps.sessions() as session:
@@ -158,6 +183,7 @@ class NewMission(BaseModel):
 
 @app.get("/api/operations/{operation_id}/missions")
 async def list_missions(request: Request, operation_id: uuid.UUID) -> list[dict[str, Any]]:
+    await _authorize(request)
     deps = _deps(request)
     await _operation(deps, operation_id)
     async with deps.sessions() as session:
@@ -186,6 +212,7 @@ async def _drive(deps: Deps, op: Operation, mission_id: uuid.UUID) -> None:
 async def create_mission(
     request: Request, operation_id: uuid.UUID, body: NewMission
 ) -> dict[str, Any]:
+    actor = await _authorize(request, "analyst")
     deps = _deps(request)
     op = await _operation(deps, operation_id)
     mission = await deps.hunt.create_mission(
@@ -193,7 +220,7 @@ async def create_mission(
         title=body.title or body.input_text[:80],
         input_text=body.input_text,
         input_kind=body.input_kind,
-        actor=_actor(request),
+        actor=actor,
     )
     if body.start:
         task = asyncio.create_task(_drive(deps, op, mission.id))
@@ -204,6 +231,7 @@ async def create_mission(
 
 @app.get("/api/missions/{mission_id}")
 async def mission_state(request: Request, mission_id: uuid.UUID) -> dict[str, Any]:
+    await _authorize(request)
     deps = _deps(request)
     await _mission(deps, mission_id)
     snapshot = await deps.hunt.snapshot(mission_id)
@@ -235,6 +263,7 @@ async def mission_state(request: Request, mission_id: uuid.UUID) -> dict[str, An
 
 @app.get("/api/missions/{mission_id}/ledger")
 async def mission_ledger(request: Request, mission_id: uuid.UUID) -> list[dict[str, Any]]:
+    await _authorize(request)
     deps = _deps(request)
     await _mission(deps, mission_id)
     async with deps.sessions() as session:
@@ -252,6 +281,7 @@ async def mission_ledger(request: Request, mission_id: uuid.UUID) -> list[dict[s
 async def mission_trace(
     request: Request, mission_id: uuid.UUID, after: int = 0
 ) -> list[dict[str, Any]]:
+    await _authorize(request)
     deps = _deps(request)
     await _mission(deps, mission_id)
     async with deps.sessions() as session:
@@ -268,6 +298,7 @@ async def mission_trace(
 
 @app.get("/api/missions/{mission_id}/report", response_class=PlainTextResponse)
 async def mission_report(request: Request, mission_id: uuid.UUID, rebuild: bool = False) -> str:
+    await _authorize(request)
     deps = _deps(request)
     mission = await _mission(deps, mission_id)
     if rebuild or not mission.report_md:
@@ -324,6 +355,7 @@ async def mission_events(
     request: Request, mission_id: uuid.UUID, after: int = 0
 ) -> StreamingResponse:
     """Server-sent events: the mission feed, resumable with ``?after=<last id>``."""
+    await _authorize(request)
     deps = _deps(request)
     await _mission(deps, mission_id)
     return StreamingResponse(
@@ -340,11 +372,10 @@ class NoteBody(BaseModel):
 
 @app.post("/api/missions/{mission_id}/notes", status_code=201)
 async def add_note(request: Request, mission_id: uuid.UUID, body: NoteBody) -> dict[str, str]:
+    actor = await _authorize(request, "analyst")
     deps = _deps(request)
     await _mission(deps, mission_id)
-    node_id = await deps.hunt.add_note(
-        mission_id, text=body.text, actor=_actor(request), hint=body.hint
-    )
+    node_id = await deps.hunt.add_note(mission_id, text=body.text, actor=actor, hint=body.hint)
     return {"id": str(node_id)}
 
 
@@ -357,11 +388,12 @@ class LeadBody(BaseModel):
 async def update_lead(
     request: Request, mission_id: uuid.UUID, lead_ref: str, body: LeadBody
 ) -> dict[str, str]:
+    actor = await _authorize(request, "analyst")
     deps = _deps(request)
     await _mission(deps, mission_id)
     try:
         await deps.hunt.update_lead(
-            mission_id, lead_ref, status=body.status, assignee=body.assignee, actor=_actor(request)
+            mission_id, lead_ref, status=body.status, assignee=body.assignee, actor=actor
         )
     except HuntError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -371,6 +403,7 @@ async def update_lead(
 @app.get("/api/evidence/{sha256}")
 async def evidence_preview(request: Request, sha256: str, rows: int = 50) -> dict[str, Any]:
     """Bounded preview of a stored query result (for humans in the UI, not for prompts)."""
+    await _authorize(request)
     deps = _deps(request)
     try:
         columns, data = deps.query.load_rows(sha256)
@@ -382,6 +415,112 @@ async def evidence_preview(request: Request, sha256: str, rows: int = 50) -> dic
         "rows": data[: min(rows, 500)],
         "total": len(data),
     }
+
+
+class ChatBody(BaseModel):
+    message: str = Field(min_length=1, max_length=4000)
+
+
+@app.post("/api/missions/{mission_id}/chat")
+async def mission_chat(request: Request, mission_id: uuid.UUID, body: ChatBody) -> dict[str, Any]:
+    actor = await _authorize(request, "analyst")
+    deps = _deps(request)
+    mission = await _mission(deps, mission_id)
+    op = await _operation(deps, mission.operation_id)
+    reply, actions = await mainagent.chat(deps, op, mission_id, body.message, analyst=actor)
+    return {"reply": reply, "actions": actions}
+
+
+@app.get("/api/operations/{operation_id}/actions")
+async def list_actions(request: Request, operation_id: uuid.UUID) -> list[dict[str, Any]]:
+    await _authorize(request)
+    deps = _deps(request)
+    await _operation(deps, operation_id)
+    assert deps.actuator is not None
+    return [_row(r) for r in await deps.actuator.list(operation_id)]
+
+
+class DecisionBody(BaseModel):
+    approve: bool
+
+
+@app.post("/api/operations/{operation_id}/actions/{action_id}/decision")
+async def decide_action(
+    request: Request, operation_id: uuid.UUID, action_id: uuid.UUID, body: DecisionBody
+) -> dict[str, Any]:
+    """The approval gate: only a lead (or admin) can let a write action run."""
+    actor = await _authorize(request, "lead")
+    deps = _deps(request)
+    op = await _operation(deps, operation_id)
+    assert deps.actuator is not None
+    try:
+        row = await deps.actuator.decide(op, action_id, approve=body.approve, actor=actor)
+    except ActionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return _row(row)
+
+
+@app.get("/api/operations/{operation_id}/status")
+async def operation_status(request: Request, operation_id: uuid.UUID) -> dict[str, Any]:
+    await _authorize(request)
+    deps = _deps(request)
+    op = await _operation(deps, operation_id)
+    async with deps.sessions() as session:
+        items = await phases.checklist(session, op)
+    return {
+        "phase": op.phase.value,
+        "phases": [{"key": p.value, "title": phases.TITLES[p]} for p in phases.ORDER],
+        "checklist": [i.model_dump(mode="json") for i in items],
+    }
+
+
+@app.get("/api/operations/{operation_id}/coverage")
+async def operation_coverage(
+    request: Request, operation_id: uuid.UUID, all_techniques: bool = False
+) -> list[dict[str, Any]]:
+    await _authorize(request)
+    deps = _deps(request)
+    op = await _operation(deps, operation_id)
+    async with deps.sessions() as session:
+        rows = await coverage_engine.compute(session, op, only_focus=not all_techniques)
+    return [r.model_dump() for r in rows[:300]]
+
+
+@app.get("/api/operations/{operation_id}/detections")
+async def operation_detections(request: Request, operation_id: uuid.UUID) -> dict[str, Any]:
+    """Detection Review dashboard data."""
+    await _authorize(request)
+    deps = _deps(request)
+    op = await _operation(deps, operation_id)
+    return (await detection_review.review(deps, op)).model_dump()
+
+
+@app.get("/api/missions/{mission_id}/report.docx")
+async def mission_report_docx(request: Request, mission_id: uuid.UUID) -> Response:
+    await _authorize(request)
+    deps = _deps(request)
+    mission = await _mission(deps, mission_id)
+    if not mission.report_md:
+        raise HTTPException(status_code=404, detail="report not generated yet")
+    data = markdown_to_docx(mission.report_md, classification=mission.classification)
+    return Response(
+        content=data,
+        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        headers={"Content-Disposition": f'attachment; filename="mission-{mission_id}.docx"'},
+    )
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next: Any) -> Any:
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault(
+        "Content-Security-Policy",
+        "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:",
+    )
+    return response
 
 
 # ------------------------------------------------------------------ static UI

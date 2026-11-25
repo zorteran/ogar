@@ -24,6 +24,7 @@ def _to_domain(row: OperationRow) -> Operation:
         phase=Phase(row.phase),
         classification=row.classification,
         team=row.team,
+        environment=row.environment or "default",
         scope=Scope.model_validate(row.scope),
     )
 
@@ -37,6 +38,7 @@ async def create_operation(
     classifications: ClassificationConfig,
     actor: Actor,
     team: str | None = None,
+    environment: str = "default",
 ) -> Operation:
     classifications.check(classification)
     row = OperationRow(
@@ -45,6 +47,7 @@ async def create_operation(
         phase=Phase.PREPARE.value,
         classification=classification,
         team=team,
+        environment=environment,
         scope=scope.model_dump(mode="json"),
     )
     session.add(row)

@@ -43,7 +43,7 @@ async def runtime(settings: Settings, llm: LLMClient | None = None) -> AsyncIter
             sessions=sessions,
             llm=llm or own_llm,  # type: ignore[arg-type]
             hunt=HuntService(sessions, EventBus()),
-            query=QueryService(sessions, backend, store),
+            query=QueryService(sessions, backend, store, settings.environment),
             net=NetworkService(sessions, network, store) if network is not None else None,
             actuator=actuator,
         )

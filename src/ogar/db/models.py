@@ -47,6 +47,10 @@ class OperationRow(Base):
     classification: Mapped[str] = mapped_column(String(64))
     team: Mapped[str | None] = mapped_column(String(200))
     scope: Mapped[dict[str, Any]]
+    #: which configured environment (SIEM, sensors) the operation belongs to
+    environment: Mapped[str] = mapped_column(
+        String(64), default="default", server_default="default"
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
@@ -173,6 +177,10 @@ class MissionRow(Base):
     status: Mapped[str] = mapped_column(String(16))  # open | running | closed
     summary: Mapped[str | None] = mapped_column(Text)
     report_md: Mapped[str | None] = mapped_column(Text)
+    #: optional time window narrower than the operation's (re-runs, recurring hunts)
+    window_from: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    window_to: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    parent_mission_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
     classification: Mapped[str] = mapped_column(String(64))
     created_by: Mapped[str] = mapped_column(String(128))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
@@ -251,3 +259,51 @@ class ActionRequestRow(Base):
     decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     result: Mapped[dict[str, Any] | None]
     classification: Mapped[str] = mapped_column(String(64))
+
+
+class HuntScheduleRow(Base):
+    """Recurring hunt: re-run a mission on a sliding window every N hours."""
+
+    __tablename__ = "hunt_schedule"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    operation_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("operation.id"), index=True)
+    mission_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("mission.id"))
+    interval_hours: Mapped[int] = mapped_column(Integer)
+    window_hours: Mapped[int] = mapped_column(Integer)
+    enabled: Mapped[bool] = mapped_column(default=True)
+    last_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_mission_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
+    created_by: Mapped[str] = mapped_column(String(128))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class HuntMemoryRow(Base):
+    """What past hunts taught us. Embedding is optional (lexical recall works without it)."""
+
+    __tablename__ = "hunt_memory"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    operation_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, index=True)
+    mission_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, index=True)
+    kind: Mapped[str] = mapped_column(String(24))  # hypothesis | query | gap
+    text: Mapped[str] = mapped_column(Text)
+    text_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    meta: Mapped[dict[str, Any]]
+    embedding: Mapped[dict[str, Any] | None]  # {"model": ..., "vector": [...]}
+    classification: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class ApiTokenRow(Base):
+    """API access token. Only the SHA-256 of the token is stored."""
+
+    __tablename__ = "api_token"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    name: Mapped[str] = mapped_column(String(128), unique=True)
+    role: Mapped[str] = mapped_column(String(16))  # viewer | analyst | lead | admin
+    token_sha256: Mapped[str] = mapped_column(String(64), unique=True)
+    revoked: Mapped[bool] = mapped_column(default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

@@ -21,6 +21,7 @@ class QueryLanguage(StrEnum):
     EQL = "eql"
     KQL = "kql"
     LUCENE = "lucene"
+    PPL = "ppl"
 
 
 class BackendError(Exception):

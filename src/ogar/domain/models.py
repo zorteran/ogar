@@ -107,6 +107,7 @@ class Operation(BaseModel):
     phase: Phase = Phase.PREPARE
     classification: str
     team: str | None = None
+    environment: str = "default"
     scope: Scope
 
 

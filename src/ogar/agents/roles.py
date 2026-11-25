@@ -12,7 +12,8 @@ from ogar.agents import prompts
 from ogar.agents.deps import Deps
 from ogar.agents.loop import AgentResult, Tool, ToolError, run_agent
 from ogar.agents.worker_tools import WorkerContext, build_worker_tools
-from ogar.domain.models import Actor, Operation
+from ogar.db.models import as_utc
+from ogar.domain.models import Actor, Operation, TimeRange
 from ogar.graphs.kinds import GLOBAL_SCOPE, Graph, Intent, Traffic
 from ogar.graphs.store import find_node
 from ogar.hunt.service import CLOSED, HuntError, Snapshot, short
@@ -98,9 +99,13 @@ async def run_intake(deps: Deps, operation: Operation, mission_id: uuid.UUID) ->
         return "ok"
 
     techniques = await _technique_context(deps, mission.input_text)
+    from ogar.memory import store as memory  # local import: memory depends on agents.deps
+
+    past = memory.render(await memory.recall(deps, mission.input_text, k=4))
     user = (
         f"MISSION INPUT ({mission.input_kind}):\n{mission.input_text}\n\n"
         + (f"ATT&CK CONTEXT:\n{techniques}\n\n" if techniques else "")
+        + (f"{past}\n\n" if past else "")
         + env.render()
     )
     return await run_agent(
@@ -295,8 +300,14 @@ async def run_planner(
 async def run_worker(
     deps: Deps, operation: Operation, mission_id: uuid.UUID, intent_id: uuid.UUID, intent: Intent
 ) -> AgentResult:
-    ctx = WorkerContext(deps, operation, mission_id, intent_id)
     snapshot = await deps.hunt.snapshot(mission_id)
+    mission = snapshot.mission
+    window = (
+        TimeRange(start=as_utc(mission.window_from), end=as_utc(mission.window_to))
+        if mission.window_from and mission.window_to
+        else None
+    )
+    ctx = WorkerContext(deps, operation, mission_id, intent_id, window)
     hyp = next(h for h in snapshot.of("hypothesis") if str(h.id) == intent.hypothesis_id)
     scope = operation.scope
     user = (
@@ -306,8 +317,9 @@ async def run_worker(
         f"QUERY TEMPLATE: FROM {', '.join(scope.index_patterns)} "
         f'| WHERE event.dataset == "<dataset>" AND <condition> | ... | LIMIT 20\n'
         "(FROM takes the index patterns above, never a dataset name)\n"
-        f"TIME WINDOW (applied automatically): {scope.time_from.isoformat()} .. "
-        f"{scope.time_to.isoformat()}\n\n" + (await deps.hunt.env_overview(operation)).render()
+        f"TIME WINDOW (applied automatically): {(window.start if window else scope.time_from).isoformat()} .. "
+        f"{(window.end if window else scope.time_to).isoformat()}\n\n"
+        + (await deps.hunt.env_overview(operation)).render()
     )
     system = (
         "\n\n".join([prompts.load("worker"), await _backend_fragment(deps)])

@@ -91,3 +91,68 @@ async def seeded_elastic_backend(
         yield backend
     finally:
         await backend.aclose()
+
+
+OS_IMAGE = os.environ.get("OGAR_TEST_OS_IMAGE", "opensearchproject/opensearch:2.19.1")
+
+
+def os_url() -> str:
+    if url := os.environ.get("OGAR_TEST_OS_URL"):
+        return url
+    if "os_url" not in _state:
+        from testcontainers.core.container import DockerContainer
+
+        container = (
+            DockerContainer(OS_IMAGE)
+            .with_env("discovery.type", "single-node")
+            .with_env("DISABLE_SECURITY_PLUGIN", "true")
+            .with_env("DISABLE_INSTALL_DEMO_CONFIG", "true")
+            .with_env("OPENSEARCH_JAVA_OPTS", "-Xms512m -Xmx512m")
+            .with_exposed_ports(9200)
+        )
+        container.start()
+        atexit.register(container.stop)
+        _state["os_url"] = (
+            f"http://{container.get_container_host_ip()}:{container.get_exposed_port(9200)}"  # readiness is polled over HTTP by the caller
+        )
+    return str(_state["os_url"])
+
+
+@asynccontextmanager
+async def seeded_opensearch_backend(
+    indices: dict[str, list[dict[str, Any]]],
+) -> AsyncIterator[Any]:
+    import asyncio
+
+    from ogar.backends.opensearch import OpenSearchBackend
+
+    url = os_url()
+    async with httpx.AsyncClient(base_url=url, timeout=60) as admin:
+        for _ in range(180):
+            try:
+                if (await admin.get("/_cluster/health")).status_code == 200:
+                    break
+            except httpx.HTTPError:
+                pass
+            await asyncio.sleep(1)
+        await admin.put("/_index_template/ogar-test", json=TEMPLATE)
+        for name in indices:
+            await admin.delete(f"/{name}", params={"ignore_unavailable": "true"})
+        lines: list[str] = []
+        for name, docs in indices.items():
+            for doc in docs:
+                lines.append(json.dumps({"index": {"_index": name}}))
+                lines.append(json.dumps(doc))
+        response = await admin.post(
+            "/_bulk",
+            params={"refresh": "true"},
+            content="\n".join(lines) + "\n",
+            headers={"Content-Type": "application/x-ndjson"},
+        )
+        response.raise_for_status()
+        assert not response.json()["errors"], response.text[:500]
+    backend = OpenSearchBackend(ElasticConfig(url=url, verify_tls=False))
+    try:
+        yield backend
+    finally:
+        await backend.aclose()

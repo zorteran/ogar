@@ -55,8 +55,15 @@ def _quote(value: str) -> str:
 
 class WorkerContext:
     def __init__(
-        self, deps: Deps, operation: Operation, mission_id: uuid.UUID, intent_id: uuid.UUID
+        self,
+        deps: Deps,
+        operation: Operation,
+        mission_id: uuid.UUID,
+        intent_id: uuid.UUID,
+        window: TimeRange | None = None,
     ) -> None:
+        #: mission-level time window (re-runs, recurring hunts); None = the operation window
+        self.window = window
         self.deps = deps
         self.operation = operation
         self.mission_id = mission_id
@@ -76,7 +83,7 @@ class WorkerContext:
             self.query_ctx,
             language=QueryLanguage.ESQL,
             text=text,
-            time_range=time_range,
+            time_range=time_range or self.window,
             analytic=analytic,
         )
 

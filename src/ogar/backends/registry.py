@@ -11,6 +11,7 @@ from ogar.config import Settings
 
 _SIEM_FACTORIES = {
     "elastic": "ogar.backends.elastic:create_backend",
+    "opensearch": "ogar.backends.opensearch:create_backend",
     "memory": "ogar.backends.memory:create_backend",
 }
 

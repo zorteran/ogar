@@ -32,11 +32,46 @@ function el(tag, attrs = {}, ...children) {
   return node;
 }
 
-async function api(path, options) {
-  const response = await fetch(path, options);
+function authHeaders(extra = {}) {
+  let token = null;
+  try { token = sessionStorage.getItem("ogar-token"); } catch (error) { /* storage unavailable */ }
+  return token ? { ...extra, Authorization: `Bearer ${token}` } : extra;
+}
+
+async function api(path, options = {}) {
+  const send = () => fetch(path, { ...options, headers: authHeaders(options.headers || {}) });
+  let response = await send();
+  if (response.status === 401) {
+    const token = window.prompt("Token dostępu OGAR (ogar user add …):");
+    if (token) {
+      try { sessionStorage.setItem("ogar-token", token.trim()); } catch (error) { /* ignore */ }
+      response = await send();
+    }
+  }
   if (!response.ok) throw new Error(`${response.status} ${await response.text()}`);
   const type = response.headers.get("content-type") || "";
   return type.includes("json") ? response.json() : response.text();
+}
+
+// Server-sent events over fetch (EventSource cannot send an Authorization header).
+async function streamEvents(path, onEvent, signal) {
+  const response = await fetch(path, { headers: authHeaders({ Accept: "text/event-stream" }), signal });
+  if (!response.ok || !response.body) return;
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) return;
+    buffer += decoder.decode(value, { stream: true });
+    let cut;
+    while ((cut = buffer.indexOf("\n\n")) >= 0) {
+      const frame = buffer.slice(0, cut);
+      buffer = buffer.slice(cut + 2);
+      const data = frame.split("\n").find((line) => line.startsWith("data: "));
+      if (data) onEvent(JSON.parse(data.slice(6)));
+    }
+  }
 }
 
 function badge(text, cls) { return el("span", { class: `badge ${cls || text}` }, STATUS[text] || text); }
@@ -82,19 +117,19 @@ $("new-mission").addEventListener("submit", async (event) => {
 
 async function openMission(id) {
   state.mission = id;
-  if (state.source) state.source.close();
+  if (state.source) state.source.abort();
   $("empty").hidden = true;
   $("mission").hidden = false;
   $("feed").replaceChildren();
   await refresh();
   await loadMissions();
-  state.source = new EventSource(`/api/missions/${id}/events`);
+  state.source = new AbortController();
   let pending = null;
-  state.source.addEventListener("mission", (event) => {
-    appendEvent(JSON.parse(event.data));
+  streamEvents(`/api/missions/${id}/events`, (event) => {
+    appendEvent(event);
     clearTimeout(pending);
     pending = setTimeout(refresh, 400);  // one refresh per burst
-  });
+  }, state.source.signal).catch(() => {});
 }
 
 function describe(e) {
@@ -130,6 +165,7 @@ async function refresh() {
   if (active === "graph") renderGraph(snap);
   if (active === "ledger") renderLedger();
   if (active === "report") renderReport();
+  if (active === "actions") renderActions();
 }
 
 function renderFindings(snap, byKind) {
@@ -287,6 +323,50 @@ async function renderReport() {
   catch (error) { $("report").textContent = String(error); }
 }
 
+// ---------------------------------------------------------------- approval gate and checklist
+
+async function renderActions() {
+  const op = state.operation.id;
+  const [actions, status] = await Promise.all([api(`/api/operations/${op}/actions`), api(`/api/operations/${op}/status`)]);
+  const decide = async (id, approve) => {
+    if (approve && !window.confirm("Zatwierdzić i wykonać tę akcję zapisującą?")) return;
+    try {
+      await api(`/api/operations/${op}/actions/${id}/decision`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ approve }),
+      });
+    } catch (error) { window.alert(String(error)); }
+    renderActions();
+  };
+  $("actions").replaceChildren(...(actions.length ? actions.slice().reverse().map((a) =>
+    el("div", { class: "hyp" }, badge(a.status), " ", el("code", {}, a.kind), " ", a.summary,
+      el("p", { class: "muted" }, `wnioskował ${a.requested_by}` + (a.decided_by ? ` · decyzja ${a.decided_by}` : "")),
+      a.result ? el("pre", { class: "detail" }, JSON.stringify(a.result, null, 2)) : null,
+      a.status === "pending" ? el("p", {},
+        el("button", { onclick: () => decide(a.id, true) }, "Approve"), " ",
+        el("button", { class: "secondary", onclick: () => decide(a.id, false) }, "Odrzuć")) : null)) :
+    [el("p", { class: "muted" }, "Brak akcji. OGAR nie zapisuje niczego bez akceptacji człowieka.")]));
+  $("checklist").replaceChildren(...status.phases.map((phase) =>
+    el("div", { class: "hyp" },
+      el("strong", {}, (phase.key === status.phase ? "▶ " : "") + phase.title),
+      el("ul", {}, status.checklist.filter((i) => i.phase === phase.key).map((i) =>
+        el("li", {}, `${i.done ? "☑" : "☐"} ${i.text} `, el("span", { class: "muted" }, i.detail)))))));
+}
+
+$("chat-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const input = $("chat-text");
+  const box = $("chat-reply");
+  box.hidden = false;
+  box.textContent = "…";
+  try {
+    const result = await api(`/api/missions/${state.mission}/chat`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ message: input.value }),
+    });
+    box.textContent = [...result.actions.map((a) => `• ${a}`), result.reply].join("\n");
+    input.value = "";
+  } catch (error) { box.textContent = String(error); }
+});
+
 // ---------------------------------------------------------------- tabs
 
 function selectTab(name) {
@@ -295,6 +375,7 @@ function selectTab(name) {
   if (name === "graph" && state.snapshot) renderGraph(state.snapshot);
   if (name === "ledger") renderLedger();
   if (name === "report") renderReport();
+  if (name === "actions") renderActions();
 }
 for (const button of document.querySelectorAll("#tabs button")) button.addEventListener("click", () => selectTab(button.dataset.tab));
 

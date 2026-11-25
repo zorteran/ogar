@@ -18,6 +18,8 @@ dependencies = [
     "pysigma-backend-elasticsearch>=2.1.1",
     "tomli-w>=1.2.0",
     "pypdf>=7.1.1",
+    "mcp>=2.3.0",
+    "python-docx>=1.2.0",
 ]
 
 [project.scripts]
@@ -64,6 +66,12 @@ ignore = ["S101", "RUF001", "RUF002", "RUF003"]
 "src/ogar/cti/*.py" = ["E501"]
 "src/ogar/dco/*.py" = ["E501", "ASYNC230", "ASYNC240"]
 "src/ogar/emulation/*.py" = ["E501"]
+"src/ogar/memory/*.py" = ["E501"]
+"src/ogar/mcpserver/*.py" = ["E501"]
+"src/ogar/export/*.py" = ["E501"]
+"src/ogar/api/*.py" = ["E501"]
+"src/ogar/hunt/recurring.py" = ["E501"]
+"src/ogar/agents/roles.py" = ["E501"]
 "src/ogar/services/*.py" = ["E501"]
 "src/ogar/actuator/*.py" = ["E501", "ASYNC230", "ASYNC240", "S607"]
 "src/ogar/backends/elastic/actuator.py" = ["E501"]
@@ -73,6 +81,10 @@ python_version = "3.12"
 strict = true
 plugins = ["pydantic.mypy"]
 files = ["src"]
+
+[[tool.mypy.overrides]]
+module = ["docx", "docx.*"]
+ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
@@ -97,6 +109,7 @@ source_modules = [
     "ogar.attack",
     "ogar.audit",
     "ogar.backends.base",
+    "ogar.backends.http",
     "ogar.backends.memory",
     "ogar.backends.registry",
     "ogar.cli",
@@ -111,10 +124,17 @@ source_modules = [
     "ogar.emulation",
     "ogar.evals",
     "ogar.evidence",
+    "ogar.export",
     "ogar.graphs",
     "ogar.guard",
     "ogar.hunt",
     "ogar.llm",
+    "ogar.mcpserver",
+    "ogar.memory",
     "ogar.services",
 ]
-forbidden_modules = ["ogar.backends.elastic", "ogar.backends.arkime"]
+forbidden_modules = [
+    "ogar.backends.elastic",
+    "ogar.backends.arkime",
+    "ogar.backends.opensearch",
+]
