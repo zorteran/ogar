@@ -1,0 +1,258 @@
+"""In-memory SIEM backend for tests and offline demos.
+
+Understands a deliberately tiny ES|QL subset::
+
+    FROM <patterns> | WHERE a == "x" AND b != 3 | KEEP a, b | STATS n = COUNT(*) BY a
+                    | SORT a [DESC] | LIMIT 10
+
+Documents are flat dicts keyed by dotted ECS field names.
+"""
+
+from __future__ import annotations
+
+from collections import Counter
+from datetime import datetime
+from typing import Any
+
+from ogar.backends.base import (
+    BackendError,
+    Capabilities,
+    Column,
+    DatasetInfo,
+    DiscoveryReport,
+    FieldInfo,
+    QueryLanguage,
+    QueryRequest,
+    QueryResult,
+    RuleInfo,
+    StreamInfo,
+    ValidationResult,
+)
+from ogar.domain.models import TimeRange
+from ogar.guard import esql_inspect
+from ogar.guard.esql_inspect import Command, Token
+from ogar.guard.scope import target_allowed
+
+Doc = dict[str, Any]
+
+
+class _Invalid(Exception):
+    pass
+
+
+def _type_of(value: Any) -> str:
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, int):
+        return "long"
+    if isinstance(value, float):
+        return "double"
+    return "keyword"
+
+
+def _literal(tok: Token) -> Any:
+    if tok.kind == "string":
+        return tok.text[1:-1]
+    if tok.kind == "number":
+        return float(tok.text) if "." in tok.text else int(tok.text)
+    if tok.kind == "ident" and tok.text.lower() in ("true", "false"):
+        return tok.text.lower() == "true"
+    raise _Invalid(f"expected a literal, got {tok.text!r}")
+
+
+def _ts(doc: Doc) -> datetime | None:
+    raw = doc.get("@timestamp")
+    if isinstance(raw, datetime):
+        return raw
+    if isinstance(raw, str):
+        return datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    return None
+
+
+class MemorySiemBackend:
+    name = "memory"
+
+    def __init__(
+        self,
+        indices: dict[str, list[Doc]] | None = None,
+        rules: list[RuleInfo] | None = None,
+    ) -> None:
+        self.indices: dict[str, list[Doc]] = indices or {}
+        self.rules: list[RuleInfo] = rules or []
+        self.executed: list[QueryRequest] = []
+
+    # ------------------------------------------------------------------ helpers
+
+    def _resolve(self, patterns: list[str]) -> list[str]:
+        include = [p for p in patterns if not p.startswith("-")]
+        exclude = [p[1:] for p in patterns if p.startswith("-")]
+        return sorted(
+            name
+            for name in self.indices
+            if target_allowed(name, include) and not target_allowed(name, exclude)
+        )
+
+    def _docs(self, patterns: list[str], time_range: TimeRange | None) -> list[tuple[str, Doc]]:
+        out: list[tuple[str, Doc]] = []
+        for name in self._resolve(patterns):
+            for doc in self.indices[name]:
+                ts = _ts(doc)
+                if time_range and ts and not (time_range.start <= ts < time_range.end):
+                    continue
+                out.append((name, doc))
+        return out
+
+    def _known_fields(self, patterns: list[str]) -> dict[str, FieldInfo]:
+        types: dict[str, set[str]] = {}
+        for _, doc in self._docs(patterns, None):
+            for key, value in doc.items():
+                kind = "date" if key == "@timestamp" else _type_of(value)
+                types.setdefault(key, set()).add(kind)
+        return {k: FieldInfo(name=k, types=tuple(sorted(v))) for k, v in sorted(types.items())}
+
+    # ------------------------------------------------------------------ protocol
+
+    async def capabilities(self) -> Capabilities:
+        return Capabilities(
+            backend=self.name,
+            version="0",
+            languages=(QueryLanguage.ESQL,),
+            dry_run=True,
+            rules_read=True,
+        )
+
+    async def discover(self, patterns: list[str], time_range: TimeRange) -> DiscoveryReport:
+        streams = [StreamInfo(name=n, kind="index") for n in self._resolve(patterns)]
+        buckets: dict[str, DatasetInfo] = {}
+        for index, doc in self._docs(patterns, time_range):
+            dataset = str(doc.get("event.dataset", "(none)"))
+            info = buckets.setdefault(dataset, DatasetInfo(dataset=dataset))
+            info.doc_count += 1
+            info.module = info.module or doc.get("event.module")
+            for attr, key in (
+                ("observer_types", "observer.type"),
+                ("observer_vendors", "observer.vendor"),
+                ("observer_names", "observer.name"),
+                ("host_os_types", "host.os.type"),
+            ):
+                value = doc.get(key)
+                if value is not None and value not in getattr(info, attr):
+                    getattr(info, attr).append(str(value))
+            if index not in info.indices:
+                info.indices.append(index)
+            if doc.get("network.community_id"):
+                info.community_id_count += 1
+            for ns in ("zeek", "suricata"):
+                if ns not in info.namespaces and any(k.startswith(ns + ".") for k in doc):
+                    info.namespaces.append(ns)
+        return DiscoveryReport(
+            streams=streams, datasets=sorted(buckets.values(), key=lambda d: d.dataset)
+        )
+
+    async def field_caps(self, patterns: list[str]) -> dict[str, FieldInfo]:
+        return self._known_fields(patterns)
+
+    async def validate(self, request: QueryRequest) -> ValidationResult:
+        try:
+            self._run(request, dry=True)
+        except (_Invalid, esql_inspect.EsqlSyntaxError) as exc:
+            return ValidationResult(ok=False, error=str(exc))
+        return ValidationResult(ok=True)
+
+    async def execute(self, request: QueryRequest) -> QueryResult:
+        self.executed.append(request)
+        try:
+            return self._run(request, dry=False)
+        except (_Invalid, esql_inspect.EsqlSyntaxError) as exc:
+            raise BackendError(str(exc)) from exc
+
+    async def list_rules(self) -> list[RuleInfo]:
+        return list(self.rules)
+
+    def deep_link(self, request: QueryRequest) -> str | None:
+        return None
+
+    async def aclose(self) -> None:
+        return None
+
+    # ------------------------------------------------------------------ mini engine
+
+    def _run(self, request: QueryRequest, *, dry: bool) -> QueryResult:
+        if request.language is not QueryLanguage.ESQL:
+            raise _Invalid(f"language {request.language.value} not supported")
+        info = esql_inspect.inspect(request.text)
+        if info.commands[0].name != "FROM":
+            raise _Invalid("query must start with FROM")
+        patterns = info.targets
+        known = self._known_fields(patterns)
+        rows: list[Doc] = (
+            [] if dry else [doc for _, doc in self._docs(patterns, request.time_range)]
+        )
+        columns: list[str] | None = None
+        available = set(known)
+
+        def need(name: str) -> str:
+            if name not in available:
+                raise _Invalid(f"Unknown column [{name}]")
+            return name
+
+        for cmd in info.commands[1:]:
+            toks = list(cmd.tokens)
+            if cmd.name == "WHERE":
+                rows = [d for d in rows if self._where(toks, d, need)]
+                self._where(toks, {}, need)  # validate fields even with no rows
+            elif cmd.name == "KEEP":
+                columns = [need(t.text) for t in toks if t.text != ","]
+                available = set(columns)
+            elif cmd.name == "LIMIT":
+                rows = rows[: int(_literal(toks[0]))]
+            elif cmd.name == "SORT":
+                key = need(toks[0].text)
+                desc = len(toks) > 1 and toks[1].text.upper() == "DESC"
+                rows = sorted(rows, key=lambda d: (d.get(key) is None, d.get(key)), reverse=desc)
+            elif cmd.name == "STATS":
+                rows, columns = self._stats(cmd, rows, need)
+                available = set(columns)
+            else:
+                raise _Invalid(f"command {cmd.name} not supported by the memory backend")
+
+        names = columns if columns is not None else sorted(available)
+        truncated = len(rows) > request.max_rows
+        rows = rows[: request.max_rows]
+        out_cols = [Column(name=n, type=known[n].types[0] if n in known else "long") for n in names]
+        return QueryResult(
+            columns=out_cols,
+            rows=[[d.get(n) for n in names] for d in rows],
+            truncated=truncated,
+        )
+
+    @staticmethod
+    def _where(toks: list[Token], doc: Doc, need: Any) -> bool:
+        ok = True
+        i = 0
+        while i < len(toks):
+            if toks[i].text.upper() == "AND":
+                i += 1
+                continue
+            if i + 2 >= len(toks) or toks[i + 1].text not in ("==", "!="):
+                raise _Invalid("memory backend WHERE supports only `field ==|!= literal [AND ...]`")
+            name = need(toks[i].text.strip("`"))
+            value = _literal(toks[i + 2])
+            match = doc.get(name) == value
+            ok = ok and (match if toks[i + 1].text == "==" else not match)
+            i += 3
+        return ok
+
+    @staticmethod
+    def _stats(cmd: Command, rows: list[Doc], need: Any) -> tuple[list[Doc], list[str]]:
+        texts = [t.text for t in cmd.tokens]
+        upper = [t.upper() for t in texts]
+        if upper[1:6] != ["=", "COUNT", "(", "*", ")"]:
+            raise _Invalid("memory backend STATS supports only `name = COUNT(*) [BY field]`")
+        alias = texts[0]
+        if "BY" not in upper:
+            return [{alias: len(rows)}], [alias]
+        by = need(texts[upper.index("BY") + 1])
+        counts = Counter(d.get(by) for d in rows)
+        ordered = sorted(counts.items(), key=lambda kv: (-kv[1], str(kv[0])))
+        return [{alias: n, by: value} for value, n in ordered], [alias, by]

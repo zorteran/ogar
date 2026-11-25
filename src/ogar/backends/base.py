@@ -1,0 +1,196 @@
+"""Backend-neutral interfaces (ADR-004).
+
+Nothing in here knows about Elastic or Arkime. Implementations live in sub-packages and are
+only reached through :mod:`ogar.backends.registry` and, for queries, through the guard
+(:class:`ogar.services.query.QueryService`). Calling ``execute`` directly bypasses the scope
+check, the ledger and the evidence store, so application code must not do it.
+"""
+
+from __future__ import annotations
+
+from enum import StrEnum
+from typing import Any, Protocol, runtime_checkable
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from ogar.domain.models import TimeRange
+
+
+class QueryLanguage(StrEnum):
+    ESQL = "esql"
+    EQL = "eql"
+    KQL = "kql"
+    LUCENE = "lucene"
+
+
+class BackendError(Exception):
+    """Backend failed (transport, server error). Not a validation problem."""
+
+
+class WriteBlockedError(BackendError):
+    """A request that could modify data was stopped before it left the process."""
+
+
+class Capabilities(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    backend: str
+    version: str | None = None
+    languages: tuple[QueryLanguage, ...]
+    dry_run: bool = False
+    cross_cluster: bool = False
+    rules_read: bool = False
+    deep_links: bool = False
+
+
+class QueryRequest(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    language: QueryLanguage
+    text: str
+    time_range: TimeRange
+    #: index target for languages that do not name it in the query text (EQL, KQL, Lucene)
+    target: str | None = None
+    max_rows: int = 1000
+    timeout_s: int = 60
+
+
+class Column(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    name: str
+    type: str
+
+
+class QueryResult(BaseModel):
+    columns: list[Column]
+    rows: list[list[Any]]
+    took_ms: int = 0
+    truncated: bool = False
+
+
+class ValidationResult(BaseModel):
+    ok: bool
+    error: str | None = None
+
+
+class FieldInfo(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    name: str
+    types: tuple[str, ...]
+    searchable: bool = True
+    aggregatable: bool = True
+
+
+class StreamInfo(BaseModel):
+    name: str
+    kind: str  # data_stream | index | alias
+
+
+class DatasetInfo(BaseModel):
+    """One ``event.dataset`` value seen in scope, with what we could learn about it."""
+
+    dataset: str
+    module: str | None = None
+    doc_count: int = 0
+    observer_types: list[str] = Field(default_factory=list)
+    observer_vendors: list[str] = Field(default_factory=list)
+    observer_names: list[str] = Field(default_factory=list)
+    host_os_types: list[str] = Field(default_factory=list)
+    indices: list[str] = Field(default_factory=list)
+    community_id_count: int = 0
+    #: top-level vendor namespaces present in the documents (e.g. "zeek", "suricata")
+    namespaces: list[str] = Field(default_factory=list)
+
+
+class RuleInfo(BaseModel):
+    rule_id: str
+    name: str
+    enabled: bool = False
+    rule_type: str | None = None
+    language: str | None = None
+    query: str | None = None
+    index_patterns: list[str] = Field(default_factory=list)
+    technique_ids: list[str] = Field(default_factory=list)
+    severity: str | None = None
+
+
+class DiscoveryReport(BaseModel):
+    streams: list[StreamInfo] = Field(default_factory=list)
+    datasets: list[DatasetInfo] = Field(default_factory=list)
+
+
+@runtime_checkable
+class SiemBackend(Protocol):
+    name: str
+
+    async def capabilities(self) -> Capabilities: ...
+
+    async def discover(self, patterns: list[str], time_range: TimeRange) -> DiscoveryReport: ...
+
+    async def field_caps(self, patterns: list[str]) -> dict[str, FieldInfo]: ...
+
+    async def validate(self, request: QueryRequest) -> ValidationResult:
+        """Dry-run: parse and plan the query without returning data."""
+        ...
+
+    async def execute(self, request: QueryRequest) -> QueryResult: ...
+
+    async def list_rules(self) -> list[RuleInfo]: ...
+
+    def deep_link(self, request: QueryRequest) -> str | None: ...
+
+    async def aclose(self) -> None: ...
+
+
+# --------------------------------------------------------------------------- network evidence
+
+
+class NetCapabilities(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    backend: str
+    version: str | None = None
+    community_id: bool = False
+    pcap_export: bool = False
+    payload_preview: bool = False
+    deep_links: bool = False
+
+
+class NetSession(BaseModel):
+    node: str
+    id: str
+    fields: dict[str, Any] = Field(default_factory=dict)
+
+
+class UniqueValue(BaseModel):
+    value: str
+    count: int
+
+
+@runtime_checkable
+class NetworkEvidenceBackend(Protocol):
+    name: str
+
+    async def capabilities(self) -> NetCapabilities: ...
+
+    async def fields(self) -> dict[str, FieldInfo]: ...
+
+    async def sessions(
+        self, expression: str, time_range: TimeRange, fields: list[str], limit: int
+    ) -> list[NetSession]: ...
+
+    async def unique(
+        self, field: str, expression: str, time_range: TimeRange, limit: int
+    ) -> list[UniqueValue]: ...
+
+    async def session_detail(self, node: str, session_id: str) -> NetSession: ...
+
+    async def payload_preview(self, node: str, session_id: str, max_bytes: int) -> bytes: ...
+
+    async def export_pcap(self, node: str, session_ids: list[str], max_bytes: int) -> bytes: ...
+
+    def deep_link(self, expression: str, time_range: TimeRange) -> str | None: ...
+
+    async def aclose(self) -> None: ...
