@@ -354,3 +354,11 @@ class QueryService:
 
     def deep_link_for(self, request: QueryRequest) -> str | None:
         return self._backend.deep_link(request)
+
+    @property
+    def store(self) -> evidence.EvidenceStore:
+        return self._store
+
+    def load_blob(self, evidence_ref: str) -> bytes:
+        """Raw evidence bytes (PCAP replay, artefact export). Never for prompts."""
+        return self._store.get(evidence_ref)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -16,7 +17,7 @@ from sqlalchemy import select
 
 from ogar.actuator.arkime import TAG_SESSIONS
 from ogar.actuator.service import ActionError
-from ogar.agents import roles
+from ogar.agents import mainagent, roles
 from ogar.agents.deps import Deps
 from ogar.agents.engine import run_mission
 from ogar.agents.reporter import build_report
@@ -25,15 +26,25 @@ from ogar.audit import log as audit
 from ogar.backends.base import BackendError, QueryLanguage, SiemBackend
 from ogar.backends.registry import create_siem_backend
 from ogar.config import Settings, load_settings
+from ogar.coverage import engine as coverage
+from ogar.cti.extract import extract_report
+from ogar.cti.sweep import sweep as ioc_sweep
 from ogar.db import migrate
 from ogar.db.models import MissionRow, QueryLedgerRow
 from ogar.db.session import SessionFactory, make_engine, make_session_factory
+from ogar.dco import archive, phases
+from ogar.dco import reports as dco_reports
+from ogar.dco.baseline import anomaly_mission_input, compute_baseline
+from ogar.dco.baseline import diff as baseline_diff_fn
+from ogar.dco.terrain import TerrainError, import_terrain
+from ogar.detection.engineer import DetectionError, engineer_detection
+from ogar.detection.publish import PublishError, export_files, find_candidate, request_publication
 from ogar.discovery.job import run_discovery
 from ogar.domain.models import Actor, Operation, QueryContext, Scope, TimeRange
 from ogar.evals.golden import load_golden, render_table, run_golden, write_results
 from ogar.evidence.store import FilesystemEvidenceStore
 from ogar.graphs import store as graph_store
-from ogar.graphs.kinds import Graph, Sensor
+from ogar.graphs.kinds import Baseline, Graph, KeyTerrain, Sensor
 from ogar.hunt import alerts
 from ogar.services import operations
 from ogar.services.query import QueryService
@@ -52,6 +63,14 @@ ledger_app = typer.Typer(no_args_is_help=True, help="Query ledger")
 mission_app = typer.Typer(no_args_is_help=True, help="Hunt missions")
 sensor_app = typer.Typer(no_args_is_help=True, help="Sensor visibility model")
 action_app = typer.Typer(no_args_is_help=True, help="Write actions (approval gate)")
+detection_app = typer.Typer(no_args_is_help=True, help="Detection engineering")
+cti_app = typer.Typer(no_args_is_help=True, help="CTI: report extraction, IOC sweep")
+coverage_app = typer.Typer(no_args_is_help=True, help="ATT&CK coverage")
+baseline_app = typer.Typer(no_args_is_help=True, help="Baseline and anomalies")
+report_app = typer.Typer(
+    no_args_is_help=True, help="Operation reports (SITREP, final, handover, AAR)"
+)
+terrain_app = typer.Typer(no_args_is_help=True, help="Segments and key terrain")
 app.add_typer(db_app, name="db")
 app.add_typer(op_app, name="operation")
 app.add_typer(attack_app, name="attack")
@@ -59,6 +78,12 @@ app.add_typer(ledger_app, name="ledger")
 app.add_typer(mission_app, name="mission")
 app.add_typer(sensor_app, name="sensor")
 app.add_typer(action_app, name="action")
+app.add_typer(detection_app, name="detection")
+app.add_typer(cti_app, name="cti")
+app.add_typer(coverage_app, name="coverage")
+app.add_typer(baseline_app, name="baseline")
+app.add_typer(report_app, name="report")
+app.add_typer(terrain_app, name="terrain")
 
 ConfigOpt = Annotated[Path | None, typer.Option("--config", help="Path to config.yaml")]
 OperationOpt = Annotated[str, typer.Option("--operation", "-o", help="Operation name or id")]
@@ -527,6 +552,625 @@ def action_approve(operation: OperationOpt, action_id: str, config: ConfigOpt = 
 @action_app.command("reject")
 def action_reject(operation: OperationOpt, action_id: str, config: ConfigOpt = None) -> None:
     _decide(operation, action_id, False, config)
+
+
+MissionOpt = Annotated[str, typer.Option("--mission", help="Mission id")]
+
+
+@detection_app.command("create")
+def detection_create(
+    operation: OperationOpt,
+    mission: MissionOpt,
+    finding: Annotated[str, typer.Option("--finding", help="Finding id (8 hex)")],
+    config: ConfigOpt = None,
+) -> None:
+    """Run the detection engineer on one finding: rule + validation + backtest + triage guide."""
+    settings = load_settings(config)
+
+    async def go() -> None:
+        async with runtime(settings) as deps:
+            async with deps.sessions() as session:
+                op = await operations.get_operation(session, operation)
+            try:
+                node_id, built = await engineer_detection(deps, op, uuid.UUID(mission), finding)
+            except DetectionError as exc:
+                raise _fail(str(exc)) from exc
+            typer.echo(f"detection candidate {node_id.hex[:8]} ({built.kind}): {built.slug}")
+            for check in built.validation.checks:
+                typer.echo(f"  ok      {check}")
+            for skipped in built.validation.skipped:
+                typer.echo(f"  skipped {skipped}")
+            b = built.backtest
+            typer.echo(
+                f"  backtest: {b.total_hits} hits, {b.hits_on_finding_entities} on the finding, "
+                f"{b.other_hits} unrelated; fires_on_attack={b.fires_on_attack} "
+                f"quiet_on_baseline={b.quiet_on_baseline}"
+            )
+            for path in built.files:
+                typer.echo(f"  file    {path}")
+
+    _run(go)
+
+
+@detection_app.command("list")
+def detection_list(mission: MissionOpt, config: ConfigOpt = None) -> None:
+    settings = load_settings(config)
+
+    async def go() -> None:
+        async with runtime(settings) as deps:
+            for cand in (await deps.hunt.snapshot(uuid.UUID(mission))).of("detection_candidate"):
+                p = cand.props
+                typer.echo(f"{cand.id.hex[:8]}  {p['kind']:8} {p['status']:10} {p['title']}")
+
+    _run(go)
+
+
+@detection_app.command("export")
+def detection_export(
+    mission: MissionOpt,
+    candidate: str,
+    directory: Annotated[Path, typer.Option("--dir")] = Path("var/detections-export"),
+    config: ConfigOpt = None,
+) -> None:
+    """Write a candidate's files to a directory (read-only use of the evidence store)."""
+    settings = load_settings(config)
+
+    async def go() -> None:
+        async with runtime(settings) as deps:
+            try:
+                node = await find_candidate(deps, uuid.UUID(mission), candidate)
+            except PublishError as exc:
+                raise _fail(str(exc)) from exc
+            for path, data in export_files(deps, node).items():
+                target = directory / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(data)
+                typer.echo(str(target))
+
+    _run(go)
+
+
+@detection_app.command("publish")
+def detection_publish(
+    operation: OperationOpt,
+    mission: MissionOpt,
+    candidate: str,
+    kibana_space: Annotated[str | None, typer.Option("--kibana-space")] = None,
+    config: ConfigOpt = None,
+) -> None:
+    """Request a merge request (or local branch) and optionally a disabled Kibana rule.
+
+    Nothing is written until `ogar action approve`."""
+    settings = load_settings(config)
+
+    async def go() -> None:
+        async with runtime(settings) as deps:
+            async with deps.sessions() as session:
+                op = await operations.get_operation(session, operation)
+            try:
+                rows = await request_publication(
+                    deps,
+                    op,
+                    uuid.UUID(mission),
+                    candidate,
+                    actor=_actor(),
+                    kibana_space=kibana_space,
+                )
+            except (PublishError, ActionError) as exc:
+                raise _fail(str(exc)) from exc
+            for row in rows:
+                typer.echo(f"requested {row.id} [{row.kind}] pending approval: {row.summary}")
+
+    _run(go)
+
+
+@cti_app.command("extract")
+def cti_extract(
+    report: Path,
+    operation: Annotated[
+        str | None,
+        typer.Option("--operation", "-o", help="Add the report to this operation's focus"),
+    ] = None,
+    no_llm: Annotated[bool, typer.Option("--no-llm", help="Only deterministic extraction")] = False,
+    config: ConfigOpt = None,
+) -> None:
+    """CTI report (PDF/HTML/text/STIX/MISP) -> techniques, actors, IOCs in the threat graph."""
+    settings = load_settings(config)
+
+    async def go() -> None:
+        async with runtime(settings) as deps:
+            op = None
+            if operation:
+                async with deps.sessions() as session:
+                    op = await operations.get_operation(session, operation)
+            result = await extract_report(
+                deps, report, operation=op, actor=_actor(), use_llm=not no_llm
+            )
+            typer.echo(f"report {result.report_sha256[:16]}  {result.title}")
+            typer.echo(f"techniques ({len(result.techniques)}):")
+            for tid, why in sorted(result.techniques.items()):
+                typer.echo(f"  {tid:10} {why[:110]}")
+            typer.echo(f"actors: {', '.join(result.actors) or '-'}")
+            typer.echo(f"iocs: {len(result.iocs)}")
+            for ioc in result.iocs[:15]:
+                typer.echo(f"  {ioc.ioc_type:7} {ioc.value}")
+            for item in result.rejected:
+                typer.secho(f"  rejected: {item}", fg=typer.colors.YELLOW)
+
+    _run(go)
+
+
+@cti_app.command("focus")
+def cti_focus(
+    operation: OperationOpt,
+    actor_id: Annotated[
+        list[str] | None, typer.Option("--actor", help="ATT&CK group id, e.g. G0016")
+    ] = None,
+    technique: Annotated[list[str] | None, typer.Option("--technique")] = None,
+    config: ConfigOpt = None,
+) -> None:
+    """Say which actors and techniques matter to the protected organisation."""
+    settings = load_settings(config)
+
+    async def go() -> None:
+        async with _db(settings) as sessions, sessions() as session, session.begin():
+            op = await operations.get_operation(session, operation)
+            focus = await coverage.get_focus(session, op.id)
+            for tid in technique or []:
+                status = await stix_loader.validate_technique_id(session, tid)
+                if status is not stix_loader.TechniqueStatus.VALID:
+                    raise _fail(f"{tid}: {status.value}")
+            for aid in actor_id or []:
+                if (
+                    await graph_store.find_node(
+                        session,
+                        graph=Graph.THREAT,
+                        scope="global",
+                        kind="actor",
+                        dedup_key=aid.upper(),
+                    )
+                    is None
+                ):
+                    raise _fail(f"{aid}: unknown actor id")
+            focus.actor_ids = sorted(set(focus.actor_ids) | {a.upper() for a in actor_id or []})
+            focus.technique_ids = sorted(
+                set(focus.technique_ids) | {t.upper() for t in technique or []}
+            )
+            await graph_store.upsert_node(
+                session, graph=Graph.ENV, scope=str(op.id), kind="threat_focus", props=focus,
+                classification=op.classification, actor=_actor(),
+            )  # fmt: skip
+            _echo_json(focus.model_dump())
+
+    _run(go)
+
+
+@cti_app.command("sweep")
+def cti_sweep(operation: OperationOpt, config: ConfigOpt = None) -> None:
+    """Deterministic IOC sweep over the SIEM and Arkime (no LLM)."""
+    settings = load_settings(config)
+
+    async def go() -> None:
+        async with runtime(settings) as deps:
+            async with deps.sessions() as session:
+                op = await operations.get_operation(session, operation)
+            result = await ioc_sweep(deps, op)
+            typer.echo(
+                f"swept {result.swept} active indicators in {result.queries} queries "
+                f"({result.skipped_inactive} inactive skipped)"
+            )
+            for s in result.sightings:
+                typer.echo(
+                    f"  HIT {s.ioc_type:7} {s.value:40} x{s.count:<6} {s.where} ledger={s.ledger_id}"
+                )
+            for note in result.notes:
+                typer.echo(f"  note: {note}")
+            if result.mission_id:
+                typer.echo(f"leads recorded in mission {result.mission_id}")
+
+    _run(go)
+
+
+@coverage_app.command("show")
+def coverage_show(
+    operation: OperationOpt,
+    all_techniques: Annotated[
+        bool, typer.Option("--all", help="Not only techniques in focus")
+    ] = False,
+    out: Annotated[
+        Path | None, typer.Option("--out", help="Directory for Navigator layers + matrix")
+    ] = None,
+    config: ConfigOpt = None,
+) -> None:
+    """Coverage matrix: technique x telemetry x rule x hunt, plus ATT&CK Navigator layers."""
+    settings = load_settings(config)
+
+    async def go() -> None:
+        async with _db(settings) as sessions, sessions() as session:
+            op = await operations.get_operation(session, operation)
+            rows = await coverage.compute(session, op)
+        shown = rows if all_techniques else [r for r in rows if r.in_focus]
+        typer.echo(f"{'technique':11} {'prio':>5} {'host':5} {'net':5} {'rule':4} {'hunt':13} gaps")
+        for r in shown[:60]:
+            host = "yes" if r.host.available else ("NO" if r.host.required else "-")
+            net = "yes" if r.network.available else ("NO" if r.network.required else "-")
+            typer.echo(
+                f"{r.technique_id:11} {r.priority:>5} {host:5} {net:5} "
+                f"{len(r.rules) + len(r.detection_candidates):<4} {r.result:13} {'; '.join(r.gaps)[:90]}"
+            )
+        typer.echo(f"{len(shown)} technique(s) shown of {len(rows)}")
+        if out is not None:
+            out.mkdir(parents=True, exist_ok=True)
+            for name, layer in coverage.navigator_layers(rows, op.name).items():
+                (out / f"navigator_{name}.json").write_text(
+                    json.dumps(layer, indent=2), encoding="utf-8"
+                )
+            (out / "coverage_matrix.json").write_text(
+                json.dumps([r.model_dump() for r in shown], indent=2), encoding="utf-8"
+            )
+            typer.echo(f"written: {out}/navigator_*.json, coverage_matrix.json")
+
+    _run(go)
+
+
+@coverage_app.command("missions")
+def coverage_missions(
+    operation: OperationOpt,
+    create: Annotated[int, typer.Option("--create", help="Create the top N as open missions")] = 0,
+    config: ConfigOpt = None,
+) -> None:
+    """Missions proposed from coverage gaps, by priority."""
+    settings = load_settings(config)
+
+    async def go() -> None:
+        async with runtime(settings) as deps:
+            async with deps.sessions() as session:
+                op = await operations.get_operation(session, operation)
+                rows = await coverage.compute(session, op)
+            proposals = coverage.propose_missions(rows)
+            for i, m in enumerate(proposals, 1):
+                typer.echo(f"{i:>2}. [{m.priority:>5}] {m.title}\n      {m.rationale}")
+            for m in proposals[:create]:
+                mission = await deps.hunt.create_mission(
+                    op,
+                    title=m.title,
+                    input_text=m.input_text,
+                    input_kind="coverage_gap",
+                    actor=_actor(),
+                )
+                typer.echo(f"created mission {mission.id}: {m.title}")
+
+    _run(go)
+
+
+@op_app.command("status")
+def operation_status(operation: OperationOpt, config: ConfigOpt = None) -> None:
+    """Phase and checklist of the operation."""
+    settings = load_settings(config)
+
+    async def go() -> None:
+        async with _db(settings) as sessions, sessions() as session:
+            op = await operations.get_operation(session, operation)
+            items = await phases.checklist(session, op)
+        for phase in phases.ORDER:
+            marker = ">>" if phase == op.phase else "  "
+            typer.echo(f"{marker} {phases.TITLES[phase]}")
+            for item in (i for i in items if i.phase == phase):
+                typer.echo(f"     [{'x' if item.done else ' '}] {item.text}  ({item.detail})")
+
+    _run(go)
+
+
+@op_app.command("advance")
+def operation_advance(
+    operation: OperationOpt,
+    force: Annotated[
+        bool, typer.Option("--force", help="Advance with open items (audited)")
+    ] = False,
+    config: ConfigOpt = None,
+) -> None:
+    """Move the operation to its next phase."""
+    settings = load_settings(config)
+
+    async def go() -> None:
+        async with _db(settings) as sessions, sessions() as session, session.begin():
+            op = await operations.get_operation(session, operation)
+            try:
+                new_phase = await phases.advance(session, op, actor=_actor(), force=force)
+            except phases.PhaseError as exc:
+                raise _fail(str(exc)) from exc
+            typer.echo(f"{op.name}: {phases.TITLES[op.phase]} -> {phases.TITLES[new_phase]}")
+
+    _run(go)
+
+
+@op_app.command("export")
+def operation_export(
+    operation: OperationOpt, out: Annotated[Path, typer.Option("--out")], config: ConfigOpt = None
+) -> None:
+    """Write the whole operation (graphs, ledger, evidence, reports) to a portable archive."""
+    settings = load_settings(config)
+
+    async def go() -> None:
+        async with runtime(settings) as deps:
+            async with deps.sessions() as session:
+                op = await operations.get_operation(session, operation)
+            data = await archive.export_operation(
+                deps.sessions, deps.query.store, op.id, actor=_actor()
+            )
+            out.write_bytes(data)
+            fingerprint = await archive.digest(deps.sessions, op.id)
+            typer.echo(f"{out}: {len(data)} bytes")
+            typer.echo(
+                "digest "
+                + hashlib.sha256(json.dumps(fingerprint, sort_keys=True).encode()).hexdigest()
+            )
+
+    _run(go)
+
+
+@op_app.command("import")
+def operation_import(archive_path: Path, config: ConfigOpt = None) -> None:
+    """Merge an operation archive into this instance (idempotent, checksums verified first)."""
+    settings = load_settings(config)
+
+    async def go() -> None:
+        async with runtime(settings) as deps:
+            try:
+                manifest, _, _ = archive.read_archive(archive_path.read_bytes())
+                inserted = await archive.import_operation(
+                    deps.sessions, deps.query.store, archive_path.read_bytes(), actor=_actor()
+                )
+            except archive.ArchiveError as exc:
+                raise _fail(str(exc)) from exc
+            typer.echo(f"operation {manifest['operation_name']} ({manifest['operation_id']})")
+            for name, count in inserted.items():
+                typer.echo(f"  {name:16} +{count} (archive has {manifest['tables'][name]['rows']})")
+            fingerprint = await archive.digest(deps.sessions, uuid.UUID(manifest["operation_id"]))
+            typer.echo(
+                "digest "
+                + hashlib.sha256(json.dumps(fingerprint, sort_keys=True).encode()).hexdigest()
+            )
+
+    _run(go)
+
+
+@terrain_app.command("import")
+def terrain_import(operation: OperationOpt, csv_path: Path, config: ConfigOpt = None) -> None:
+    """Import segments and key terrain from CSV (type,name,cidrs,hosts,ips,segment,criticality,owner,note)."""
+    settings = load_settings(config)
+
+    async def go() -> None:
+        async with _db(settings) as sessions, sessions() as session, session.begin():
+            op = await operations.get_operation(session, operation)
+            try:
+                segments, terrain = await import_terrain(session, op, csv_path, actor=_actor())
+            except TerrainError as exc:
+                raise _fail(str(exc)) from exc
+            typer.echo(f"imported {segments} segment(s), {terrain} key terrain object(s)")
+
+    _run(go)
+
+
+@sensor_app.command("list")
+def sensor_list(operation: OperationOpt, config: ConfigOpt = None) -> None:
+    """Sensor visibility map: what each probe is known to see."""
+    settings = load_settings(config)
+
+    async def go() -> None:
+        async with _db(settings) as sessions, sessions() as session:
+            op = await operations.get_operation(session, operation)
+            for node in await graph_store.nodes(
+                session, graph=Graph.ENV, scope=str(op.id), kind="sensor"
+            ):
+                p = node.props
+                typer.echo(
+                    f"{p['name']:20} {p['sensor_kind']:9} segment={p.get('segment') or '?':10} "
+                    f"direction={p['direction']:12} tls={p['tls_visibility']:9} tap={p['tap_mode']:8} "
+                    f"retention meta/pcap={p.get('retention_meta_days') or '?'}/{p.get('retention_pcap_days') or '?'} d "
+                    f"community_id={'yes' if p['community_id'] else 'no'}"
+                )
+
+    _run(go)
+
+
+def _range(time_from: str | None, time_to: str | None) -> TimeRange | None:
+    if not time_from or not time_to:
+        return None
+    return TimeRange(start=_parse_ts(time_from), end=_parse_ts(time_to))
+
+
+@baseline_app.command("compute")
+def baseline_compute(
+    operation: OperationOpt,
+    label: Annotated[str, typer.Option("--label")] = "reference",
+    time_from: Annotated[str | None, typer.Option("--from")] = None,
+    time_to: Annotated[str | None, typer.Option("--to")] = None,
+    config: ConfigOpt = None,
+) -> None:
+    """Compute a baseline (top talkers, services, destinations, DNS, TLS, auth, processes)."""
+    settings = load_settings(config)
+
+    async def go() -> None:
+        async with runtime(settings) as deps:
+            async with deps.sessions() as session:
+                op = await operations.get_operation(session, operation)
+            result = await compute_baseline(
+                deps, op, label=label, window=_range(time_from, time_to)
+            )
+            for name, rows in result.sections.items():
+                top = ", ".join(f"{k} x{n}" for k, n in rows[:3])
+                typer.echo(f"{name:18} {len(rows):>4} keys   top: {top}")
+            for name, why in result.skipped.items():
+                typer.echo(f"{name:18} skipped: {why}")
+
+    _run(go)
+
+
+@baseline_app.command("diff")
+def baseline_diff(
+    operation: OperationOpt,
+    reference: Annotated[str, typer.Option("--reference")] = "reference",
+    current: Annotated[str, typer.Option("--current")] = "current",
+    create_mission: Annotated[
+        bool, typer.Option("--create-mission", help="Open a mission for the top anomalies")
+    ] = False,
+    top: Annotated[int, typer.Option("--top")] = 10,
+    config: ConfigOpt = None,
+) -> None:
+    """Anomalies of one baseline against another; optionally open a mission for them."""
+    settings = load_settings(config)
+
+    async def go() -> None:
+        async with runtime(settings) as deps:
+            async with deps.sessions() as session:
+                op = await operations.get_operation(session, operation)
+                nodes = {
+                    n.dedup_key: Baseline.model_validate(n.props)
+                    for n in await graph_store.nodes(
+                        session, graph=Graph.ENV, scope=str(op.id), kind="baseline"
+                    )
+                }
+                terrain = [
+                    KeyTerrain.model_validate(n.props)
+                    for n in await graph_store.nodes(
+                        session, graph=Graph.ENV, scope=str(op.id), kind="key_terrain"
+                    )
+                ]
+            if reference.lower() not in nodes or current.lower() not in nodes:
+                raise _fail(f"baselines available: {', '.join(nodes) or 'none'}")
+            anomalies = baseline_diff_fn(nodes[reference.lower()], nodes[current.lower()], terrain)
+            for a in anomalies[:top]:
+                typer.echo(f"[{a.score:>6}] {a.describe()}")
+            typer.echo(f"{len(anomalies)} anomalies")
+            if create_mission and anomalies:
+                mission = await deps.hunt.create_mission(
+                    op,
+                    title=f"Anomalie względem baseline'u ({reference} → {current})",
+                    input_text=anomaly_mission_input(anomalies[:top]),
+                    input_kind="anomaly",
+                    actor=_actor(),
+                )
+                typer.echo(f"created mission {mission.id} (run it with: ogar mission resume)")
+
+    _run(go)
+
+
+@mission_app.command("resume")
+def mission_resume(
+    operation: OperationOpt,
+    mission: MissionOpt,
+    out: Annotated[Path | None, typer.Option("--out")] = None,
+    config: ConfigOpt = None,
+) -> None:
+    """Run an existing open mission (from coverage gaps, anomalies or the UI) to a report."""
+    settings = load_settings(config)
+
+    async def go() -> None:
+        async with runtime(settings) as deps:
+            async with deps.sessions() as session:
+                op = await operations.get_operation(session, operation)
+            mission_id = uuid.UUID(mission)
+            if not (await deps.hunt.snapshot(mission_id)).of("hypothesis"):
+                await roles.run_intake(deps, op, mission_id)
+            run = await run_mission(deps, op, mission_id)
+            report = await build_report(deps, op, mission_id)
+            target = out or Path("var/reports") / f"{mission_id}.md"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(report, encoding="utf-8")
+            typer.echo(
+                f"closed: wakes={run.planner_wakes} intents={run.intents_run}; report: {target}"
+            )
+
+    _run(go)
+
+
+@mission_app.command("chat")
+def mission_chat(
+    operation: OperationOpt, mission: MissionOpt, message: str, config: ConfigOpt = None
+) -> None:
+    """Ask the mainagent about a mission, or have it add a hypothesis / hint / lead decision."""
+    settings = load_settings(config)
+
+    async def go() -> None:
+        async with runtime(settings) as deps:
+            async with deps.sessions() as session:
+                op = await operations.get_operation(session, operation)
+            reply, actions = await mainagent.chat(
+                deps, op, uuid.UUID(mission), message, analyst=_actor()
+            )
+            for action in actions:
+                typer.echo(f"  * {action}")
+            typer.echo(reply)
+
+    _run(go)
+
+
+def _report(
+    operation: str, config: Path | None, kind: str, out: Path | None, hours: int = 24
+) -> None:
+    settings = load_settings(config)
+
+    async def go() -> None:
+        async with runtime(settings) as deps:
+            async with deps.sessions() as session:
+                op = await operations.get_operation(session, operation)
+            stamp = f"{datetime.now(UTC):%Y%m%d-%H%M}"
+            if kind == "handover":
+                target = out or Path("var/reports") / f"{op.name}-handover-{stamp}.zip"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(await dco_reports.handover_package(deps, op))
+            else:
+                text = await {
+                    "sitrep": lambda: dco_reports.sitrep(deps, op, hours=hours),
+                    "final": lambda: dco_reports.final_report(deps, op),
+                    "aar": lambda: dco_reports.aar(deps, op),
+                }[kind]()
+                target = out or Path("var/reports") / f"{op.name}-{kind}-{stamp}.md"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(text, encoding="utf-8")
+            typer.echo(str(target))
+
+    _run(go)
+
+
+@report_app.command("sitrep")
+def report_sitrep(
+    operation: OperationOpt,
+    hours: Annotated[int, typer.Option("--hours")] = 24,
+    out: Annotated[Path | None, typer.Option("--out")] = None,
+    config: ConfigOpt = None,
+) -> None:
+    """Daily situation report of the operation."""
+    _report(operation, config, "sitrep", out, hours)
+
+
+@report_app.command("final")
+def report_final(
+    operation: OperationOpt,
+    out: Annotated[Path | None, typer.Option("--out")] = None,
+    config: ConfigOpt = None,
+) -> None:
+    _report(operation, config, "final", out)
+
+
+@report_app.command("handover")
+def report_handover(
+    operation: OperationOpt,
+    out: Annotated[Path | None, typer.Option("--out")] = None,
+    config: ConfigOpt = None,
+) -> None:
+    """Handover package (ZIP) for the network owner / SOC."""
+    _report(operation, config, "handover", out)
+
+
+@report_app.command("aar")
+def report_aar(
+    operation: OperationOpt,
+    out: Annotated[Path | None, typer.Option("--out")] = None,
+    config: ConfigOpt = None,
+) -> None:
+    _report(operation, config, "aar", out)
 
 
 @sensor_app.command("set")

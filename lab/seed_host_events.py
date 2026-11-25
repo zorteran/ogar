@@ -38,7 +38,16 @@ TEMPLATE = {
                     }
                 }
             ],
-            "properties": {"@timestamp": {"type": "date"}},
+            # same types as ECS/Filebeat, or ES|QL refuses fields that differ between indices
+            "properties": {
+                "@timestamp": {"type": "date"},
+                "source": {"properties": {"ip": {"type": "ip"}, "port": {"type": "long"}}},
+                "destination": {"properties": {"ip": {"type": "ip"}, "port": {"type": "long"}}},
+                "host": {"properties": {"ip": {"type": "ip"}}},
+                "process": {
+                    "properties": {"pid": {"type": "long"}, "command_line": {"type": "wildcard"}}
+                },
+            },
         },
     },
 }

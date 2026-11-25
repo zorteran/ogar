@@ -15,27 +15,29 @@ classification:
   levels: [JAWNE, ZASTRZEZONE]
   default: JAWNE
 llm:
-  # any OpenAI-compatible endpoint; the lab default is a local Ollama
-  base_url: http://127.0.0.1:11434/v1
-  default_model: gemma4:26b-a4b
+  # Any OpenAI-compatible endpoint (vLLM, LiteLLM, Ollama). Point it at yours with
+  #   export OGAR_LLM__BASE_URL=http://<host>:8000/v1
+  base_url: http://127.0.0.1:8000/v1
+  api_key: dummy
+  default_model: qwen3.5-27b
   models:
-    intake: gemma4:26b-a4b
-    planner: gemma4:26b-a4b
-    worker: gemma4:26b-a4b
-    reporter: gemma4:26b-a4b
-    extractor: gemma4:26b-a4b
-    detection_engineer: gemma4:26b-a4b
-    mainagent: gemma4:26b-a4b
-  # gemma4 is a thinking model: reasoning off keeps it from spending its output budget on
-  # thoughts (free-text roles return nothing otherwise) and is several times faster
+    intake: qwen3.5-27b
+    planner: qwen3.5-27b
+    worker: qwen3.5-27b
+    reporter: qwen3.5-27b
+    extractor: qwen3.5-27b
+    detection_engineer: qwen3.5-27b
+    mainagent: qwen3.5-27b
+  # Thinking off by default: tool-calling roles are faster and free-text roles do not burn
+  # their output budget on reasoning. Switch a role to thinking with enable_thinking: true.
   role_params:
-    intake: {reasoning_effort: none}
-    planner: {reasoning_effort: none}
-    worker: {reasoning_effort: none}
-    reporter: {reasoning_effort: none}
-    extractor: {reasoning_effort: none}
-    detection_engineer: {reasoning_effort: none}
-    mainagent: {reasoning_effort: none}
+    intake: {chat_template_kwargs: {enable_thinking: false}}
+    planner: {chat_template_kwargs: {enable_thinking: false}}
+    worker: {chat_template_kwargs: {enable_thinking: false}}
+    reporter: {chat_template_kwargs: {enable_thinking: false}}
+    extractor: {chat_template_kwargs: {enable_thinking: false}}
+    detection_engineer: {chat_template_kwargs: {enable_thinking: false}}
+    mainagent: {chat_template_kwargs: {enable_thinking: false}}
 network:
   backend: arkime
   arkime:

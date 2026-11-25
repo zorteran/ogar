@@ -154,10 +154,10 @@ class ScriptedLLM:
         return self._script.pop(0)
 
 
-def call(name: str, **arguments: Any) -> LLMResponse:
+def call(tool: str, /, **arguments: Any) -> LLMResponse:
     """Shorthand for a scripted response that makes one tool call."""
     return LLMResponse(
-        tool_calls=[ToolCall(id=f"c-{name}", name=name, arguments=json.dumps(arguments))],
+        tool_calls=[ToolCall(id=f"c-{tool}", name=tool, arguments=json.dumps(arguments))],
         prompt_tokens=100,
         completion_tokens=20,
     )

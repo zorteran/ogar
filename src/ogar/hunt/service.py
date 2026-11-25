@@ -468,12 +468,25 @@ class HuntService:
         description: str,
         profile: Literal["host", "network", "pcap", "cti"],
         actor: Actor,
+        max_per_hypothesis: int = 1_000,
     ) -> uuid.UUID:
         async with self._sessions() as session, session.begin():
             mission = await self._mission(session, mission_id)
             hyp_node = await self._resolve(session, mission_id, "hypothesis", hypothesis_ref)
             if hyp_node.props["status"] in CLOSED:
                 raise HuntError(f"hypothesis {short(hyp_node.id)} is already concluded")
+            existing = [
+                i
+                for i in await store.nodes(
+                    session, graph=Graph.HUNT, scope=str(mission_id), kind="intent"
+                )
+                if i.props["hypothesis_id"] == str(hyp_node.id)
+            ]
+            if len(existing) >= max_per_hypothesis:
+                raise HuntError(
+                    f"hypothesis {short(hyp_node.id)} already had {len(existing)} intents, the "
+                    "limit. Conclude it with what is known (inconclusive if it cannot be decided)."
+                )
             intent = Intent(
                 uid=uuid.uuid4().hex,
                 hypothesis_id=str(hyp_node.id),

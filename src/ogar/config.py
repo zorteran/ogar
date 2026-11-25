@@ -93,9 +93,47 @@ class LlmConfig(BaseModel):
 class EngineConfig(BaseModel):
     workers: int = 3
     planner_debounce_s: float = 1.0
-    max_planner_wakes: int = 12
+    max_planner_wakes: int = 6
+    #: hard cap on intents per hypothesis (the planner is told when it is reached)
+    max_intents_per_hypothesis: int = 2
     max_worker_steps: int = 14
     max_planner_steps: int = 10
+
+
+class GitlabConfig(BaseModel):
+    url: str | None = None  # e.g. https://gitlab.example.internal
+    project: str | None = None  # numeric id or "group/rules-repo"
+    token: SecretStr | None = None
+    target_branch: str = "main"
+    verify_tls: bool = True
+    ca_path: Path | None = None
+    #: detection lifecycle stage -> GitLab label (stages are fixed, label names are yours)
+    lifecycle_labels: dict[str, str] = Field(
+        default_factory=lambda: {
+            "requirements": "DE::Definicja wymagań",
+            "build": "DE::Budowa",
+            "tuning": "DE::Tuning",
+            "runbook": "DE::Opis obsługi",
+            "production": "DE::Przeniesienie na produkcję",
+        }
+    )
+
+
+class DetectionConfig(BaseModel):
+    #: local git repository for rule content (air-gapped kits without GitLab)
+    repo_path: Path = Path("var/detections-repo")
+    gitlab: GitlabConfig = Field(default_factory=GitlabConfig)
+    #: Kibana spaces OGAR may create (disabled) rules in - never a production space
+    kibana_spaces_allowlist: list[str] = Field(default_factory=list)
+    #: API key with rule-write privileges for those spaces only (separate from the read key)
+    kibana_write_api_key: SecretStr | None = None
+    suricata_sid_base: int = 9_100_000
+    #: how to run `suricata -T` and PCAP replays: docker | binary | none
+    suricata_mode: Literal["docker", "binary", "none"] = "none"
+    suricata_image: str = "jasonish/suricata:latest"
+    suricata_binary: str = "suricata"
+    baseline_pcap: Path | None = None
+    backtest_days: int = 30
 
 
 class ClassificationConfig(BaseModel):
@@ -124,6 +162,7 @@ class Settings(BaseSettings):
     network: NetworkConfig = Field(default_factory=NetworkConfig)
     llm: LlmConfig = Field(default_factory=LlmConfig)
     engine: EngineConfig = Field(default_factory=EngineConfig)
+    detection: DetectionConfig = Field(default_factory=DetectionConfig)
     classification: ClassificationConfig = Field(default_factory=ClassificationConfig)
 
 

@@ -6,6 +6,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from ogar.actuator import arkime as arkime_actions
+from ogar.actuator import detections as detection_actions
 from ogar.actuator.service import Actuator
 from ogar.agents.deps import Deps
 from ogar.backends.registry import create_network_backend, create_siem_backend
@@ -30,6 +31,10 @@ async def runtime(settings: Settings, llm: LLMClient | None = None) -> AsyncIter
     actuator = Actuator(sessions, settings)
     actuator.register(arkime_actions.TAG_SESSIONS, arkime_actions.tag_sessions)
     actuator.register(arkime_actions.PACKET_HUNT, arkime_actions.packet_hunt)
+    actuator.register(detection_actions.REPO_COMMIT, detection_actions.repo_commit)
+    actuator.register(detection_actions.GITLAB_MR, detection_actions.gitlab_merge_request)
+    actuator.register(detection_actions.GITLAB_ISSUE, detection_actions.gitlab_issue)
+    actuator.register(detection_actions.KIBANA_RULE, detection_actions.kibana_rule_create)
     try:
         yield Deps(
             settings=settings,
