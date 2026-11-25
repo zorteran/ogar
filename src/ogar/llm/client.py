@@ -1,0 +1,163 @@
+"""OpenAI-compatible chat client plus a scripted stand-in for tests.
+
+The endpoint is local by configuration (LiteLLM/vLLM/Ollama). Proxies from the environment are
+ignored. Reasoning text from thinking models is kept for the trace and never sent back.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import Callable
+from typing import Any, Protocol
+
+import httpx
+from pydantic import BaseModel, Field
+
+from ogar.config import LlmConfig
+
+
+class LLMError(Exception):
+    pass
+
+
+class ToolCall(BaseModel):
+    id: str
+    name: str
+    arguments: str  # raw JSON text exactly as the model produced it
+
+
+class LLMResponse(BaseModel):
+    content: str = ""
+    tool_calls: list[ToolCall] = Field(default_factory=list)
+    reasoning: str = ""
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+
+
+Message = dict[str, Any]
+
+
+class LLMClient(Protocol):
+    async def chat(
+        self,
+        *,
+        model: str,
+        messages: list[Message],
+        tools: list[dict[str, Any]],
+        params: dict[str, Any] | None = None,
+    ) -> LLMResponse: ...
+
+
+class OpenAIChatClient:
+    def __init__(self, config: LlmConfig, transport: httpx.AsyncBaseTransport | None = None):
+        headers = {"Content-Type": "application/json"}
+        if config.api_key:
+            headers["Authorization"] = f"Bearer {config.api_key.get_secret_value()}"
+        self._cfg = config
+        self._http = httpx.AsyncClient(
+            base_url=config.base_url.rstrip("/"),
+            headers=headers,
+            timeout=config.timeout_s,
+            transport=transport,
+            trust_env=False,
+        )
+
+    async def chat(
+        self,
+        *,
+        model: str,
+        messages: list[Message],
+        tools: list[dict[str, Any]],
+        params: dict[str, Any] | None = None,
+    ) -> LLMResponse:
+        body: dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            "max_tokens": self._cfg.max_tokens,
+            "temperature": self._cfg.temperature,
+        } | (params or {})
+        if tools:
+            body["tools"] = tools
+            body["tool_choice"] = "auto"
+        last: Exception | None = None
+        for attempt in range(3):
+            try:
+                response = await self._http.post("/chat/completions", json=body)
+                if response.status_code >= 500:
+                    raise LLMError(f"HTTP {response.status_code}: {response.text[:200]}")
+                if response.status_code >= 400:
+                    raise LLMError(f"HTTP {response.status_code}: {response.text[:500]}")
+                return self._parse(response.json())
+            except (httpx.HTTPError, LLMError) as exc:
+                last = exc
+                if isinstance(exc, LLMError) and "HTTP 4" in str(exc):
+                    break
+                await asyncio.sleep(1.5 * (attempt + 1))
+        raise LLMError(f"LLM call failed: {last}")
+
+    @staticmethod
+    def _parse(data: dict[str, Any]) -> LLMResponse:
+        try:
+            message = data["choices"][0]["message"]
+        except (KeyError, IndexError, TypeError) as exc:
+            raise LLMError(f"malformed completion: {str(data)[:200]}") from exc
+        calls = []
+        for i, raw in enumerate(message.get("tool_calls") or []):
+            fn = raw.get("function") or {}
+            args = fn.get("arguments", "")
+            calls.append(
+                ToolCall(
+                    id=raw.get("id") or f"call_{i}",
+                    name=fn.get("name", ""),
+                    arguments=args if isinstance(args, str) else json.dumps(args),
+                )
+            )
+        usage = data.get("usage") or {}
+        return LLMResponse(
+            content=message.get("content") or "",
+            tool_calls=calls,
+            reasoning=message.get("reasoning_content") or message.get("reasoning") or "",
+            prompt_tokens=int(usage.get("prompt_tokens", 0)),
+            completion_tokens=int(usage.get("completion_tokens", 0)),
+        )
+
+    async def aclose(self) -> None:
+        await self._http.aclose()
+
+
+Script = Callable[[list[Message], list[dict[str, Any]]], LLMResponse]
+
+
+class ScriptedLLM:
+    """Mock LLM: replays a list of responses, or asks a function what to answer."""
+
+    def __init__(self, script: list[LLMResponse] | Script) -> None:
+        self._script = script
+        self.calls: list[tuple[str, list[Message], list[dict[str, Any]]]] = []
+        self.params: list[dict[str, Any]] = []
+
+    async def chat(
+        self,
+        *,
+        model: str,
+        messages: list[Message],
+        tools: list[dict[str, Any]],
+        params: dict[str, Any] | None = None,
+    ) -> LLMResponse:
+        self.calls.append((model, [dict(m) for m in messages], tools))
+        self.params.append(params or {})
+        if callable(self._script):
+            return self._script(messages, tools)
+        if not self._script:
+            raise LLMError("scripted LLM ran out of responses")
+        return self._script.pop(0)
+
+
+def call(name: str, **arguments: Any) -> LLMResponse:
+    """Shorthand for a scripted response that makes one tool call."""
+    return LLMResponse(
+        tool_calls=[ToolCall(id=f"c-{name}", name=name, arguments=json.dumps(arguments))],
+        prompt_tokens=100,
+        completion_tokens=20,
+    )

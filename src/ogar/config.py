@@ -38,6 +38,66 @@ class SiemConfig(BaseModel):
     elastic: ElasticConfig = Field(default_factory=ElasticConfig)
 
 
+class ArkimeConfig(BaseModel):
+    url: str = "http://127.0.0.1:8005"
+    auth: Literal["digest", "basic", "header", "none"] = "digest"
+    username: str | None = None
+    password: SecretStr | None = None
+    #: for auth=header: header name and value (value from the environment)
+    header_name: str | None = None
+    header_value: SecretStr | None = None
+    verify_tls: bool = True
+    ca_path: Path | None = None
+    max_pcap_bytes: int = 50_000_000
+    max_pcap_sessions: int = 50
+
+
+class NetworkConfig(BaseModel):
+    backend: Literal["arkime", "memory"] | None = None
+    arkime: ArkimeConfig = Field(default_factory=ArkimeConfig)
+
+
+class LlmConfig(BaseModel):
+    """OpenAI-compatible endpoint (LiteLLM in front of vLLM, or anything that speaks the API)."""
+
+    base_url: str = "http://127.0.0.1:4000/v1"
+    api_key: SecretStr | None = None
+    #: model alias per agent role; unknown roles fall back to ``default_model``
+    models: dict[str, str] = Field(
+        default_factory=lambda: {
+            "intake": "ogar-planner",
+            "planner": "ogar-planner",
+            "worker": "ogar-worker",
+            "reporter": "ogar-reporter",
+            "extractor": "ogar-extractor",
+            "detection_engineer": "ogar-worker",
+            "mainagent": "ogar-planner",
+        }
+    )
+    default_model: str = "ogar-worker"
+    context_budget: int = 32_000
+    max_tokens: int = 8_000  # generous: thinking models spend output tokens on reasoning
+    temperature: float = 0.2
+    timeout_s: int = 600
+    #: extra request-body fields per role, passed through verbatim, e.g.
+    #: ``{"reporter": {"reasoning_effort": "none"}}`` for thinking models
+    role_params: dict[str, dict[str, Any]] = Field(default_factory=dict)
+
+    def params_for(self, role: str) -> dict[str, Any]:
+        return dict(self.role_params.get(role, {}))
+
+    def model_for(self, role: str) -> str:
+        return self.models.get(role, self.default_model)
+
+
+class EngineConfig(BaseModel):
+    workers: int = 3
+    planner_debounce_s: float = 1.0
+    max_planner_wakes: int = 12
+    max_worker_steps: int = 14
+    max_planner_steps: int = 10
+
+
 class ClassificationConfig(BaseModel):
     levels: list[str] = Field(default_factory=lambda: ["JAWNE", "ZASTRZEZONE"])
     default: str = "JAWNE"
@@ -61,6 +121,9 @@ class Settings(BaseSettings):
     database: DatabaseConfig = Field(default_factory=DatabaseConfig)
     evidence: EvidenceConfig = Field(default_factory=EvidenceConfig)
     siem: SiemConfig = Field(default_factory=SiemConfig)
+    network: NetworkConfig = Field(default_factory=NetworkConfig)
+    llm: LlmConfig = Field(default_factory=LlmConfig)
+    engine: EngineConfig = Field(default_factory=EngineConfig)
     classification: ClassificationConfig = Field(default_factory=ClassificationConfig)
 
 
