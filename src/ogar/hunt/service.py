@@ -674,6 +674,34 @@ class HuntService:
                 hypothesis_id=hypothesis_id,
                 entities=[e.strip() for e in entities if e.strip()][:20],
             )
+            # Several workers reach the same conclusion in different words. Findings about
+            # (mostly) the same entities are one finding: merge instead of duplicating.
+            twin = self._same_finding(
+                finding,
+                await store.nodes(session, graph=Graph.HUNT, scope=str(mission_id), kind="finding"),
+            )
+            if twin is not None:
+                merged = Finding.model_validate(twin.props)
+                merged.observation_ids = sorted(
+                    set(merged.observation_ids) | set(finding.observation_ids)
+                )
+                merged.entities = sorted(set(merged.entities) | set(finding.entities))[:20]
+                merged.technique_ids = sorted(set(merged.technique_ids) | set(techniques))
+                order = ["info", "low", "medium", "high", "critical"]
+                merged.severity = max(merged.severity, severity, key=order.index)
+                await store.set_props(session, twin, merged)
+                await store.upsert_edges(
+                    session, [(twin.id, o.id, "derived_from") for o in observations], actor=actor
+                )
+                self._event(
+                    session,
+                    mission,
+                    "finding.merged",
+                    actor,
+                    finding=short(twin.id),
+                    title=merged.title,
+                )
+                return twin.id
             node_id = await self._put(session, mission, "finding", finding, actor)
             edges = [(node_id, o.id, "derived_from") for o in observations]
             if hypothesis_id:
@@ -696,6 +724,17 @@ class HuntService:
             )
         self._notify(mission_id, "finding.recorded")
         return node_id
+
+    @staticmethod
+    def _same_finding(new: Finding, existing: list[GraphNodeRow]) -> GraphNodeRow | None:
+        mine = {e.lower() for e in new.entities}
+        if len(mine) < 2:
+            return None
+        for node in existing:
+            theirs = {e.lower() for e in node.props.get("entities", [])}
+            if theirs and len(mine & theirs) / len(mine | theirs) >= 0.5:
+                return node
+        return None
 
     async def record_gap(
         self,

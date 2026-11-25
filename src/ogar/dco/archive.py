@@ -19,6 +19,8 @@ import io
 import json
 import tarfile
 import uuid
+import zlib
+from collections import Counter
 from datetime import datetime
 from typing import Any
 
@@ -272,7 +274,7 @@ def read_archive(
                 handle = tar.extractfile(member)
                 assert handle is not None
                 members[member.name] = handle.read()
-    except tarfile.TarError as exc:
+    except (tarfile.TarError, zlib.error, EOFError, OSError) as exc:
         raise ArchiveError(f"not a valid archive: {exc}") from exc
     if "manifest.json" not in members:
         raise ArchiveError("manifest.json missing")
@@ -381,16 +383,19 @@ async def import_operation(
                 if name == "planner_todo"
                 else [uuid.UUID(manifest["operation_id"])]
             )
-            present = set()
+            # a multiset: two rows may share a natural key (same microsecond, same text)
+            present: Counter[tuple[str, ...]] = Counter()
             if scope_values:
                 for row in (
                     await session.execute(
                         select(model).where(getattr(model, scope_col).in_(scope_values))
                     )
                 ).scalars():
-                    present.add(_natural(_dump(row), natural))
+                    present[_natural(_dump(row), natural)] += 1
             for raw in tables[name]:
-                if _natural(raw, natural) in present:
+                key = _natural(raw, natural)
+                if present[key] > 0:
+                    present[key] -= 1
                     continue
                 values = _load(model, raw)
                 old_id = values.pop("id")

@@ -404,3 +404,51 @@ async def test_worker_out_of_steps_gets_one_wrapup_turn_to_record_its_finding(
     (intent,) = snap.of("intent")
     assert finding.props["entities"] == [C2]
     assert intent.props["status"] == "done" and intent.props["outcome"] == "recorded in wrap-up"
+
+
+async def test_findings_about_the_same_entities_are_merged(
+    deps: Deps, operation: Operation
+) -> None:
+    mission = await deps.hunt.create_mission(operation, title="m", input_text="x", actor=ANALYST)
+    hyp_id, _ = await deps.hunt.add_hypothesis(
+        mission.id, statement="h", technique_ids=[], data_sources=["zeek.connection"], actor=ANALYST
+    )
+    intent_id = await deps.hunt.add_intent(
+        mission.id, hypothesis_ref=short(hyp_id), description="d", profile="network", actor=ANALYST
+    )
+    ctx = roles.WorkerContext(deps, operation, mission.id, intent_id)
+    obs = []
+    for text in ("first", "second", "third"):
+        out = await ctx.esql("FROM logs-zeek* | STATS n = COUNT(*)")
+        obs.append(
+            await deps.hunt.record_observation(
+                mission.id,
+                intent_id=intent_id,
+                text=text,
+                ledger_ref=short(out.ledger_id),
+                stance="supports",
+                actor=ANALYST,
+            )  # fmt: skip
+        )
+
+    async def finding(
+        title: str, severity: str, entities: list[str], observation: uuid.UUID
+    ) -> uuid.UUID:
+        return await deps.hunt.record_finding(
+            mission.id, title=title, description="d", severity=severity, technique_ids=[],  # type: ignore[arg-type]
+            observation_refs=[short(observation)], entities=entities, actor=ANALYST, intent_id=intent_id,
+        )  # fmt: skip
+
+    a = await finding("Beacon to C2", "medium", ["ws-07", C2, "updater.exe"], obs[0])
+    b = await finding(
+        "C2 beaconing by updater.exe on ws-07",
+        "high",
+        ["ws-07", C2, "updater.exe", "10.0.0.77"],
+        obs[1],
+    )
+    c = await finding("Credential dumping", "high", ["srv-02", "procdump64.exe"], obs[2])
+    assert a == b and c != a
+    snap = await deps.hunt.snapshot(mission.id)
+    merged = next(f for f in snap.of("finding") if f.id == a)
+    assert len(snap.of("finding")) == 2 and merged.props["severity"] == "high"
+    assert len(merged.props["observation_ids"]) == 2 and "10.0.0.77" in merged.props["entities"]
