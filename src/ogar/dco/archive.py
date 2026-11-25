@@ -393,9 +393,9 @@ async def import_operation(
                 ).scalars():
                     present[_natural(_dump(row), natural)] += 1
             for raw in tables[name]:
-                key = _natural(raw, natural)
-                if present[key] > 0:
-                    present[key] -= 1
+                natural_key = _natural(raw, natural)
+                if present[natural_key] > 0:
+                    present[natural_key] -= 1
                     continue
                 values = _load(model, raw)
                 old_id = values.pop("id")
