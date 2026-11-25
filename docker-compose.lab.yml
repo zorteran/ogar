@@ -83,20 +83,42 @@ services:
       - ./lab/data:/lab-data
       - ./lab/suricata/local.rules:/etc/suricata/rules/local.rules:ro
 
+  # one-shot PCAP import (lab/replay_pcap.sh --arkime)
   arkime:
     image: ghcr.io/arkime/arkime/arkime:v5-latest
     profiles: [arkime]
     depends_on:
       elasticsearch: {condition: service_healthy}
-    environment:
+    hostname: arkime-lab
+    environment: &arkime_env
       ARKIME__elasticsearch: http://elasticsearch:9200
       ARKIME__elasticsearchBasicAuth: elastic:${LAB_ELASTIC_PASSWORD:-ogar-lab-elastic}
       ARKIME__passwordSecret: ogar-lab-arkime
       ARKIME__pcapDir: /lab-data/arkime-pcap
-    ports: ["127.0.0.1:8005:8005"]
-    volumes:
+      ARKIME__viewHost: 0.0.0.0
+    volumes: &arkime_volumes
       - ./lab/pcap:/pcap:ro
       - ./lab/data:/lab-data
+
+  # Arkime viewer (UI + API) on http://127.0.0.1:8005, lab user admin / admin (digest auth)
+  arkime-viewer:
+    image: ghcr.io/arkime/arkime/arkime:v5-latest
+    profiles: [arkime]
+    depends_on:
+      elasticsearch: {condition: service_healthy}
+    hostname: arkime-lab
+    environment: *arkime_env
+    command:
+      - /opt/arkime/bin/docker.sh
+      - viewer
+      - --init
+      - http://elastic:${LAB_ELASTIC_PASSWORD:-ogar-lab-elastic}@elasticsearch:9200
+      - --add-admin
+      - --forever
+      - --
+      - --insecure
+    ports: ["127.0.0.1:8005:8005"]
+    volumes: *arkime_volumes
 
 volumes:
   esdata:

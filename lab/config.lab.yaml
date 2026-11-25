@@ -14,3 +14,32 @@ siem:
 classification:
   levels: [JAWNE, ZASTRZEZONE]
   default: JAWNE
+llm:
+  # any OpenAI-compatible endpoint; the lab default is a local Ollama
+  base_url: http://127.0.0.1:11434/v1
+  default_model: gemma4:26b-a4b
+  models:
+    intake: gemma4:26b-a4b
+    planner: gemma4:26b-a4b
+    worker: gemma4:26b-a4b
+    reporter: gemma4:26b-a4b
+    extractor: gemma4:26b-a4b
+    detection_engineer: gemma4:26b-a4b
+    mainagent: gemma4:26b-a4b
+  # gemma4 is a thinking model: reasoning off keeps it from spending its output budget on
+  # thoughts (free-text roles return nothing otherwise) and is several times faster
+  role_params:
+    intake: {reasoning_effort: none}
+    planner: {reasoning_effort: none}
+    worker: {reasoning_effort: none}
+    reporter: {reasoning_effort: none}
+    extractor: {reasoning_effort: none}
+    detection_engineer: {reasoning_effort: none}
+    mainagent: {reasoning_effort: none}
+network:
+  backend: arkime
+  arkime:
+    url: http://127.0.0.1:8005
+    auth: digest
+    username: admin
+    password: admin        # lab viewer default (docker-compose.lab.yml); never reuse
