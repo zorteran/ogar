@@ -63,13 +63,27 @@ def es_url() -> str:
     return str(_state["url"])
 
 
+async def _wait_ready(admin: httpx.AsyncClient, attempts: int = 180) -> None:
+    """The container log says "started" before the HTTP port answers: poll the health API."""
+    import asyncio
+
+    for _ in range(attempts):
+        try:
+            if (await admin.get("/_cluster/health")).status_code == 200:
+                return
+        except httpx.HTTPError:
+            pass
+        await asyncio.sleep(1)
+    raise RuntimeError("search cluster did not become ready")
+
+
 @asynccontextmanager
 async def seeded_elastic_backend(
     indices: dict[str, list[dict[str, Any]]],
 ) -> AsyncIterator[ElasticBackend]:
     url = es_url()
     async with httpx.AsyncClient(base_url=url, timeout=60) as admin:
-        await admin.get("/_cluster/health", params={"wait_for_status": "yellow"})
+        await _wait_ready(admin)
         await admin.put("/_index_template/ogar-test", json=TEMPLATE)
         for name in indices:
             await admin.delete(f"/{name}", params={"ignore_unavailable": "true"})
