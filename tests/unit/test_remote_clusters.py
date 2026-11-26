@@ -35,7 +35,7 @@ from ogar.discovery.job import run_discovery
 from ogar.domain.models import SYSTEM, Operation, QueryContext, TimeRange
 from ogar.evidence.store import FilesystemEvidenceStore
 from ogar.graphs import store
-from ogar.graphs.kinds import Graph, Sensor
+from ogar.graphs.kinds import DataSource, Graph, RemoteCluster, Sensor
 from ogar.hunt.service import EnvOverview, HuntError, HuntService, short
 from ogar.llm.client import ScriptedLLM
 from ogar.services.query import QueryService, QueryStatus
@@ -470,7 +470,7 @@ async def test_remote_state_is_cached_for_a_minute(
     assert calls == 1
     clock = {"t": 1_000_000.0}
     monkeypatch.setattr("ogar.services.query.time.monotonic", lambda: clock["t"])
-    service._remote_cache = None
+    service._remote_cache.clear()
     await service.run(ctx, language=QueryLanguage.ESQL, text=f"{FROM_ALL} | STATS n = COUNT(*)")
     clock["t"] += 61
     await service.run(ctx, language=QueryLanguage.ESQL, text=f"{FROM_ALL} | STATS n = COUNT(*)")
@@ -551,6 +551,9 @@ async def test_discovery_records_remote_clusters_and_links_sensors(
         "connected": True,
         "skip_unavailable": True,
         "mode": "proxy",
+        "source": None,  # the primary source
+        "esql": "ok",
+        "esql_reason": None,
     }
     sources = await _env(sessions, ccs_operation, "data_source")
     assert sources[ZEEK]["clusters"] == {"(local)": 10, "sonda01": 6}
@@ -753,7 +756,7 @@ async def test_a_later_complete_query_does_not_erase_the_incomplete_one(
     await hunt.finish_intent(mission.id, first, "partial", failed=False, actor=ANALYST)
 
     backend.remotes[0] = remote(connected=True)
-    deps.query._remote_cache = None
+    deps.query._remote_cache.clear()
     second = await hunt.add_intent(
         mission.id, hypothesis_ref=short(hyp_id), description="b", profile="network", actor=ANALYST
     )
@@ -776,7 +779,7 @@ async def test_incomplete_rows_of_another_hypothesis_do_not_block(
     backend.remotes[0] = remote(connected=False)
     await _hypothesis_with_queries(deps, operation, [STATS])  # an unrelated, incomplete mission
     backend.remotes[0] = remote(connected=True)
-    deps.query._remote_cache = None
+    deps.query._remote_cache.clear()
     mission_id, ref = await _hypothesis_with_queries(deps, operation, [STATS])
     assert "refuted" in await deps.hunt.conclude_hypothesis(
         mission_id, ref, "refuted", "nothing", ANALYST
@@ -861,3 +864,126 @@ async def test_find_events_wildcard_cluster_scope_expands_to_the_named_cluster(
     await run_discovery(sessions, backend, op, actor=SYSTEM)  # records sonda01
     ctx = WorkerContext(deps, op, uuid.uuid4(), uuid.uuid4())
     assert await ctx.source_for(["sonda01"]) == "sonda01:logs-*"
+
+
+# ------------------------------------------------------------------ ES|QL licence probe
+
+LICENCE_ERROR = "A valid Enterprise license is required to run ES|QL cross-cluster searches"
+LICENCE_REASON = (
+    "ES|QL cross-cluster search needs an Enterprise-level licence on the querying cluster"
+)
+
+
+async def test_discovery_probe_marks_blocked_remote_with_dry_run_only(
+    sessions: SessionFactory, ccs_operation: Operation
+) -> None:
+    backend = MemorySiemBackend(ccs_indices(), remotes=[remote()])
+    backend.esql_blocked_remotes = {"sonda01"}
+    summary = await run_discovery(sessions, backend, ccs_operation, actor=SYSTEM)
+    assert summary.esql_blocked_clusters == ["sonda01"]
+    assert any("sonda01" in w and "BLOCKED" in w for w in summary.warnings)
+    node = (await _env(sessions, ccs_operation, "remote_cluster"))["sonda01"]
+    assert node["esql"] == "blocked" and node["esql_reason"] == LICENCE_REASON
+    assert backend.executed == []  # dry-run only: nothing was executed
+
+
+async def test_discovery_probe_unknown_when_disconnected_or_other_error(
+    sessions: SessionFactory, ccs_operation: Operation
+) -> None:
+    down = MemorySiemBackend(ccs_indices(), remotes=[remote(connected=False)])
+    await run_discovery(sessions, down, ccs_operation, actor=SYSTEM)
+    node = (await _env(sessions, ccs_operation, "remote_cluster"))["sonda01"]
+    assert node["esql"] == "unknown" and node["esql_reason"] is None
+
+    flaky = MemorySiemBackend(ccs_indices(), remotes=[remote()])
+
+    async def boom(request: QueryRequest) -> Any:
+        raise BackendError("connection reset")
+
+    flaky.validate = boom  # type: ignore[method-assign]
+    summary = await run_discovery(sessions, flaky, ccs_operation, actor=SYSTEM)
+    node = (await _env(sessions, ccs_operation, "remote_cluster"))["sonda01"]
+    assert node["esql"] == "unknown" and node["esql_reason"] == "connection reset"
+    assert summary.esql_blocked_clusters == []
+
+
+def test_old_remote_cluster_node_without_esql_fields_loads() -> None:
+    node = RemoteCluster.model_validate({"alias": "sonda01", "connected": True})
+    assert node.esql == "unknown" and node.esql_reason is None
+
+
+def test_env_overview_marks_blocked_cluster_with_one_extra_line() -> None:
+    clusters = [
+        {"alias": "sonda01", "connected": True, "esql": "blocked"},
+        {"alias": "sonda02", "connected": True, "esql": "ok"},
+    ]
+    lines = EnvOverview(sources=[], sensors=[], clusters=clusters).render().splitlines()
+    assert (
+        lines[0]
+        == "CLUSTERS: (local), sonda01 connected, ES|QL BLOCKED: licence, sonda02 connected"
+    )
+    assert lines[1].startswith("ES|QL queries naming sonda01 will be rejected")
+    assert "record a gap" in lines[1]
+    ok = [{"alias": "sonda01", "connected": True, "esql": "ok"}]
+    assert len(EnvOverview(sources=[], sensors=[], clusters=ok).render().splitlines()[0:2]) <= 2
+    assert "BLOCKED" not in EnvOverview(sources=[], sensors=[], clusters=ok).render()
+
+
+async def test_query_rejected_by_licence_gets_a_licence_hint(
+    sessions: SessionFactory, ccs_operation: Operation, tmp_path: Path
+) -> None:
+    backend = MemorySiemBackend(ccs_indices(), remotes=[remote()])
+    backend.esql_blocked_remotes = {"sonda01"}
+    outcome = await ccs_service(sessions, backend, tmp_path).run(
+        QueryContext(operation=ccs_operation, actor=ANALYST),
+        language=QueryLanguage.ESQL,
+        text=f"{FROM_ALL} | STATS n = COUNT(*)",
+    )
+    assert outcome.status is QueryStatus.REJECTED_VALIDATION
+    assert outcome.hint and "licence limit" in outcome.hint and "will not help" in outcome.hint
+
+
+async def test_blocked_only_cluster_blocks_refuted_with_sensor_visibility_gap(
+    sessions: SessionFactory, ccs: tuple[Deps, MemorySiemBackend, Operation]
+) -> None:
+    deps, _, operation = ccs
+    # the dataset lives ONLY on sonda01 and ES|QL is blocked there
+    async with sessions() as session, session.begin():
+        for node in await store.nodes(
+            session, graph=Graph.ENV, scope=str(operation.id), kind="data_source"
+        ):
+            if node.dedup_key == ZEEK:
+                await store.set_props(
+                    session,
+                    node,
+                    DataSource.model_validate(node.props | {"clusters": {"sonda01": 6}}),
+                )
+        for node in await store.nodes(
+            session, graph=Graph.ENV, scope=str(operation.id), kind="remote_cluster"
+        ):
+            await store.set_props(
+                session, node, RemoteCluster.model_validate(node.props | {"esql": "blocked"})
+            )
+    mission_id, ref = await _hypothesis_with_queries(deps, operation, [STATS])
+    with pytest.raises(HuntError, match=r"cannot conclude refuted:.*sonda01.*ES\|QL"):
+        await deps.hunt.conclude_hypothesis(mission_id, ref, "refuted", "nothing", ANALYST)
+    await deps.hunt.conclude_hypothesis(mission_id, ref, "inconclusive", "blind", ANALYST)
+    gaps = [g.props for g in (await deps.hunt.snapshot(mission_id)).of("gap")]
+    assert gaps[0]["missing"] == "sensor_visibility" and gaps[0]["subject"] == "sonda01"
+
+
+async def test_blocked_cluster_does_not_block_refuted_when_data_is_also_local(
+    sessions: SessionFactory, ccs: tuple[Deps, MemorySiemBackend, Operation]
+) -> None:
+    deps, _, operation = ccs
+    async with sessions() as session, session.begin():
+        for node in await store.nodes(
+            session, graph=Graph.ENV, scope=str(operation.id), kind="remote_cluster"
+        ):
+            await store.set_props(
+                session, node, RemoteCluster.model_validate(node.props | {"esql": "blocked"})
+            )
+    mission_id, ref = await _hypothesis_with_queries(deps, operation, [STATS])
+    assert "refuted" in await deps.hunt.conclude_hypothesis(
+        mission_id, ref, "refuted", "nothing", ANALYST
+    )

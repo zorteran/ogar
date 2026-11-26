@@ -135,6 +135,9 @@ class QueryLedgerRow(Base):
     intent_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
     actor: Mapped[str] = mapped_column(String(128))
     backend: Mapped[str] = mapped_column(String(32))
+    #: configured source (connection) the call went to (ADR-013); NULL on rows written before
+    #: multi-source support, which all went to the single source of that time
+    source: Mapped[str | None] = mapped_column(String(32))
     language: Mapped[str] = mapped_column(String(16))
     query_text: Mapped[str] = mapped_column(Text)
     query_hash: Mapped[str] = mapped_column(String(64), index=True)

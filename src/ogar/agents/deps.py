@@ -12,7 +12,8 @@ from ogar.agents.loop import Step
 from ogar.config import Settings
 from ogar.db.models import AgentStepRow
 from ogar.db.session import SessionFactory
-from ogar.hunt.service import HuntService
+from ogar.domain.models import Operation
+from ogar.hunt.service import EnvOverview, HuntService
 from ogar.knowledge.service import KnowledgeService
 from ogar.llm.client import LLMClient
 from ogar.services.network import NetworkService
@@ -38,6 +39,15 @@ class Deps:
     def __post_init__(self) -> None:
         if self.knowledge is None:
             self.knowledge = KnowledgeService(self.sessions, self.settings.classification.default)
+
+    async def env_overview(self, operation: Operation) -> EnvOverview:
+        """The environment graph as the prompts see it, with the SOURCES line when the
+        operation spans several sources."""
+        overview = await self.hunt.env_overview(operation)
+        infos = await self.query.source_infos(operation)
+        if len(infos) > 1:
+            overview.source_infos = infos
+        return overview
 
     def language_directive(self) -> str:
         """Appended by code to every system prompt (internal prompts stay English)."""

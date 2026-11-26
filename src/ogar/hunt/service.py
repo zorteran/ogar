@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import re
 import uuid
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Literal
@@ -127,17 +128,56 @@ class EnvOverview:
     inventory: list[str] | None = None
     #: remote clusters of the source (ADR-013): alias, connected, ...
     clusters: list[dict[str, Any]] = field(default_factory=list)
+    #: configured sources of a multi-source operation: name, kind, primary (empty = one source,
+    #: nothing about sources is rendered)
+    source_infos: list[dict[str, Any]] = field(default_factory=list)
+
+    @property
+    def _multi_source(self) -> bool:
+        return len(self.source_infos) > 1
+
+    def _primary(self) -> str:
+        return next((i["name"] for i in self.source_infos if i.get("primary")), "")
+
+    def _sources_line(self) -> str | None:
+        if not self._multi_source:
+            return None
+        parts = [
+            f"{i['name']} ({i['kind']}{', primary' if i.get('primary') else ''})"
+            for i in self.source_infos
+        ]
+        return "SOURCES: " + ", ".join(parts) + " - each query goes to exactly one source"
+
+    def _held_by(self, source: dict[str, Any]) -> str:
+        docs = source.get("source_docs") or {}
+        if docs:
+            return ", ".join(f"{name}={n}" for name, n in docs.items())
+        return self._primary()  # discovered before multi-source support
 
     def _clusters_line(self) -> str | None:
         if not self.clusters:
             return None
         parts = [
-            f"{c['alias']} " + ("connected" if c.get("connected", True) else "DISCONNECTED")
+            (f"{c['source']}/" if c.get("source") else "")
+            + f"{c['alias']} "
+            + (
+                ("connected, ES|QL BLOCKED: licence" if c.get("esql") == "blocked" else "connected")
+                if c.get("connected", True)
+                else "DISCONNECTED"
+            )
             for c in sorted(self.clusters, key=lambda c: str(c["alias"]))
         ]
         down = any(not c.get("connected", True) for c in self.clusters)
         tail = " - expect gaps: no data comes from a DISCONNECTED cluster" if down else ""
-        return "CLUSTERS: (local), " + ", ".join(parts) + tail
+        line = "CLUSTERS: (local), " + ", ".join(parts) + tail
+        blocked = [str(c["alias"]) for c in self.clusters if c.get("esql") == "blocked"]
+        if blocked:
+            line += (
+                f"\nES|QL queries naming {', '.join(blocked)} will be rejected (licence): data "
+                "living only there cannot be queried by the ES|QL tools - record a gap instead "
+                "of retrying."
+            )
+        return line
 
     @staticmethod
     def _per_cluster(source: dict[str, Any]) -> str:
@@ -169,29 +209,42 @@ class EnvOverview:
 
     def render(self) -> str:
         lines = []
+        sources_line = self._sources_line()
+        if sources_line:
+            lines.append(sources_line)
         clusters_line = self._clusters_line()
         if clusters_line:
             lines.append(clusters_line)
-        multi = bool(self.clusters) or any(len(s.get("clusters") or {}) > 1 for s in self.sources)
+        multi = bool(self.clusters) or any(
+            # "<source>/(local)" is another source's own cluster, not a remote one
+            len([k for k in (s.get("clusters") or {}) if not k.endswith("/(local)")]) > 1
+            for s in self.sources
+        )
+        msrc = self._multi_source
         lines.append(
             "DATA SOURCES (dataset | family | docs | community_id"
             + (" | docs per cluster" if multi else "")
+            + (" | docs per source" if msrc else "")
             + "):"
         )
         lines += [
             f"- {s['dataset']} | {s['family']} | {s['doc_count']} | "
             f"{'yes' if s['community_id'] else 'no'}"
             + (f" | {self._per_cluster(s)}" if multi and s.get("clusters") else "")
+            + (f" | {self._held_by(s)}" if msrc else "")
             for s in self.sources
         ] or ["- (none discovered: run discovery)"]
         lines.append(
             "SENSORS (name | kind | direction | tls | segment"
             + (" | cluster" if multi else "")
+            + (" | source" if msrc else "")
             + "):"
         )
         lines += [
             f"- {s['name']} | {s['sensor_kind']} | {s['direction']} | {s['tls_visibility']} | "
-            f"{s['segment'] or '?'}" + (f" | {s.get('cluster') or '(local)'}" if multi else "")
+            f"{s['segment'] or '?'}"
+            + (f" | {s.get('cluster') or '(local)'}" if multi else "")
+            + (f" | {s.get('source') or self._primary()}" if msrc else "")
             for s in self.sensors
         ] or ["- (none)"]
         lines += self._coverage_lines()
@@ -315,13 +368,34 @@ class HuntService:
             inventory=None if inventory is None else list(inventory.props.get("hosts", [])),
         )
 
-    async def remote_cluster_aliases(self, operation: Operation) -> list[str]:
-        """Aliases of the remote clusters discovery found for this operation (ADR-013)."""
+    async def remote_cluster_aliases(
+        self, operation: Operation, source: str | None = None
+    ) -> list[str]:
+        """Aliases of the remote clusters discovery found for this operation on one source
+        (ADR-013). ``source`` is the stored tag: None = the primary source."""
         async with self._sessions() as session:
             nodes = await store.nodes(
                 session, graph=Graph.ENV, scope=str(operation.id), kind="remote_cluster"
             )
-        return sorted(str(n.props.get("alias", n.dedup_key)) for n in nodes)
+        return sorted(
+            str(n.props.get("alias", n.dedup_key)) for n in nodes if n.props.get("source") == source
+        )
+
+    async def dataset_sources(self, operation: Operation, dataset: str) -> list[str] | None:
+        """Configured sources that hold ``dataset`` according to discovery. ``None`` = the
+        dataset was never discovered; ``[]`` = discovered before multi-source support, which
+        means the primary source."""
+        async with self._sessions() as session:
+            node = await store.find_node(
+                session,
+                graph=Graph.ENV,
+                scope=str(operation.id),
+                kind="data_source",
+                dedup_key=dataset.lower(),
+            )
+        if node is None:
+            return None
+        return [str(x) for x in node.props.get("sources") or []]
 
     async def dataset_fields(
         self, operation: Operation, datasets: list[str]
@@ -509,6 +583,16 @@ class HuntService:
             for n in await store.nodes(session, graph=Graph.ENV, scope=op_scope, kind="data_source")
             if n.dedup_key in hyp.data_sources
         }
+        blocked_only = await self._esql_blocked_only(session, op_scope, sources.values())
+        if blocked_only:
+            problems.append(
+                VisibilityProblem(
+                    f"cluster(s) {', '.join(blocked_only)} cannot be queried with ES|QL under "
+                    "the current licence, and its data sources live only there",
+                    "sensor_visibility",
+                    subject=", ".join(blocked_only),
+                )
+            )
         network = {
             i: n for i, n in sources.items() if n.props.get("family") in ("zeek", "suricata")
         }
@@ -527,6 +611,29 @@ class HuntService:
             hosts=tuple(h for p in problems for h in p.hosts),
             subject=next((p.subject for p in problems if p.subject), None),
         )
+
+    @staticmethod
+    async def _esql_blocked_only(
+        session: AsyncSession, op_scope: str, sources: Iterable[GraphNodeRow]
+    ) -> list[str]:
+        """Aliases of ES|QL-blocked remotes holding data sources that exist on no queryable
+        cluster (local or an ``ok``/``unknown`` remote). Empty when nothing is blocked."""
+        blocked = {
+            (f"{n.props['source']}/" if n.props.get("source") else "")
+            + str(n.props.get("alias", "")).lower(): str(n.props.get("alias", ""))
+            for n in await store.nodes(
+                session, graph=Graph.ENV, scope=op_scope, kind="remote_cluster"
+            )
+            if n.props.get("esql") == "blocked"
+        }
+        if not blocked:
+            return []
+        out: set[str] = set()
+        for node in sources:
+            held = [k for k, n in (node.props.get("clusters") or {}).items() if n]
+            if held and all(k.lower() in blocked for k in held):
+                out.update(blocked[k.lower()] for k in held)
+        return sorted(out)
 
     @staticmethod
     async def _unanswered_clusters(

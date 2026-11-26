@@ -1,6 +1,9 @@
 # Copy to config.yaml. Secrets go in the environment, not here:
-#   OGAR_SIEM__ELASTIC__API_KEY   read-only API key (encoded form)
+#   OGAR_SIEM__ELASTIC__API_KEY   read-only API key (encoded form) of the source `default`
 #   OGAR_DATABASE__URL            if the password must not be in this file
+# Secrets of additional sources (see `sources:` below): OGAR_SOURCES__<NAME>__SIEM__ELASTIC__API_KEY,
+# e.g. OGAR_SOURCES__SONDA07__SIEM__ELASTIC__API_KEY (name case-insensitive in the variable;
+# double underscores separate levels; source names are lower case: ^[a-z][a-z0-9_-]{0,31}$).
 language: pl                    # user-facing output: pl | en (internal prompts stay English)
 
 database:
@@ -23,8 +26,22 @@ classification:
   levels: [JAWNE, ZASTRZEZONE]
   default: JAWNE
 
-# name of the environment this instance talks to; operations created here are bound to it
+# Default environment (CLI `ogar operation create`; `--env NAME` picks another). An operation
+# belongs to one environment.
 environment: default
+
+# Several connections in one instance (optional). The top-level siem:/network: above are the
+# source `default`; `sources:` adds more. One query goes to exactly one source - OGAR never
+# merges results of two connections. An operation lists index patterns per source:
+#   ogar operation create -i 'logs-*' --source-index sonda07='filebeat-*' ...
+# (-i = the primary source of the environment). Without `environments:` there is one
+# environment (`environment` above) holding every source, primary = `default`.
+# sources:
+#   sonda07:
+#     siem: {backend: elastic, elastic: {url: "https://es-sonda07.example.internal:9200", ca_path: /etc/ogar/ca.pem}}
+#     # network: {backend: arkime, arkime: {url: "https://arkime-sonda07.example.internal:8005", username: ogar-ro}}
+# environments:
+#   default: {sources: [default, sonda07], primary: default}
 
 api:
   host: 127.0.0.1

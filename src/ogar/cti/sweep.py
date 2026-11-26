@@ -16,6 +16,7 @@ from ogar.domain.models import Actor, Operation, QueryContext
 from ogar.graphs import store
 from ogar.graphs.kinds import GLOBAL_SCOPE, Graph, Ioc
 from ogar.hunt.service import short
+from ogar.services.query import SourceError
 
 SWEEPER = Actor(type="system", id="ioc-sweep")
 BATCH = 150
@@ -80,95 +81,106 @@ async def sweep(deps: Deps, operation: Operation, *, create_leads: bool = True) 
         return result
 
     ctx = QueryContext(operation=operation, actor=SWEEPER)
-    known = await deps.query.known_fields(operation.scope.index_patterns)
-    source = ", ".join(operation.scope.index_patterns)
-    for ioc_type, iocs in active.items():
-        fields = [f for f in FIELDS[ioc_type] if f in known]
-        if not fields:
-            result.notes.append(
-                f"{ioc_type}: no searchable field in scope ({len(iocs)} indicators not checked in the SIEM)"
-            )
-        for field in fields:
-            for start in range(0, len(iocs), BATCH):
-                batch = iocs[start : start + BATCH]
-                values = ", ".join(_q(i.value) for i in batch)
-                # domains also match as a parent of the queried name
-                cond = f"{field} IN ({values})"
-                if ioc_type == "domain":
-                    cond += " OR " + " OR ".join(
-                        f"{field} LIKE {_q('*.' + i.value)}" for i in batch[:40]
-                    )
-                outcome = await deps.query.run(
-                    ctx,
-                    language=QueryLanguage.ESQL,
-                    text=f"FROM {source} | WHERE {cond} | STATS count = COUNT(*), "
-                    f"first_seen = MIN(@timestamp), last_seen = MAX(@timestamp) BY {field} "
-                    "| SORT count DESC",
+    primary = deps.query.primary_of(operation)
+    try:
+        sweep_sources = deps.query.sources_for(operation)
+    except SourceError:
+        sweep_sources = [primary]
+    for src in sweep_sources:  # every in-scope source is swept on its own connection
+        tag = "" if src == primary else f"[{src}]"
+        patterns = deps.query.targets_for(operation, src)
+        known = await deps.query.known_fields(patterns, src)
+        source = ", ".join(patterns)
+        for ioc_type, iocs in active.items():
+            fields = [f for f in FIELDS[ioc_type] if f in known]
+            if not fields:
+                result.notes.append(
+                    f"{ioc_type}: no searchable field in scope{tag} ({len(iocs)} indicators not checked in the SIEM)"
                 )
-                result.queries += 1
-                if not outcome.ok or outcome.evidence_ref is None:
-                    result.notes.append(f"{field}: query rejected ({outcome.reason})")
-                    continue
-                columns, rows = deps.query.load_rows(outcome.evidence_ref)
-                idx = {name: i for i, name in enumerate(columns)}
-                # one sighting per indicator and field: sub-domain matches are summed up
-                merged: dict[str, Sighting] = {}
-                for row in rows:
-                    seen = str(row[idx[field]])
-                    match = next(
-                        (
-                            i
-                            for i in batch
-                            if seen.lower() == i.value.lower()
-                            or seen.lower().endswith("." + i.value.lower())
-                        ),
-                        None,
-                    )
-                    if match is None:
-                        continue
-                    first, last = str(row[idx["first_seen"]]), str(row[idx["last_seen"]])
-                    hit = merged.get(match.value)
-                    if hit is None:
-                        merged[match.value] = Sighting(
-                            ioc_type=ioc_type,
-                            value=match.value,
-                            count=int(row[idx["count"]]),
-                            where=f"siem:{field}",
-                            first_seen=first,
-                            last_seen=last,
-                            ledger_id=short(outcome.ledger_id),
+            for field in fields:
+                for start in range(0, len(iocs), BATCH):
+                    batch = iocs[start : start + BATCH]
+                    values = ", ".join(_q(i.value) for i in batch)
+                    # domains also match as a parent of the queried name
+                    cond = f"{field} IN ({values})"
+                    if ioc_type == "domain":
+                        cond += " OR " + " OR ".join(
+                            f"{field} LIKE {_q('*.' + i.value)}" for i in batch[:40]
                         )
-                    else:
-                        hit.count += int(row[idx["count"]])
-                        hit.first_seen = min(hit.first_seen or first, first)
-                        hit.last_seen = max(hit.last_seen or last, last)
-                result.sightings.extend(merged.values())
-        arkime = ARKIME_FIELD.get(ioc_type)
-        if deps.net is not None and arkime:
-            expression_field, count_fields = arkime
-            known_net = await deps.net.backend.fields()
-            for start in range(0, len(iocs), 50):
-                batch = iocs[start : start + 50]
-                expression = f"{expression_field} == [{','.join(i.value for i in batch)}]"
-                wanted = {i.value.lower(): i for i in batch}
-                for count_field in (f for f in count_fields if f in known_net):
-                    found = await deps.net.unique(ctx, count_field, expression, limit=200)
+                    outcome = await deps.query.run(
+                        ctx,
+                        language=QueryLanguage.ESQL,
+                        text=f"FROM {source} | WHERE {cond} | STATS count = COUNT(*), "
+                        f"first_seen = MIN(@timestamp), last_seen = MAX(@timestamp) BY {field} "
+                        "| SORT count DESC",
+                        source=src,
+                    )
                     result.queries += 1
-                    if not found.ok:
-                        result.notes.append(f"arkime {count_field}: {found.reason}")
+                    if not outcome.ok or outcome.evidence_ref is None:
+                        result.notes.append(f"{field}{tag}: query rejected ({outcome.reason})")
                         continue
-                    for value in found.unique:
-                        match = wanted.get(value.value.lower())
-                        if match is not None:
-                            result.sightings.append(
-                                Sighting(
-                                    ioc_type=ioc_type,
-                                    value=match.value,
-                                    count=value.count,
-                                    where=f"arkime:{count_field}",
-                                    ledger_id=short(found.ledger_id),
-                                )
+                    columns, rows = deps.query.load_rows(outcome.evidence_ref)
+                    idx = {name: i for i, name in enumerate(columns)}
+                    # one sighting per indicator and field: sub-domain matches are summed up
+                    merged: dict[str, Sighting] = {}
+                    for row in rows:
+                        seen = str(row[idx[field]])
+                        match = next(
+                            (
+                                i
+                                for i in batch
+                                if seen.lower() == i.value.lower()
+                                or seen.lower().endswith("." + i.value.lower())
+                            ),
+                            None,
+                        )
+                        if match is None:
+                            continue
+                        first, last = str(row[idx["first_seen"]]), str(row[idx["last_seen"]])
+                        hit = merged.get(match.value)
+                        if hit is None:
+                            merged[match.value] = Sighting(
+                                ioc_type=ioc_type,
+                                value=match.value,
+                                count=int(row[idx["count"]]),
+                                where=f"siem{tag}:{field}",
+                                first_seen=first,
+                                last_seen=last,
+                                ledger_id=short(outcome.ledger_id),
                             )
+                        else:
+                            hit.count += int(row[idx["count"]])
+                            hit.first_seen = min(hit.first_seen or first, first)
+                            hit.last_seen = max(hit.last_seen or last, last)
+                    result.sightings.extend(merged.values())
+            arkime = ARKIME_FIELD.get(ioc_type)
+            if deps.net is not None and arkime and src in deps.net.sources_with_network(operation):
+                expression_field, count_fields = arkime
+                known_net = await deps.net.backend_for(operation, src).fields()
+                for start in range(0, len(iocs), 50):
+                    batch = iocs[start : start + 50]
+                    expression = f"{expression_field} == [{','.join(i.value for i in batch)}]"
+                    wanted = {i.value.lower(): i for i in batch}
+                    for count_field in (f for f in count_fields if f in known_net):
+                        found = await deps.net.unique(
+                            ctx, count_field, expression, limit=200, source=src
+                        )
+                        result.queries += 1
+                        if not found.ok:
+                            result.notes.append(f"arkime{tag} {count_field}: {found.reason}")
+                            continue
+                        for value in found.unique:
+                            match = wanted.get(value.value.lower())
+                            if match is not None:
+                                result.sightings.append(
+                                    Sighting(
+                                        ioc_type=ioc_type,
+                                        value=match.value,
+                                        count=value.count,
+                                        where=f"arkime{tag}:{count_field}",
+                                        ledger_id=short(found.ledger_id),
+                                    )
+                                )
 
     await _write_back(deps, operation, result, create_leads)
     return result

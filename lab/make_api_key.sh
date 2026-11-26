@@ -13,9 +13,17 @@
 # for a remote is also readable locally, and the key cannot be limited to one remote alias -
 # the operation scope (guard) does that. The API-key model with `remote_indices` needs TLS on the
 # remote-cluster client and a restart of the main node; see lab/setup_ccs.sh.
+#
+# A key for ANOTHER cluster, e.g. the sensor cluster registered as a second OGAR source
+# (ADR-013, lab/config.lab.yaml `sources.sonda`):
+#   export OGAR_SOURCES__SONDA__SIEM__ELASTIC__API_KEY="$(lab/make_api_key.sh --url http://127.0.0.1:9201 'filebeat-*')"
 set -euo pipefail
-PATTERNS="${1:-filebeat-*}"
 ES="${LAB_ES_URL:-http://127.0.0.1:9200}"
+if [ "${1:-}" = "--url" ]; then
+  ES="${2:?--url needs a cluster URL}"
+  shift 2
+fi
+PATTERNS="${1:-filebeat-*}"
 PASS="${LAB_ELASTIC_PASSWORD:-ogar-lab-elastic}"
 NAMES="$(python3 -c '
 import json, sys

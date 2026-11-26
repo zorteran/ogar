@@ -89,7 +89,8 @@ async function loadOperations() {
 
 async function selectOperation(op) {
   state.operation = op;
-  $("scope").textContent = `${op.scope.index_patterns.join(", ")} · ${op.scope.time_from.slice(0, 16)} – ${op.scope.time_to.slice(0, 16)}`;
+  const others = Object.entries(op.scope.sources || {}).map(([n, p]) => `${n}: ${p.join(", ")}`);
+  $("scope").textContent = `${[op.scope.index_patterns.join(", "), ...others].join(" | ")} · ${op.scope.time_from.slice(0, 16)} – ${op.scope.time_to.slice(0, 16)}`;
   $("classification").textContent = op.classification;
   await loadMissions();
 }

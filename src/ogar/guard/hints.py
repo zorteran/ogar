@@ -86,6 +86,13 @@ def _ambiguous_hint(m: re.Match[str]) -> str:
     )
 
 
+ESQL_CCS_LICENCE_RE = re.compile(
+    r"valid enterprise licen[cs]e is required to run es\|ql cross-cluster", re.I
+)
+ESQL_CCS_LICENCE_REASON = (
+    "ES|QL cross-cluster search needs an Enterprise-level licence on the querying cluster"
+)
+
 _PARSE_HINT = (
     "check ES|QL syntax: commands separated by |, string literals in double quotes, no trailing |."
 )
@@ -96,6 +103,14 @@ _QUOTE_HINT = (
 )
 
 _RULES: tuple[_Rule, ...] = (
+    _Rule(
+        ESQL_CCS_LICENCE_RE,
+        lambda m: (
+            "This is a licence limit of the cluster (ES|QL cross-cluster search needs Enterprise), "
+            "not a query error: retrying will not help; drop the remote cluster from FROM "
+            "or record a gap."
+        ),
+    ),
     _Rule(
         re.compile(r"index target '([^']+)' is outside the operation scope \(allowed: ([^)]*)\)"),
         _scope_hint,

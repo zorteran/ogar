@@ -317,7 +317,7 @@ async def test_hunt_status_is_ledgered_and_filtered(
 async def test_pivot_links_logs_sessions_pcap_and_process(
     deps: Deps, operation: Operation, sessions: SessionFactory, tmp_path: Any
 ) -> None:
-    backend = deps.query._backend  # the memory SIEM backend of the fixture
+    backend = deps.query.backend_of("default")  # the memory SIEM backend of the fixture
     backend.indices["logs-endpoint.events.network-default"] = [  # type: ignore[attr-defined]
         {
             "@timestamp": T0.isoformat(),

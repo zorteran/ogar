@@ -37,7 +37,9 @@ async def tool_list_operations(deps: Deps) -> list[dict[str, Any]]:
             "name": o.name,
             "phase": o.phase.value,
             "classification": o.classification,
-            "index_patterns": o.scope.index_patterns,
+            "environment": o.environment,
+            "index_patterns": o.scope.index_patterns,  # the primary source
+            "sources": o.scope.sources,  # patterns of the other sources
             "window": [o.scope.time_from.isoformat(), o.scope.time_to.isoformat()],
         }
         for o in ops

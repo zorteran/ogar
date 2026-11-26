@@ -1,5 +1,13 @@
-# OGAR config for the local lab (docker-compose.lab.yml). The API key comes from the
-# environment: export OGAR_SIEM__ELASTIC__API_KEY="$(lab/make_api_key.sh 'filebeat-*')"
+# OGAR config for the local lab (docker-compose.lab.yml). The API keys come from the
+# environment (never from this file):
+#   export OGAR_SIEM__ELASTIC__API_KEY="$(lab/make_api_key.sh 'filebeat-*')"        # source `default`
+#   export OGAR_SOURCES__SONDA__SIEM__ELASTIC__API_KEY="$(lab/make_api_key.sh --url http://127.0.0.1:9201 'filebeat-*')"
+#
+# Sources (ADR-013): the top-level siem/network below are the source `default` (the main
+# cluster, with Arkime); `sonda` is the sensor cluster of lab/setup_ccs.sh queried DIRECTLY on
+# port 9201 (it is also a remote cluster `sonda01` of the main one: two different routes to it).
+# The environment keeps the name `default`, so operations created before sources existed work
+# unchanged: they are bound to environment `default` and mean "source `default` only".
 language: pl
 database:
   url: postgresql+asyncpg://ogar:ogar@127.0.0.1:5432/ogar
@@ -11,6 +19,17 @@ siem:
     url: http://127.0.0.1:9200
     kibana_url: http://127.0.0.1:5601
     kibana_space: default
+sources:
+  sonda:
+    siem:
+      backend: elastic
+      elastic:
+        url: http://127.0.0.1:9201
+environments:
+  default:
+    sources: [default, sonda]
+    primary: default
+environment: default
 classification:
   levels: [JAWNE, ZASTRZEZONE]
   default: JAWNE

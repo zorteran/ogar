@@ -13,6 +13,7 @@ import json
 import re
 import time
 import uuid
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -27,9 +28,10 @@ from ogar.backends.base import (
     QueryLanguage,
     UniqueValue,
 )
+from ogar.config import DEFAULT_SOURCE, ResolvedEnvironment
 from ogar.db.models import QueryLedgerRow
 from ogar.db.session import SessionFactory
-from ogar.domain.models import QueryContext, TimeRange
+from ogar.domain.models import Operation, QueryContext, TimeRange
 from ogar.evidence import store as evidence
 from ogar.guard.scope import ScopeViolation, check_time_range
 from ogar.services.query import EXECUTED, QueryStatus, query_hash
@@ -105,32 +107,103 @@ class _Rejected(Exception):
 
 
 class NetworkService:
+    """Guarded access to the network-evidence backends: at most one (Arkime) per source.
+
+    ``source=None`` is the primary source of the operation's environment; a source without a
+    network backend answers "not configured" (ADR-013).
+    """
+
     def __init__(
         self,
         sessions: SessionFactory,
-        backend: NetworkEvidenceBackend,
+        backends: NetworkEvidenceBackend | Mapping[str, NetworkEvidenceBackend],
         store: evidence.EvidenceStore,
+        environments: Mapping[str, ResolvedEnvironment] | None = None,
     ) -> None:
         self._sessions = sessions
-        self._backend = backend
+        self._backends: dict[str, NetworkEvidenceBackend] = (
+            dict(backends) if isinstance(backends, Mapping) else {DEFAULT_SOURCE: backends}
+        )
+        self._environments = dict(environments) if environments is not None else None
         self._store = store
 
     @property
     def backend(self) -> NetworkEvidenceBackend:
-        return self._backend
+        """The first source's network backend (single-source instances have exactly one)."""
+        return next(iter(self._backends.values()))
 
-    async def community_id_expression(self) -> str | None:
+    def source_names(self) -> list[str]:
+        """Sources that have a network-evidence backend."""
+        return list(self._backends)
+
+    def backend_for(
+        self, operation: Operation, source: str | None = None
+    ) -> NetworkEvidenceBackend:
+        """Network backend of a source of the operation; raises ``ValueError`` when there is none."""
+        return self._target(operation, source)[1]
+
+    def sources_with_network(self, operation: Operation) -> list[str]:
+        """Sources of the operation scope that have a network-evidence backend, primary first."""
+        primary = self._primary(operation)
+        return [
+            s
+            for s in operation.scope.source_names(primary)
+            if s in self._backends and self._member(operation, s)
+        ]
+
+    def _primary(self, operation: Operation) -> str:
+        if self._environments is not None and operation.environment in self._environments:
+            return self._environments[operation.environment].primary
+        return next(iter(self._backends), DEFAULT_SOURCE)
+
+    def _member(self, operation: Operation, source: str) -> bool:
+        if self._environments is None:
+            return True
+        env = self._environments.get(operation.environment)
+        return env is not None and source in env.sources
+
+    def _target(
+        self, operation: Operation, source: str | None
+    ) -> tuple[str, NetworkEvidenceBackend]:
+        if self._environments is not None and operation.environment not in self._environments:
+            raise ValueError(
+                f"operation belongs to environment {operation.environment!r}, which is not "
+                "configured on this instance"
+            )
+        primary = self._primary(operation)
+        name = source or primary
+        if not self._member(operation, name):
+            raise ValueError(f"source {name!r} is not a member of the operation's environment")
+        if name not in operation.scope.source_names(primary):
+            raise ValueError(f"source {name!r} is not in the operation scope")
+        backend = self._backends.get(name)
+        if backend is None:
+            raise ValueError(
+                f"no network-evidence backend (Arkime) is configured for source {name!r}"
+            )
+        return name, backend
+
+    async def community_id_expression(
+        self, operation: Operation | None = None, source: str | None = None
+    ) -> str | None:
         """Name of the backend's community-id search field, if it has one (discovered)."""
-        getter = getattr(self._backend, "community_id_expression", None)
+        backend = self.backend if operation is None else self._target(operation, source)[1]
+        getter = getattr(backend, "community_id_expression", None)
         if getter is not None:
             result: str | None = await getter()
             return result
-        fields = await self._backend.fields()
+        fields = await backend.fields()
         return next((f for f in fields if f.lower().replace("_", "") == "communityid"), None)
 
     # ------------------------------------------------------------------ admission
 
-    async def _admit(self, ctx: QueryContext, window: TimeRange, expression: str) -> None:
+    async def _admit(
+        self,
+        ctx: QueryContext,
+        backend: NetworkEvidenceBackend,
+        window: TimeRange,
+        expression: str,
+    ) -> None:
         scope = ctx.operation.scope
         try:
             check_time_range(window, scope)
@@ -153,7 +226,7 @@ class NetworkService:
                 if (used or 0) >= limit:
                     raise _Rejected(QueryStatus.REJECTED_BUDGET, "query budget exhausted")
         try:
-            known = await self._backend.fields()
+            known = await backend.fields()
         except BackendError as exc:
             raise _Rejected(QueryStatus.ERROR, str(exc)) from exc
         unknown = sorted({f for f in _EXPR_FIELD.findall(expression) if f not in known})
@@ -165,6 +238,12 @@ class NetworkService:
             raise _Rejected(
                 QueryStatus.REJECTED_VALIDATION, "unknown Arkime fields: " + "; ".join(hints)
             )
+
+    def _resolve(self, ctx: QueryContext, source: str | None) -> tuple[str, NetworkEvidenceBackend]:
+        try:
+            return self._target(ctx.operation, source)
+        except ValueError as exc:
+            raise _Rejected(QueryStatus.REJECTED_SCOPE, str(exc)) from exc
 
     def _scoped(self, ctx: QueryContext, expression: str) -> str:
         """Restrict to the sensors named in the operation scope, when it names any."""
@@ -178,26 +257,64 @@ class NetworkService:
         """Expression restricted to the operation's sensors (for jobs run by the actuator)."""
         return self._scoped(ctx, expression)
 
-    async def hunt_status(self, ctx: QueryContext, hunt_id: str | None = None) -> NetOutcome:
+    async def hunt_status(
+        self, ctx: QueryContext, hunt_id: str | None = None, *, source: str | None = None
+    ) -> NetOutcome:
         """Read the state of Arkime packet-search jobs (one, or all); ledgered like a query."""
         text = f"hunt status: {hunt_id or 'all'}"
-        getter = getattr(self._backend, "hunts", None)
+        try:
+            name, backend = self._resolve(ctx, source)
+        except _Rejected as rej:
+            return await self._rejected(ctx, source, text, None, rej)
+        getter = getattr(backend, "hunts", None)
         if getter is None:
             reason = "this network backend has no packet-search jobs"
-            ledger_id, _ = await self._finish(ctx, text, None, QueryStatus.ERROR, reason)
+            ledger_id, _ = await self._finish(
+                ctx, text, None, QueryStatus.ERROR, reason, source=name, backend=backend
+            )
             return NetOutcome(status=QueryStatus.ERROR, ledger_id=ledger_id, reason=reason)
         try:
             hunts: list[dict[str, Any]] = await getter()
         except BackendError as exc:
-            ledger_id, _ = await self._finish(ctx, text, None, QueryStatus.ERROR, str(exc))
+            ledger_id, _ = await self._finish(
+                ctx, text, None, QueryStatus.ERROR, str(exc), source=name, backend=backend
+            )
             return NetOutcome(status=QueryStatus.ERROR, ledger_id=ledger_id, reason=str(exc))
         if hunt_id:
             hunts = [h for h in hunts if h.get("id") == hunt_id]
         blob = json.dumps(hunts, sort_keys=True, default=str).encode()
         ledger_id, ref = await self._finish(
-            ctx, text, None, QueryStatus.OK, None, blob=blob, hits=len(hunts)
+            ctx,
+            text,
+            None,
+            QueryStatus.OK,
+            None,
+            blob=blob,
+            hits=len(hunts),
+            source=name,
+            backend=backend,
         )
         return NetOutcome(status=QueryStatus.OK, ledger_id=ledger_id, hunts=hunts, evidence_ref=ref)
+
+    async def _rejected(
+        self,
+        ctx: QueryContext,
+        source: str | None,
+        text: str,
+        window: TimeRange | None,
+        rej: _Rejected,
+        backend: NetworkEvidenceBackend | None = None,
+    ) -> NetOutcome:
+        ledger_id, _ = await self._finish(
+            ctx,
+            text,
+            window,
+            rej.status,
+            rej.reason,
+            source=source or self._primary(ctx.operation),
+            backend=backend,
+        )
+        return NetOutcome(status=rej.status, ledger_id=ledger_id, reason=rej.reason)
 
     async def _finish(
         self,
@@ -211,6 +328,8 @@ class NetworkService:
         blob: bytes | None = None,
         media_type: str = SESSIONS_MEDIA_TYPE,
         hits: int | None = None,
+        source: str | None = None,
+        backend: NetworkEvidenceBackend | None = None,
     ) -> tuple[uuid.UUID, str | None]:
         ledger_id = uuid.uuid4()
         classification = ctx.operation.classification
@@ -227,7 +346,8 @@ class NetworkService:
                     mission_id=ctx.mission_id,
                     intent_id=ctx.intent_id,
                     actor=str(ctx.actor),
-                    backend=self._backend.name,
+                    backend=backend.name if backend is not None else "none",
+                    source=source,
                     language="arkime",
                     query_text=text,
                     query_hash=query_hash(QueryLanguage.LUCENE, f"arkime\n{text}"),
@@ -266,38 +386,51 @@ class NetworkService:
         time_range: TimeRange | None = None,
         fields: list[str] | None = None,
         limit: int = 50,
+        source: str | None = None,
     ) -> NetOutcome:
         window = self._window(ctx, time_range)
         text = f"sessions: {expression or '(all)'}"
         try:
-            await self._admit(ctx, window, expression)
-            known = await self._backend.fields()
+            name, backend = self._resolve(ctx, source)
+        except _Rejected as rej:
+            return await self._rejected(ctx, source, text, window, rej)
+        try:
+            await self._admit(ctx, backend, window, expression)
+            known = await backend.fields()
             bad = [f for f in fields or [] if f not in known]
             if bad:
                 raise _Rejected(QueryStatus.REJECTED_VALIDATION, f"unknown fields: {bad}")
         except _Rejected as rej:
-            ledger_id, _ = await self._finish(ctx, text, window, rej.status, rej.reason)
-            return NetOutcome(status=rej.status, ledger_id=ledger_id, reason=rej.reason)
+            return await self._rejected(ctx, name, text, window, rej, backend)
         scoped = self._scoped(ctx, expression)
         started = time.monotonic()
         try:
-            found = await self._backend.sessions(
-                scoped, window, fields or [], min(limit, MAX_SESSIONS)
-            )
+            found = await backend.sessions(scoped, window, fields or [], min(limit, MAX_SESSIONS))
         except BackendError as exc:
-            ledger_id, _ = await self._finish(ctx, text, window, QueryStatus.ERROR, str(exc))
+            ledger_id, _ = await self._finish(
+                ctx, text, window, QueryStatus.ERROR, str(exc), source=name, backend=backend
+            )
             return NetOutcome(status=QueryStatus.ERROR, ledger_id=ledger_id, reason=str(exc))
         took = int((time.monotonic() - started) * 1000)
         blob = json.dumps([s.model_dump() for s in found], sort_keys=True, default=str).encode()
         ledger_id, ref = await self._finish(
-            ctx, text, window, QueryStatus.OK, None, took, blob=blob, hits=len(found)
+            ctx,
+            text,
+            window,
+            QueryStatus.OK,
+            None,
+            took,
+            blob=blob,
+            hits=len(found),
+            source=name,
+            backend=backend,
         )
         return NetOutcome(
             status=QueryStatus.OK,
             ledger_id=ledger_id,
             sessions=found,
             evidence_ref=ref,
-            deep_link=self._backend.deep_link(scoped, window),
+            deep_link=backend.deep_link(scoped, window),
         )
 
     async def unique(
@@ -308,39 +441,68 @@ class NetworkService:
         *,
         time_range: TimeRange | None = None,
         limit: int = 30,
+        source: str | None = None,
     ) -> NetOutcome:
         window = self._window(ctx, time_range)
         text = f"unique {field}: {expression or '(all)'}"
         try:
+            name, backend = self._resolve(ctx, source)
+        except _Rejected as rej:
+            return await self._rejected(ctx, source, text, window, rej)
+        try:
             await self._admit(
-                ctx, window, f"{expression} && {field} == x" if expression else f"{field} == x"
+                ctx,
+                backend,
+                window,
+                f"{expression} && {field} == x" if expression else f"{field} == x",
             )
         except _Rejected as rej:
-            ledger_id, _ = await self._finish(ctx, text, window, rej.status, rej.reason)
-            return NetOutcome(status=rej.status, ledger_id=ledger_id, reason=rej.reason)
+            return await self._rejected(ctx, name, text, window, rej, backend)
         try:
-            values = await self._backend.unique(field, self._scoped(ctx, expression), window, limit)
+            values = await backend.unique(field, self._scoped(ctx, expression), window, limit)
         except BackendError as exc:
-            ledger_id, _ = await self._finish(ctx, text, window, QueryStatus.ERROR, str(exc))
+            ledger_id, _ = await self._finish(
+                ctx, text, window, QueryStatus.ERROR, str(exc), source=name, backend=backend
+            )
             return NetOutcome(status=QueryStatus.ERROR, ledger_id=ledger_id, reason=str(exc))
         blob = json.dumps([v.model_dump() for v in values], sort_keys=True).encode()
         ledger_id, ref = await self._finish(
-            ctx, text, window, QueryStatus.OK, None, blob=blob, hits=len(values)
+            ctx,
+            text,
+            window,
+            QueryStatus.OK,
+            None,
+            blob=blob,
+            hits=len(values),
+            source=name,
+            backend=backend,
         )
         return NetOutcome(
             status=QueryStatus.OK, ledger_id=ledger_id, unique=values, evidence_ref=ref
         )
 
-    async def _by_id(self, ctx: QueryContext, text: str, call: Any, media_type: str) -> NetOutcome:
+    async def _by_id(
+        self,
+        ctx: QueryContext,
+        text: str,
+        call: Callable[[NetworkEvidenceBackend], Awaitable[Any]],
+        media_type: str,
+        source: str | None,
+    ) -> NetOutcome:
         try:
-            await self._admit(ctx, self._window(ctx, None), "")
+            name, backend = self._resolve(ctx, source)
         except _Rejected as rej:
-            ledger_id, _ = await self._finish(ctx, text, None, rej.status, rej.reason)
-            return NetOutcome(status=rej.status, ledger_id=ledger_id, reason=rej.reason)
+            return await self._rejected(ctx, source, text, None, rej)
         try:
-            result = await call()
+            await self._admit(ctx, backend, self._window(ctx, None), "")
+        except _Rejected as rej:
+            return await self._rejected(ctx, name, text, None, rej, backend)
+        try:
+            result = await call(backend)
         except BackendError as exc:
-            ledger_id, _ = await self._finish(ctx, text, None, QueryStatus.ERROR, str(exc))
+            ledger_id, _ = await self._finish(
+                ctx, text, None, QueryStatus.ERROR, str(exc), source=name, backend=backend
+            )
             return NetOutcome(status=QueryStatus.ERROR, ledger_id=ledger_id, reason=str(exc))
         if isinstance(result, NetSession):
             scope = ctx.operation.scope
@@ -350,14 +512,28 @@ class NetworkService:
             ):
                 reason = "session is outside the operation time window"
                 ledger_id, _ = await self._finish(
-                    ctx, text, None, QueryStatus.REJECTED_SCOPE, reason
+                    ctx,
+                    text,
+                    None,
+                    QueryStatus.REJECTED_SCOPE,
+                    reason,
+                    source=name,
+                    backend=backend,
                 )
                 return NetOutcome(
                     status=QueryStatus.REJECTED_SCOPE, ledger_id=ledger_id, reason=reason
                 )
             blob = json.dumps([result.model_dump()], sort_keys=True, default=str).encode()
             ledger_id, ref = await self._finish(
-                ctx, text, None, QueryStatus.OK, None, blob=blob, hits=1
+                ctx,
+                text,
+                None,
+                QueryStatus.OK,
+                None,
+                blob=blob,
+                hits=1,
+                source=name,
+                backend=backend,
             )
             return NetOutcome(
                 status=QueryStatus.OK, ledger_id=ledger_id, sessions=[result], evidence_ref=ref
@@ -371,36 +547,55 @@ class NetworkService:
             blob=result,
             media_type=media_type,
             hits=len(result),
+            source=name,
+            backend=backend,
         )
         return NetOutcome(
             status=QueryStatus.OK, ledger_id=ledger_id, payload=result, evidence_ref=ref
         )
 
-    async def session_detail(self, ctx: QueryContext, node: str, session_id: str) -> NetOutcome:
+    async def session_detail(
+        self, ctx: QueryContext, node: str, session_id: str, *, source: str | None = None
+    ) -> NetOutcome:
         return await self._by_id(
             ctx,
             f"detail: {node}/{session_id}",
-            lambda: self._backend.session_detail(node, session_id),
+            lambda b: b.session_detail(node, session_id),
             SESSIONS_MEDIA_TYPE,
+            source,
         )
 
     async def payload_preview(
-        self, ctx: QueryContext, node: str, session_id: str, max_bytes: int = 2048
+        self,
+        ctx: QueryContext,
+        node: str,
+        session_id: str,
+        max_bytes: int = 2048,
+        *,
+        source: str | None = None,
     ) -> NetOutcome:
         return await self._by_id(
             ctx,
             f"payload: {node}/{session_id} max={max_bytes}",
-            lambda: self._backend.payload_preview(node, session_id, min(max_bytes, 16_384)),
+            lambda b: b.payload_preview(node, session_id, min(max_bytes, 16_384)),
             PAYLOAD_MEDIA_TYPE,
+            source,
         )
 
     async def export_pcap(
-        self, ctx: QueryContext, node: str, session_ids: list[str], max_bytes: int = 20_000_000
+        self,
+        ctx: QueryContext,
+        node: str,
+        session_ids: list[str],
+        max_bytes: int = 20_000_000,
+        *,
+        source: str | None = None,
     ) -> NetOutcome:
         """Export PCAP for sessions into the evidence store (never into an LLM context)."""
         return await self._by_id(
             ctx,
             f"pcap: {node}/{','.join(session_ids)}",
-            lambda: self._backend.export_pcap(node, session_ids, max_bytes),
+            lambda b: b.export_pcap(node, session_ids, max_bytes),
             PCAP_MEDIA_TYPE,
+            source,
         )

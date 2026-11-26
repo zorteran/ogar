@@ -6,6 +6,8 @@ Secrets (API keys, DB password) are expected in the environment, not in the YAML
 from __future__ import annotations
 
 import os
+import re
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
@@ -57,6 +59,31 @@ class ArkimeConfig(BaseModel):
 class NetworkConfig(BaseModel):
     backend: Literal["arkime", "memory"] | None = None
     arkime: ArkimeConfig = Field(default_factory=ArkimeConfig)
+
+
+SOURCE_NAME = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+DEFAULT_SOURCE = "default"
+
+
+class SourceConfig(BaseModel):
+    """One connection (ADR-013): a SIEM backend and, optionally, its network-evidence backend."""
+
+    siem: SiemConfig = Field(default_factory=SiemConfig)
+    network: NetworkConfig = Field(default_factory=NetworkConfig)
+
+
+class EnvironmentConfig(BaseModel):
+    """A named set of sources; ``primary`` defaults to the first one."""
+
+    sources: list[str] = Field(min_length=1)
+    primary: str | None = None
+
+
+@dataclass(frozen=True)
+class ResolvedEnvironment:
+    name: str
+    sources: tuple[str, ...]
+    primary: str
 
 
 class LlmConfig(BaseModel):
@@ -197,8 +224,12 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="OGAR_", env_nested_delimiter="__", extra="forbid")
 
     language: Literal["pl", "en"] = "pl"
-    #: name of the environment this instance talks to; operations are bound to one
+    #: default environment (CLI); operations are bound to one environment
     environment: str = "default"
+    #: named connections; empty = one source ``default`` built from ``siem`` / ``network``
+    sources: dict[str, SourceConfig] = Field(default_factory=dict)
+    #: named sets of sources; empty = one environment (``environment``) with every source
+    environments: dict[str, EnvironmentConfig] = Field(default_factory=dict)
     api: ApiConfig = Field(default_factory=ApiConfig)
     database: DatabaseConfig = Field(default_factory=DatabaseConfig)
     evidence: EvidenceConfig = Field(default_factory=EvidenceConfig)
@@ -209,6 +240,77 @@ class Settings(BaseSettings):
     detection: DetectionConfig = Field(default_factory=DetectionConfig)
     emulation: EmulationConfig = Field(default_factory=EmulationConfig)
     classification: ClassificationConfig = Field(default_factory=ClassificationConfig)
+
+    @model_validator(mode="after")
+    def _sources_and_environments(self) -> Settings:
+        for name in self.sources:
+            if not SOURCE_NAME.match(name):
+                raise ValueError(f"source name {name!r} must match {SOURCE_NAME.pattern}")
+        if DEFAULT_SOURCE in self.sources and self._legacy_set():
+            raise ValueError(
+                "top-level siem/network already define the source 'default'; "
+                "do not also list sources.default"
+            )
+        known = set(self.source_names())
+        for env_name, env in self.environments.items():
+            missing = [s for s in env.sources if s not in known]
+            if missing:
+                raise ValueError(
+                    f"environment {env_name!r} references unknown source(s): {', '.join(missing)}"
+                )
+            if env.primary is not None and env.primary not in env.sources:
+                raise ValueError(
+                    f"environment {env_name!r}: primary {env.primary!r} is not one of its sources"
+                )
+        if self.environments and self.environment not in self.environments:
+            if "environment" in self.model_fields_set:
+                raise ValueError(
+                    f"environment {self.environment!r} is not defined under `environments`"
+                )
+            self.environment = next(iter(self.environments))
+        return self
+
+    # ---------------------------------------------------------------- resolved view
+
+    def _legacy_set(self) -> bool:
+        return bool({"siem", "network"} & self.model_fields_set)
+
+    def source_names(self) -> list[str]:
+        """Configured sources, alphabetical (the order of the YAML mapping does not survive
+        the overlay with environment variables, so nothing may depend on it). Top-level
+        ``siem`` / ``network`` define the source ``default``; with no ``sources`` at all it
+        exists even when they are left at their defaults."""
+        names = set(self.sources)
+        if not self.sources or self._legacy_set():
+            names.add(DEFAULT_SOURCE)
+        return sorted(names)
+
+    def source(self, name: str) -> SourceConfig:
+        if name in self.sources:
+            return self.sources[name]
+        if name == DEFAULT_SOURCE and name in self.source_names():
+            return SourceConfig(siem=self.siem, network=self.network)
+        raise KeyError(f"source {name!r} is not configured")
+
+    def environment_names(self) -> list[str]:
+        return list(self.environments) if self.environments else [self.environment]
+
+    def environment_def(self, name: str | None = None) -> ResolvedEnvironment:
+        wanted = name or self.environment
+        if self.environments:
+            if wanted not in self.environments:
+                raise KeyError(f"environment {wanted!r} is not configured")
+            env = self.environments[wanted]
+            return ResolvedEnvironment(wanted, tuple(env.sources), env.primary or env.sources[0])
+        if wanted != self.environment:
+            raise KeyError(f"environment {wanted!r} is not configured")
+        names = self.source_names()
+        return ResolvedEnvironment(
+            wanted, tuple(names), DEFAULT_SOURCE if DEFAULT_SOURCE in names else names[0]
+        )
+
+    def primary_source(self, environment: str | None = None) -> str:
+        return self.environment_def(environment).primary
 
 
 def load_settings(path: Path | None = None) -> Settings:
@@ -221,7 +323,15 @@ def load_settings(path: Path | None = None) -> Settings:
             raise ValueError(f"{cfg_path}: top level must be a mapping")
         data = loaded
     env = Settings()  # env-only view, used to overlay the file
-    merged = _deep_merge(data, env.model_dump(exclude_unset=True))
+    overlay = env.model_dump(exclude_unset=True)
+    file_sources = data.get("sources")
+    if isinstance(file_sources, dict):
+        phantom = sorted(set(overlay.get("sources", {})) - set(file_sources))
+        if phantom:  # a typo in OGAR_SOURCES__<name>__... must not create a default-URL source
+            raise ValueError(
+                f"environment variables set secrets for unknown source(s): {', '.join(phantom)}"
+            )
+    merged = _deep_merge(data, overlay)
     return Settings.model_validate(merged)
 
 

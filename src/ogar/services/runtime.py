@@ -26,8 +26,19 @@ from ogar.services.query import QueryService
 async def runtime(settings: Settings, llm: LLMClient | None = None) -> AsyncIterator[Deps]:
     engine = make_engine(settings.database.url)
     sessions = make_session_factory(engine)
-    backend = create_siem_backend(settings)
-    network = create_network_backend(settings)
+    # default environment first: source-less calls without an operation use its primary
+    env_names = [
+        settings.environment,
+        *(n for n in settings.environment_names() if n != settings.environment),
+    ]
+    environments = {n: settings.environment_def(n) for n in env_names}
+    used = list(dict.fromkeys(src for env in environments.values() for src in env.sources))
+    backends = {name: create_siem_backend(settings.source(name)) for name in used}
+    networks = {
+        name: nb
+        for name in used
+        if (nb := create_network_backend(settings.source(name))) is not None
+    }
     own_llm = OpenAIChatClient(settings.llm) if llm is None else None
     store = FilesystemEvidenceStore(settings.evidence.root)
     actuator = Actuator(sessions, settings)
@@ -44,15 +55,18 @@ async def runtime(settings: Settings, llm: LLMClient | None = None) -> AsyncIter
             sessions=sessions,
             llm=llm or own_llm,  # type: ignore[arg-type]
             hunt=HuntService(sessions, EventBus()),
-            query=QueryService(sessions, backend, store, settings.environment),
-            net=NetworkService(sessions, network, store) if network is not None else None,
+            query=QueryService(
+                sessions, backends, store, settings.environment, environments=environments
+            ),
+            net=NetworkService(sessions, networks, store, environments) if networks else None,
             actuator=actuator,
             knowledge=KnowledgeService(sessions, settings.classification.default),
         )
     finally:
         if own_llm is not None:
             await own_llm.aclose()
-        await backend.aclose()
-        if network is not None:
+        for backend in backends.values():
+            await backend.aclose()
+        for network in networks.values():
             await network.aclose()
         await engine.dispose()

@@ -28,8 +28,9 @@ INTAKE = Actor(type="agent", id="mission_intake")
 PLANNER = Actor(type="agent", id="planner")
 
 
-async def _backend_fragment(deps: Deps) -> str:
-    caps = await deps.query.backend_capabilities()
+async def _backend_fragment(deps: Deps, operation: Operation) -> str:
+    """Query-language notes of the operation's primary source."""
+    caps = await deps.query.backend_capabilities(deps.query.primary_of(operation))
     return prompts.backend_fragment(caps.backend, tuple(lang.value for lang in caps.languages))
 
 
@@ -86,7 +87,7 @@ async def _technique_context(deps: Deps, text: str) -> str:
 
 async def run_intake(deps: Deps, operation: Operation, mission_id: uuid.UUID) -> AgentResult:
     mission = await deps.hunt.get_mission(mission_id)
-    env = await deps.hunt.env_overview(operation)
+    env = await deps.env_overview(operation)
 
     async def propose(args: ProposeHypothesisArgs) -> str:
         try:
@@ -292,7 +293,7 @@ async def run_planner(
     ]
     if must_conclude:
         tools = [t for t in tools if t.name not in ("assign_intent", "todo_add")]
-    env = await hunt.env_overview(operation)
+    env = await deps.env_overview(operation)
     state = render_state(await hunt.snapshot(mission_id))
     extra = (
         "\n\nNo more work can be assigned. Conclude every hypothesis that is still open or "
@@ -332,23 +333,35 @@ async def run_worker(
     scope = operation.scope
     cards = await ctx.field_cards(list(hyp.props["data_sources"]))
     query_from = ", ".join(scope.index_patterns)
+    tail = '| WHERE event.dataset == "<dataset>" AND <condition> | ... | LIMIT 20\n'
+    if ctx.multi:  # one FROM line per source: a query goes to exactly one of them
+        template = (
+            "QUERY TEMPLATE (esql_query goes to ONE source; pass source=<name>):\n"
+            + "".join(
+                f"  source {name}{' (primary, default)' if name == ctx.primary else ''}: "
+                f"FROM {ctx.from_for(name)} {tail}"
+                for name in ctx.sources
+            )
+        )
+        query_from = ", ".join(ctx.from_for(n) for n in ctx.sources)
+    else:
+        template = f"QUERY TEMPLATE: FROM {query_from} {tail}"
     user = (
         f"INTENT: {intent.description}\n"
         f"HYPOTHESIS: {hyp.props['statement']}\n"
         f"DATASETS TO USE: {', '.join(hyp.props['data_sources']) or '(none listed)'}\n"
-        f"QUERY TEMPLATE: FROM {query_from} "
-        f'| WHERE event.dataset == "<dataset>" AND <condition> | ... | LIMIT 20\n'
-        "(FROM takes the index patterns above, never a dataset name"
+        + template
+        + "(FROM takes the index patterns above, never a dataset name"
         + ("; alias:index entries are remote clusters/sensors" if ":" in query_from else "")
         + ")\n"
         f"TIME WINDOW (applied automatically): {(window.start if window else scope.time_from).isoformat()} .. "
         f"{(window.end if window else scope.time_to).isoformat()}\n"
         + (f"FIELDS WITH DATA (exact names; name(type) when not text):\n{cards}\n" if cards else "")
         + "\n"
-        + (await deps.hunt.env_overview(operation)).render()
+        + (await deps.env_overview(operation)).render()
     )
     system = (
-        "\n\n".join([prompts.load("worker"), await _backend_fragment(deps)])
+        "\n\n".join([prompts.load("worker"), await _backend_fragment(deps, operation)])
         + deps.language_directive()
     )
     result = await run_agent(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import uuid
 from datetime import datetime, timedelta
 from enum import StrEnum
@@ -47,6 +48,19 @@ class Limits(BaseModel):
 
 
 _FORBIDDEN_PATTERNS = {"", "*", "_all", "*:*", "*,-*"}
+_SOURCE_NAME = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+
+
+def _clean_patterns(value: list[str]) -> list[str]:
+    cleaned = [p.strip() for p in value]
+    for pattern in cleaned:
+        if pattern in _FORBIDDEN_PATTERNS:
+            raise ValueError(f"index pattern {pattern!r} is too broad for a scope")
+        if any(ch in pattern for ch in ' ,"<>|\\/?#'):
+            raise ValueError(f"index pattern {pattern!r} contains illegal characters")
+        if pattern.startswith("-"):
+            raise ValueError("exclusion patterns are not allowed in a scope")
+    return cleaned
 
 
 class Scope(BaseModel):
@@ -60,18 +74,39 @@ class Scope(BaseModel):
     allowed_actions: list[str] = Field(default_factory=list)
     limits: Limits = Field(default_factory=Limits)
 
+    #: index patterns of the NON-primary sources (source name -> patterns); the primary
+    #: source's patterns are ``index_patterns``. Operations stored before multi-source support
+    #: have none, which is exactly "only the primary source" (ADR-013).
+    sources: dict[str, list[str]] = Field(default_factory=dict)
+
     @field_validator("index_patterns")
     @classmethod
     def _patterns(cls, value: list[str]) -> list[str]:
-        cleaned = [p.strip() for p in value]
-        for pattern in cleaned:
-            if pattern in _FORBIDDEN_PATTERNS:
-                raise ValueError(f"index pattern {pattern!r} is too broad for a scope")
-            if any(ch in pattern for ch in ' ,"<>|\\/?#'):
-                raise ValueError(f"index pattern {pattern!r} contains illegal characters")
-            if pattern.startswith("-"):
-                raise ValueError("exclusion patterns are not allowed in a scope")
-        return cleaned
+        return _clean_patterns(value)
+
+    @field_validator("sources")
+    @classmethod
+    def _source_patterns(cls, value: dict[str, list[str]]) -> dict[str, list[str]]:
+        out: dict[str, list[str]] = {}
+        for name, patterns in value.items():
+            if not _SOURCE_NAME.match(name):
+                raise ValueError(f"source name {name!r} must match {_SOURCE_NAME.pattern}")
+            if not patterns:
+                raise ValueError(f"source {name!r} lists no index patterns")
+            out[name] = _clean_patterns(patterns)
+        return out
+
+    def patterns_for(self, source: str | None, primary: str | None = None) -> list[str]:
+        """Index patterns allowed on ``source``. ``None`` (or ``source == primary``) is the
+        primary source; a source the scope does not list has no patterns, so everything on it
+        is out of scope."""
+        if source is None or source == primary:
+            return self.index_patterns
+        return self.sources.get(source, [])
+
+    def source_names(self, primary: str) -> list[str]:
+        """Sources the scope covers, primary first."""
+        return [primary, *(s for s in self.sources if s != primary)]
 
     @model_validator(mode="after")
     def _window(self) -> Scope:

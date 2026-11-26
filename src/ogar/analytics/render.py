@@ -51,9 +51,14 @@ def with_hint(hint: str | None) -> str:
     return f"\nHINT: {hint}" if hint else ""
 
 
-def render_outcome(outcome: QueryOutcome) -> str:
-    """What a worker sees after a query: status, ledger id and a bounded summary."""
-    head = f"ledger_id: {short_id(outcome.ledger_id)} | status: {outcome.status.value}"
+def render_outcome(outcome: QueryOutcome, source_label: str = "") -> str:
+    """What a worker sees after a query: status, ledger id and a bounded summary.
+
+    ``source_label`` is the head-line suffix naming a non-primary source (``" | source: x"``).
+    """
+    head = (
+        f"ledger_id: {short_id(outcome.ledger_id)}{source_label} | status: {outcome.status.value}"
+    )
     if not outcome.ok or outcome.summary is None:
         return f"{head}\nREJECTED: {outcome.reason}{with_hint(outcome.hint)}"
     if outcome.incomplete:

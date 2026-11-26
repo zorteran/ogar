@@ -53,7 +53,7 @@ class ReviewSummary(BaseModel):
 
 
 async def _alert_counts(deps: Deps, operation: Operation) -> dict[str, int] | None:
-    known = await deps.query.known_fields(operation.scope.index_patterns)
+    known = await deps.query.fields_for(operation)
     field = next((f for f in ALERT_RULE_FIELDS if f in known), None)
     if field is None:
         return None

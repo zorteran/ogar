@@ -137,10 +137,10 @@ async def engineer_detection(
     async def _sigma_problems(args: ElasticRuleSpec, converted: str) -> list[str]:
         assert args.sigma is not None
         try:
-            known: set[str] | None = set(await deps.query.known_fields(scope.index_patterns))
+            known: set[str] | None = set(await deps.query.fields_for(operation))
         except Exception:  # field_caps unavailable: the other checks still run
             known = None
-        sources = (await deps.hunt.env_overview(operation)).sources
+        sources = (await deps.env_overview(operation)).sources
         return consistency.check_sigma(
             args.sigma, converted=converted, language=args.language, query=args.query,
             known_fields=known, sources=sources,
@@ -331,7 +331,7 @@ async def engineer_detection(
             f"PCAP evidence available: {'yes' if pcap_refs else 'no'}",
             f"QUERY TEMPLATE: {template}",
             *([f"ANALYST HINT: {hint}"] if hint else []),
-            (await deps.hunt.env_overview(operation)).render(),
+            (await deps.env_overview(operation)).render(),
         ]
     )
     system = (
@@ -455,7 +455,8 @@ async def _pivots(
         if text is None:
             continue
         link = deps.query.deep_link_for(
-            QueryRequest(language=QueryLanguage.ESQL, text=text, time_range=window)
+            QueryRequest(language=QueryLanguage.ESQL, text=text, time_range=window),
+            deps.query.primary_of(operation),
         )
         pivots.append(
             (label, f"`{' '.join(text.split())}`" + (f" — [Kibana]({link})" if link else ""))

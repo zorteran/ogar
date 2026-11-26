@@ -78,7 +78,7 @@ async def compute_baseline(
     scope = operation.scope
     window = window or TimeRange(start=scope.time_from, end=scope.time_to)
     ctx = QueryContext(operation=operation, actor=BASELINER)
-    known = await deps.query.known_fields(scope.index_patterns)
+    known = await deps.query.fields_for(operation)
     source = ", ".join(scope.index_patterns)
     baseline = Baseline(
         label=label,

@@ -55,16 +55,23 @@ def cluster_in_scope(alias: str, allowed_patterns: list[str]) -> bool:
     return False
 
 
-def check_targets(targets: list[str], scope: Scope) -> None:
+def check_targets(
+    targets: list[str], scope: Scope, source: str | None = None, primary: str | None = None
+) -> None:
+    """Every target must be inside the scope patterns of ``source`` (None = the primary one)."""
     if not targets:
         raise ScopeViolation("query names no index target")
+    allowed = scope.patterns_for(source, primary)
+    where = f" on source {source!r}" if source is not None and source != primary else ""
+    if not allowed:
+        raise ScopeViolation(f"the operation scope has no index patterns for source {source!r}")
     for target in targets:
         if target.startswith("-"):
             continue  # exclusions only narrow the result
-        if not target_allowed(target, scope.index_patterns):
+        if not target_allowed(target, allowed):
             raise ScopeViolation(
-                f"index target {target!r} is outside the operation scope "
-                f"(allowed: {', '.join(scope.index_patterns)})"
+                f"index target {target!r} is outside the operation scope{where} "
+                f"(allowed: {', '.join(allowed)})"
             )
 
 

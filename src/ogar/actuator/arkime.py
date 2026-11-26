@@ -9,6 +9,14 @@ from ogar.backends.registry import create_arkime_writer
 from ogar.config import Settings
 from ogar.domain.models import Operation, TimeRange
 
+
+def _primary(settings: Settings, operation: Operation) -> str | None:
+    try:
+        return settings.primary_source(operation.environment)
+    except KeyError:
+        return None
+
+
 TAG_SESSIONS = "arkime.tag_sessions"
 PACKET_HUNT = "arkime.hunt"
 
@@ -16,7 +24,7 @@ PACKET_HUNT = "arkime.hunt"
 async def tag_sessions(
     settings: Settings, operation: Operation, params: dict[str, Any]
 ) -> dict[str, Any]:
-    writer = create_arkime_writer(settings)
+    writer = create_arkime_writer(settings, _primary(settings, operation))
     try:
         result: dict[str, Any] = await writer.add_tags(
             list(params["session_ids"]), list(params["tags"])
@@ -33,7 +41,7 @@ async def packet_hunt(
         start=max(datetime.fromisoformat(params["time_from"]), operation.scope.time_from),
         end=min(datetime.fromisoformat(params["time_to"]), operation.scope.time_to),
     )
-    writer = create_arkime_writer(settings)
+    writer = create_arkime_writer(settings, _primary(settings, operation))
     try:
         result: dict[str, Any] = await writer.create_hunt(
             name=str(params["name"]),

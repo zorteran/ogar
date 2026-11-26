@@ -47,12 +47,20 @@ class Props(BaseModel):
 # ------------------------------------------------------------------ environment graph
 
 
+def source_key(source: str | None, key: str) -> str:
+    """Dedup key of an object that lives on one configured source (ADR-013). ``source`` is
+    None for the primary source, so single-source graphs keep the keys they always had."""
+    return f"{source.lower()}@{key}" if source else key
+
+
 class DataStream(Props):
     name: str
     stream_kind: str = "index"
+    #: configured source holding the stream; None = the primary source
+    source: str | None = None
 
     def dedup_key(self) -> str:
-        return self.name.lower()
+        return source_key(self.source, self.name.lower())
 
 
 class DataSource(Props):
@@ -74,6 +82,12 @@ class DataSource(Props):
     #: documents per cluster holding the dataset ("(local)" for the source's own cluster);
     #: empty = not reported
     clusters: dict[str, int] = Field(default_factory=dict)
+    #: configured sources holding the dataset (primary first); empty = nodes written before
+    #: multi-source support, i.e. the primary source only. The node is ONE per dataset: a
+    #: dataset present on two sources is not two data sources.
+    sources: list[str] = Field(default_factory=list)
+    #: documents per configured source; ``doc_count`` is their sum
+    source_docs: dict[str, int] = Field(default_factory=dict)
 
     def dedup_key(self) -> str:
         return self.dataset.lower()
@@ -86,9 +100,15 @@ class RemoteCluster(Props):
     connected: bool = True
     skip_unavailable: bool | None = None
     mode: str | None = None
+    #: configured source that sees this remote cluster; None = the primary source
+    source: str | None = None
+    #: can ES|QL be run across this cluster (dry-run probe at discovery)? "blocked" = the
+    #: backend refused definitively (e.g. licence); anything unproven stays "unknown"
+    esql: Literal["ok", "blocked", "unknown"] = "unknown"
+    esql_reason: str | None = None
 
     def dedup_key(self) -> str:
-        return self.alias.lower()
+        return source_key(self.source, self.alias.lower())
 
 
 Unknown = Literal["unknown"]
@@ -108,11 +128,12 @@ class Sensor(Props):
     community_id: bool = False
     #: remote cluster this sensor's documents live on; None = the source's own cluster
     cluster: str | None = None
+    #: configured source whose cluster holds the sensor's documents; None = the primary source
+    source: str | None = None
 
     def dedup_key(self) -> str:
-        if self.cluster:
-            return f"{self.sensor_kind}:{self.cluster.lower()}/{self.name.lower()}"
-        return f"{self.sensor_kind}:{self.name.lower()}"
+        where = f"{self.cluster.lower()}/" if self.cluster else ""
+        return f"{self.sensor_kind}:{source_key(self.source, where + self.name.lower())}"
 
 
 class EcsField(Props):
@@ -197,9 +218,11 @@ class ExistingRule(Props):
     index_patterns: list[str] = Field(default_factory=list)
     technique_ids: list[str] = Field(default_factory=list)
     severity: str | None = None
+    #: configured source the rule was imported from; None = the primary source
+    source: str | None = None
 
     def dedup_key(self) -> str:
-        return self.rule_id
+        return source_key(self.source, self.rule_id)
 
 
 # ------------------------------------------------------------------ threat graph

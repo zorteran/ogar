@@ -19,8 +19,13 @@ _CREATE = re.compile(r"/s/([a-z0-9_\-]+)/api/detection_engine/rules")
 
 
 class KibanaRuleWriter:
-    def __init__(self, settings: Settings, transport: httpx.AsyncBaseTransport | None = None):
-        cfg = settings.siem.elastic
+    def __init__(
+        self,
+        settings: Settings,
+        transport: httpx.AsyncBaseTransport | None = None,
+        source: str | None = None,
+    ):
+        cfg = settings.source(source or settings.primary_source()).siem.elastic
         key = settings.detection.kibana_write_api_key
         if not cfg.kibana_url or key is None:
             raise BackendError("kibana_url and detection.kibana_write_api_key are required")

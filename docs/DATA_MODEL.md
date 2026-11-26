@@ -22,6 +22,7 @@ Uzasadnienie kształtu: [ADR-003](adr/ADR-003-model-grafow.md).
 ```json
 {
   "index_patterns": ["filebeat-*", "sonda1:logs-zeek-*"],
+  "sources": {"sonda07": ["filebeat-*"]},
   "sensors": [], "segments": [],
   "time_from": "2026-11-24T00:00:00Z", "time_to": "2026-11-26T00:00:00Z",
   "allowed_actions": [],
@@ -31,7 +32,18 @@ Uzasadnienie kształtu: [ADR-003](adr/ADR-003-model-grafow.md).
 ```
 
 Wzorce `*`, `_all`, `*:*`, wykluczenia i wyrażenia z przecinkami są odrzucane przy tworzeniu
-operacji; okno musi mieć strefę czasową.
+operacji (dla każdego źródła tak samo); okno musi mieć strefę czasową.
+
+`index_patterns` to wzorce źródła głównego środowiska operacji, `sources` — wzorce pozostałych
+źródeł (nazwy `^[a-z][a-z0-9_-]{0,31}$`, niepusta lista wzorców). Stary wiersz bez `sources`
+ładuje się jako „tylko źródło główne”. `Scope.patterns_for(źródło)` jest jedynym pytaniem o
+wzorce w całym kodzie; źródło spoza zakresu daje pustą listę. Kolumna `operation.environment`
+wskazuje środowisko z konfiguracji (`environments.<nazwa>`).
+
+`query_ledger.source` (migracja 0007) — nazwa skonfigurowanego źródła, do którego poszło
+zapytanie (także odrzucone; dla nieistniejącego źródła — nazwa z żądania); `NULL` w wierszach
+sprzed wielu źródeł. `query_ledger.backend` nadal mówi, jakiego rodzaju był backend
+(`elastic`, `memory`, `none` gdy źródła nie udało się rozstrzygnąć).
 
 `query_ledger.status`: `ok`, `error`, `rejected_denylist`, `rejected_scope`,
 `rejected_validation`, `rejected_budget`. Do budżetu liczą się `ok` i `error`.
@@ -47,12 +59,13 @@ Kolumna `graph` ∈ `env`, `threat`, `hunt`. Kolumna `scope` to id operacji (env
 
 | kind | props | dedup_key | |
 |---|---|---|---|
-| `data_stream` | `name, stream_kind` | nazwa (lower) | ✔ |
-| `data_source` | `dataset, module, family (zeek/suricata/endpoint/other), doc_count, community_id, community_id_ratio, host_os_types` | dataset (lower) | ✔ |
-| `sensor` | `name, sensor_kind, segment, tap_mode, direction, tls_visibility, retention_meta_days, retention_pcap_days, community_id` — atrybuty widoczności domyślnie `unknown` | `rodzaj:nazwa` | ✔ |
+| `data_stream` | `name, stream_kind, source` | nazwa (lower), dla źródła innego niż główne `źródło@nazwa` | ✔ |
+| `data_source` | `dataset, module, family (zeek/suricata/endpoint/other), doc_count, community_id, community_id_ratio, host_os_types, fields, clusters, sources, source_docs` — `sources`: źródła trzymające dataset (główne pierwsze), `source_docs`: dokumenty per źródło, `doc_count` = suma, `fields` = suma zbiorów, `clusters` z kluczami `źródło/alias` dla źródeł innych niż główne; stare węzły bez `sources` = źródło główne | dataset (lower) — jeden węzeł na dataset | ✔ |
+| `remote_cluster` | `alias, connected, skip_unavailable, mode, source` | alias (lower), dla innego źródła `źródło@alias` | ✔ (ADR-013) |
+| `sensor` | `name, sensor_kind, segment, tap_mode, direction, tls_visibility, retention_meta_days, retention_pcap_days, community_id, cluster, source` — atrybuty widoczności domyślnie `unknown`; `source` = `null` dla źródła głównego | `rodzaj:[źródło@][klaster/]nazwa` | ✔ |
 | `ecs_field` | `name, types, searchable, aggregatable` | nazwa | ✔ |
 | `network_segment` | `name, cidrs` | nazwa (lower) | ✔ (model), import ◻ |
-| `existing_rule` | `rule_id, name, enabled, rule_type, language, index_patterns, technique_ids, severity` | `rule_id` | ✔ |
+| `existing_rule` | `rule_id, name, enabled, rule_type, language, index_patterns, technique_ids, severity, source` | `rule_id`, dla innego źródła `źródło@rule_id` | ✔ |
 | `host_inventory` | `hosts, source, imported_at` — hosty, które powinny raportować (`ogar inventory import`); jeden na operację | stały `inventory` | ✔ (ADR-011) |
 | `key_terrain`, `host_group` | — | — | ◻ Etap 5 |
 

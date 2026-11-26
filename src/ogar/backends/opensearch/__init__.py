@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from ogar.backends.opensearch.backend import OpenSearchBackend
-from ogar.config import Settings
+from ogar.config import SourceConfig
 
 __all__ = ["OpenSearchBackend", "create_backend"]
 
 
-def create_backend(settings: Settings) -> OpenSearchBackend:
-    return OpenSearchBackend(settings.siem.opensearch)
+def create_backend(cfg: SourceConfig) -> OpenSearchBackend:
+    return OpenSearchBackend(cfg.siem.opensearch)

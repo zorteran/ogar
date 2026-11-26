@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from ogar.backends.elastic.backend import ElasticBackend
-from ogar.config import Settings
+from ogar.config import SourceConfig
 
 __all__ = ["ElasticBackend", "create_backend"]
 
 
-def create_backend(settings: Settings) -> ElasticBackend:
-    return ElasticBackend(settings.siem.elastic)
+def create_backend(cfg: SourceConfig) -> ElasticBackend:
+    return ElasticBackend(cfg.siem.elastic)

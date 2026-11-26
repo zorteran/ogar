@@ -65,8 +65,12 @@ jeden w `audit_log`.
 2. **Polityka (allowlista komend ES|QL)** — źródło tylko `FROM`/`TS`; dozwolone komendy
    przetwarzające są wyliczone w `guard/policy.py`. `ROW`, `SHOW`, `ENRICH`, `EXPLAIN` i wszystko
    nieznane (w tym przyszłe komendy) → `rejected_denylist`.
-3. **Zakres** — cele z `FROM` i `LOOKUP JOIN` (także `klaster:indeks` dla CCS) muszą mieścić się
-   w `scope.index_patterns`; okno czasowe ⊆ okno operacji → inaczej `rejected_scope`.
+3. **Źródło i zakres** — najpierw źródło (ADR-013): środowisko operacji musi być skonfigurowane
+   w tej instancji, a źródło (domyślnie główne środowiska) musi do niego należeć, inaczej
+   `rejected_scope`. Potem cele z `FROM` i `LOOKUP JOIN` (także `klaster:indeks` dla CCS) muszą
+   mieścić się we wzorcach zakresu **tego źródła** (`Scope.patterns_for`); źródło, którego zakres
+   nie wymienia, nie ma wzorców, więc wszystko na nim jest poza zakresem. Okno czasowe ⊆ okno
+   operacji → inaczej `rejected_scope`.
    Cel z wildcardem jest dopuszczony tylko wtedy, gdy *każdy* indeks, do którego może się
    rozwinąć, jest objęty wzorcem (`logs-zeek-*` ⊆ `logs-*`, ale `logs-*` ⊄ `logs-zeek-*`).
 4. **Budżet** — szerokość okna, liczba wykonanych zapytań per intent i per misja →
@@ -92,10 +96,37 @@ jeden w `audit_log`.
 3. API key z rolą read-only na wskazane index patterns (odpowiedzialność wdrożenia;
    `lab/make_api_key.sh` pokazuje minimalny zestaw uprawnień).
 
+### Źródła i środowiska (ADR-013, krok b)
+
+- **Źródło** = jedno połączenie: backend SIEM (`elastic` / `opensearch` / `memory`) z własnym
+  adresem, kluczem, CA i Kibaną oraz opcjonalnie własny backend dowodów sieciowych (Arkime).
+  **Środowisko** = nazwany zbiór źródeł z jednym głównym (`primary`). Operacja należy do jednego
+  środowiska; jej zakres to wzorce indeksów per źródło: `Scope.index_patterns` = wzorce źródła
+  głównego, `Scope.sources` = wzorce pozostałych (`{źródło: [wzorce]}`). Operacja zapisana przed
+  tą zmianą ma tylko `index_patterns`, czyli „tylko źródło główne”.
+- Jedno zapytanie trafia do jednego źródła; OGAR nigdy nie scala wyników z dwóch połączeń.
+  `QueryService` trzyma backend per źródło wszystkich skonfigurowanych środowisk; cache pól,
+  cache zdalnych klastrów i ledger są per źródło (kolumna `query_ledger.source`). Budżet zapytań
+  (per intent / misja) liczy się łącznie dla wszystkich źródeł — podział na źródła go nie
+  omija. `NetworkService` ma backend per źródło (może go nie mieć).
+- Narzędzia workera: źródło wybiera kod. Narzędzia z datasetem biorą jedyne źródło w zakresie,
+  które go trzyma (z grafu środowiska); przy kilku — błąd z listą kandydatów i prośba o
+  `source=`; przy żadnym — błąd. `esql_query` i narzędzia bez datasetu (`timeline_around`,
+  `process_tree`, `pivot_community_id`, narzędzia Arkime) biorą `source=` albo źródło główne.
+  Argument `source` i linia `SOURCES:` w promptach istnieją tylko, gdy zakres operacji obejmuje
+  więcej niż jedno źródło.
+- Konsumenci spoza agentów (alerty, baseline, przegląd detekcji, backtest, weryfikacja emulacji,
+  inżynier detekcji, deep linki, zapis reguł do Kibany, akcje Arkime) używają źródła głównego
+  środowiska operacji; sweep IOC iteruje po źródłach zakresu.
+
 ## 4. Discovery
 
 `ogar discover` pyta backend wyłącznie o wzorce z zakresu operacji i zapisuje do environment
-graph: data streamy, źródła danych (`event.dataset`), pola, sondy, istniejące reguły.
+graph: data streamy, źródła danych (`event.dataset`), pola, sondy, istniejące reguły. Przy
+kilku źródłach pyta każde osobno (źródło główne pierwsze) i łączy wynik tylko w grafie: dataset
+obecny na dwóch źródłach to **jeden** węzeł `data_source` z listą `sources` i licznikami
+`source_docs`; sondy, zdalne klastry, strumienie i reguły innych źródeł to osobne węzły
+(klucz z prefiksem `źródło@`), więc alias `sonda01` na dwóch źródłach to dwa węzły.
 
 - Zeek/Suricata rozpoznawane z danych: `event.module`, prefiks datasetu, `observer.vendor/type`,
   obecność przestrzeni nazw `zeek.*` / `suricata.*` w dokumentach. Żadnych założeń o nazwach

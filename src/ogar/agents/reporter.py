@@ -286,6 +286,8 @@ async def build_report(deps: Deps, operation: Operation, mission_id: uuid.UUID) 
                 out.append(f"    - sha256 `{row.evidence_ref}`")
                 if row.hit_count is not None:
                     out.append(f"    - {row.hit_count} {t['rows']}")
+                if row.source and row.source != deps.query.primary_of(operation):
+                    out.append(f"    - source `{row.source}`")
                 out.append(f"    - `{' '.join(row.query_text.split())}`")
                 if row.language == "esql" and row.time_from and row.time_to:
                     link = deps.query.deep_link_for(
@@ -295,7 +297,8 @@ async def build_report(deps: Deps, operation: Operation, mission_id: uuid.UUID) 
                             time_range=TimeRange(
                                 start=as_utc(row.time_from), end=as_utc(row.time_to)
                             ),
-                        )
+                        ),
+                        row.source or deps.query.primary_of(operation),
                     )
                     if link:
                         out.append(f"    - [Kibana Discover]({link})")

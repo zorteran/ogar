@@ -49,7 +49,7 @@ from ogar.detection.publish import (
     request_issue,
     request_publication,
 )
-from ogar.discovery.job import run_discovery
+from ogar.discovery.job import run_discovery_sources
 from ogar.domain.models import Actor, Operation, QueryContext, Scope, TimeRange
 from ogar.emulation.atomics import load_tests
 from ogar.emulation.service import EmulationError, request_emulation
@@ -201,14 +201,46 @@ def operation_create(
     allow_action: Annotated[
         list[str] | None, typer.Option("--allow-action", help="Write action kind to permit")
     ] = None,
+    source_index: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--source-index",
+            help="NAME=PATTERN: index pattern on another source of the environment (repeatable); "
+            "-i always means the primary source",
+        ),
+    ] = None,
+    env: Annotated[
+        str | None, typer.Option("--env", help="Environment (default: environment from the config)")
+    ] = None,
     config: ConfigOpt = None,
 ) -> None:
-    """Create an operation with its scope (bound to this instance's environment)."""
+    """Create an operation with its scope, bound to one environment."""
     settings = load_settings(config)
+    try:
+        env_def = settings.environment_def(env)
+    except KeyError as exc:
+        raise _fail(
+            f"{exc.args[0]}; configured: {', '.join(settings.environment_names())}"
+        ) from exc
+    per_source: dict[str, list[str]] = {}
+    for entry in source_index or []:
+        src_name, sep, pattern = entry.partition("=")
+        src_name = src_name.strip()
+        if not sep or not pattern.strip():
+            raise _fail(f"--source-index expects NAME=PATTERN, got {entry!r}")
+        if src_name == env_def.primary:
+            raise _fail(f"{src_name!r} is the primary source of {env_def.name!r}: use -i for it")
+        if src_name not in env_def.sources:
+            raise _fail(
+                f"source {src_name!r} is not in environment {env_def.name!r} "
+                f"(members: {', '.join(env_def.sources)})"
+            )
+        per_source.setdefault(src_name, []).append(pattern.strip())
 
     async def go() -> None:
         scope = Scope(
             index_patterns=index_pattern,
+            sources=per_source,
             time_from=_parse_ts(time_from),
             time_to=_parse_ts(time_to),
             allowed_actions=allow_action or [],
@@ -222,9 +254,9 @@ def operation_create(
                 classifications=settings.classification,
                 actor=_actor(),
                 team=team,
-                environment=settings.environment,
+                environment=env_def.name,
             )
-        typer.echo(f"operation {op.name} created: {op.id}")
+        typer.echo(f"operation {op.name} created: {op.id} (environment {env_def.name})")
 
     try:
         _run(go)
@@ -241,9 +273,45 @@ def operation_list(config: ConfigOpt = None) -> None:
             for op in await operations.list_operations(session):
                 typer.echo(
                     f"{op.id}  {op.name}  [{op.classification}]  phase={op.phase.value}  "
-                    f"indices={','.join(op.scope.index_patterns)}  "
+                    f"env={op.environment}  {_scope_sources(settings, op)}  "
                     f"window={op.scope.time_from.isoformat()}..{op.scope.time_to.isoformat()}"
                 )
+
+    _run(go)
+
+
+def _scope_sources(settings: Settings, op: Operation) -> str:
+    """``central[primary]=a,b sonda=c`` - the scope's index patterns per source."""
+    try:
+        primary = settings.primary_source(op.environment)
+    except KeyError:
+        primary = None  # environment not configured on this instance
+    parts = [
+        f"{primary or '(primary)'}{'[primary]' if primary else ''}={','.join(op.scope.index_patterns)}"
+    ]
+    parts += [f"{name}={','.join(p)}" for name, p in op.scope.sources.items() if name != primary]
+    return "sources: " + " ".join(parts)
+
+
+@op_app.command("show")
+def operation_show(operation: OperationOpt, config: ConfigOpt = None) -> None:
+    """Environment, sources and scope of one operation."""
+    settings = load_settings(config)
+
+    async def go() -> None:
+        async with _db(settings) as sessions, sessions() as session:
+            op = await operations.get_operation(session, operation)
+        typer.echo(f"{op.id}  {op.name}  [{op.classification}]  phase={op.phase.value}")
+        try:
+            env = settings.environment_def(op.environment)
+            members = ", ".join(
+                f"{s}{' (primary)' if s == env.primary else ''}" for s in env.sources
+            )
+            typer.echo(f"environment: {op.environment}  sources: {members}")
+        except KeyError:
+            typer.echo(f"environment: {op.environment}  (not configured on this instance)")
+        typer.echo(_scope_sources(settings, op))
+        typer.echo(f"window: {op.scope.time_from.isoformat()} .. {op.scope.time_to.isoformat()}")
 
     _run(go)
 
@@ -279,14 +347,23 @@ def attack_check(technique_id: str, config: ConfigOpt = None) -> None:
 
 
 async def _with_backend[T](
-    settings: Settings, fn: Callable[[SessionFactory, SiemBackend], Awaitable[T]]
+    settings: Settings, fn: Callable[[SessionFactory, dict[str, SiemBackend]], Awaitable[T]]
 ) -> T:
-    backend = create_siem_backend(settings)
+    """Run ``fn`` with one SIEM backend per configured source (all closed afterwards)."""
+    names = list(
+        dict.fromkeys(
+            src
+            for env in settings.environment_names()
+            for src in settings.environment_def(env).sources
+        )
+    )
+    backends = {name: create_siem_backend(settings.source(name)) for name in names}
     try:
         async with _db(settings) as sessions:
-            return await fn(sessions, backend)
+            return await fn(sessions, backends)
     finally:
-        await backend.aclose()
+        for backend in backends.values():
+            await backend.aclose()
 
 
 @app.command()
@@ -294,11 +371,29 @@ def discover(operation: OperationOpt, config: ConfigOpt = None) -> None:
     """Discover data sources, fields, sensors and rules inside the operation scope."""
     settings = load_settings(config)
 
-    async def go(sessions: SessionFactory, backend: SiemBackend) -> None:
+    async def go(sessions: SessionFactory, backends: dict[str, SiemBackend]) -> None:
         async with sessions() as session:
             op = await operations.get_operation(session, operation)
-        summary = await run_discovery(sessions, backend, op, actor=_actor())
-        _echo_json(summary.model_dump())
+        try:
+            env = settings.environment_def(op.environment)
+        except KeyError as exc:
+            raise _fail(f"operation {op.name}: {exc.args[0]}") from exc
+        summaries = await run_discovery_sources(
+            sessions, backends, op, actor=_actor(), primary=env.primary
+        )
+        _echo_json(
+            next(iter(summaries.values())).model_dump()
+            if len(summaries) == 1
+            else {name: summary.model_dump() for name, summary in summaries.items()}
+        )
+        for name, summary in summaries.items():
+            for alias in summary.esql_blocked_clusters:
+                typer.echo(
+                    f"WARNING: remote cluster {alias} (source {name}): ES|QL cross-cluster search "
+                    "is BLOCKED (needs an Enterprise-level licence on the querying cluster); "
+                    "ES|QL tools cannot query data living only there",
+                    err=True,
+                )
         created, updated = await sync_assets_from_env(sessions, op, actor=_actor())
         typer.echo(f"assets of environment {op.environment!r}: {created} new, {updated} updated")
         async with sessions() as session:
@@ -320,6 +415,9 @@ def query(
     time_from: Annotated[str | None, typer.Option("--from")] = None,
     time_to: Annotated[str | None, typer.Option("--to")] = None,
     max_rows: Annotated[int | None, typer.Option("--max-rows")] = None,
+    source: Annotated[
+        str | None, typer.Option("--source", help="Source to query (default: primary)")
+    ] = None,
     config: ConfigOpt = None,
 ) -> None:
     """Run one query through the guard. Prints a summary, never the raw result."""
@@ -330,7 +428,7 @@ def query(
     text = esql if esql is not None else eql
     assert text is not None
 
-    async def go(sessions: SessionFactory, backend: SiemBackend) -> int:
+    async def go(sessions: SessionFactory, backends: dict[str, SiemBackend]) -> int:
         async with sessions() as session:
             op = await operations.get_operation(session, operation)
         window = None
@@ -339,7 +437,13 @@ def query(
                 start=_parse_ts(time_from) if time_from else op.scope.time_from,
                 end=_parse_ts(time_to) if time_to else op.scope.time_to,
             )
-        service = QueryService(sessions, backend, FilesystemEvidenceStore(settings.evidence.root))
+        service = QueryService(
+            sessions,
+            backends,
+            FilesystemEvidenceStore(settings.evidence.root),
+            settings.environment,
+            environments={n: settings.environment_def(n) for n in settings.environment_names()},
+        )
         outcome = await service.run(
             QueryContext(operation=op, actor=_actor()),
             language=language,
@@ -347,6 +451,7 @@ def query(
             time_range=window,
             target=target,
             max_rows=max_rows,
+            source=source,
         )
         _echo_json(outcome.model_dump(mode="json"))
         return 0 if outcome.ok else 2
@@ -378,7 +483,7 @@ def ledger_list(
             for row in rows:
                 typer.echo(
                     f"{row.created_at:%Y-%m-%d %H:%M:%S}  {row.status:20} {row.language:9} "
-                    f"hits={row.hit_count!s:6} evidence={(row.evidence_ref or '-')[:12]}  "
+                    f"source={(row.source or '-'):10} hits={row.hit_count!s:6} evidence={(row.evidence_ref or '-')[:12]}  "
                     f"{' '.join(row.query_text.split())[:80]}"
                     + (f"\n    reason: {row.reject_reason}" if row.reject_reason else "")
                 )

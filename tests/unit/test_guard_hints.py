@@ -21,6 +21,17 @@ def hint(reason: str, language: str = "esql", status: str = V) -> str:
     return result
 
 
+@pytest.mark.parametrize("status", [V, "error"])
+def test_enterprise_licence_refusal_is_not_a_query_error(status: str) -> None:
+    h = hint(
+        "dry-run failed: A valid Enterprise license is required to run ES|QL cross-cluster "
+        "searches. License mode is [basic]",
+        status=status,
+    )
+    assert "licence limit" in h and "not a query error" in h and "will not help" in h
+    assert len(h) <= MAX_HINT_CHARS
+
+
 def test_aggregate_outside_stats() -> None:
     h = hint("aggregate function [COUNT(*)] not allowed outside STATS command")
     assert "STATS n = COUNT(*) BY field" in h

@@ -22,7 +22,7 @@ def _q(value: str) -> str:
 
 
 async def _signature_field(query: QueryService, operation: Operation) -> str:
-    known = await query.known_fields(operation.scope.index_patterns)
+    known = await query.fields_for(operation)
     for field in SIGNATURE_FIELDS:
         if field in known:
             return field
@@ -48,7 +48,7 @@ async def list_signatures(query: QueryService, operation: Operation) -> list[tup
 async def alert_mission_input(query: QueryService, operation: Operation, signature: str) -> str:
     """Facts about one alert signature, phrased as a mission input."""
     field = await _signature_field(query, operation)
-    known = await query.known_fields(operation.scope.index_patterns)
+    known = await query.fields_for(operation)
     keep = [
         f
         for f in (

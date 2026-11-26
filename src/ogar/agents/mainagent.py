@@ -81,7 +81,7 @@ async def chat(
         return "sent"
 
     state = render_state(await hunt.snapshot(mission_id))
-    env = (await hunt.env_overview(operation)).render()
+    env = (await deps.env_overview(operation)).render()
     result = await run_agent(
         deps.llm,
         model=deps.settings.llm.model_for("mainagent"),

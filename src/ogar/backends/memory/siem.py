@@ -95,6 +95,8 @@ class MemorySiemBackend:
         self.remotes: list[RemoteClusterInfo] = remotes or []
         #: tests can force a cluster's reported status (e.g. "partial")
         self.cluster_status: dict[str, ClusterStatus] = {}
+        #: aliases for which ES|QL across clusters is refused (as on a Basic licence)
+        self.esql_blocked_remotes: set[str] = set()
         self.executed: list[QueryRequest] = []
 
     # ------------------------------------------------------------------ helpers
@@ -262,6 +264,14 @@ class MemorySiemBackend:
         if info.commands[0].name != "FROM":
             raise _Invalid("query must start with FROM")
         patterns = info.targets
+        blocked = sorted(
+            {split_cluster(p)[0] for p in patterns if ":" in p} & self.esql_blocked_remotes
+        )
+        if blocked:
+            raise _Invalid(
+                "A valid Enterprise license is required to run ES|QL cross-cluster searches. "
+                f"License mode is [basic]; remote cluster [{blocked[0]}]"
+            )
         known = self._known_fields(patterns)
         rows: list[Doc] = (
             [] if dry else [doc for _, doc in self._docs(patterns, request.time_range)]

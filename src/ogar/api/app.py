@@ -140,6 +140,30 @@ async def list_operations(request: Request) -> list[Operation]:
         return await operations.list_operations(session)
 
 
+@app.get("/api/environments")
+async def environments(request: Request) -> list[dict[str, Any]]:
+    """Configured environments and their sources: names, backend kinds and the primary flag.
+    Never URLs, keys or any other connection detail."""
+    await _authorize(request)
+    deps = _deps(request)
+    with_network = set(deps.net.source_names()) if deps.net is not None else set()
+    out: list[dict[str, Any]] = []
+    for env in deps.query.environments.values():
+        sources = []
+        for name in env.sources:
+            kind = (await deps.query.backend_capabilities(name)).backend
+            sources.append(
+                {
+                    "name": name,
+                    "kind": kind,
+                    "primary": name == env.primary,
+                    "network": name in with_network,
+                }
+            )
+        out.append({"name": env.name, "primary": env.primary, "sources": sources})
+    return out
+
+
 @app.get("/api/operations/{operation_id}/environment")
 async def environment(request: Request, operation_id: uuid.UUID) -> dict[str, Any]:
     await _authorize(request)

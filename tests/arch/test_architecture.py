@@ -19,7 +19,7 @@ def test_import_linter_contracts_hold() -> None:
 
 def test_only_the_guard_and_discovery_call_backend_execute() -> None:
     """`.execute(` on a backend outside services/query.py bypasses scope, ledger and evidence."""
-    allowed = {SRC / "services" / "query.py"}
+    allowed = {SRC / "services" / "query.py", SRC / "discovery" / "job.py"}  # job: dry-run probe
     offenders = []
     for path in SRC.rglob("*.py"):
         if path in allowed or "backends" in path.parts:

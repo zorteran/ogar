@@ -6,7 +6,7 @@ recognised from the data itself (module, dataset prefix, observer vendor, vendor
 from __future__ import annotations
 
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Literal
 
 from pydantic import BaseModel
@@ -16,10 +16,13 @@ from ogar.backends.base import (
     LOCAL_CLUSTER,
     BackendError,
     DatasetInfo,
+    QueryLanguage,
+    QueryRequest,
     RemoteClusterInfo,
     SiemBackend,
     split_cluster,
 )
+from ogar.config import DEFAULT_SOURCE
 from ogar.db.models import QueryLedgerRow
 from ogar.db.session import SessionFactory
 from ogar.domain.models import Actor, Operation, TimeRange
@@ -36,7 +39,9 @@ from ogar.graphs.kinds import (
     RemoteCluster,
     Sensor,
     normalise_host,
+    source_key,
 )
+from ogar.guard.hints import ESQL_CCS_LICENCE_RE, ESQL_CCS_LICENCE_REASON
 from ogar.guard.scope import cluster_in_scope
 
 Family = Literal["zeek", "suricata", "endpoint", "other"]
@@ -47,12 +52,15 @@ _ENDPOINT_MODULES = {"endpoint", "sysmon", "windows", "auditd", "system", "crowd
 
 
 class DiscoverySummary(BaseModel):
+    source: str = DEFAULT_SOURCE
     streams: int = 0
     data_sources: int = 0
     fields: int = 0
     sensors: int = 0
     remote_clusters: int = 0
     disconnected_clusters: list[str] = []
+    #: remotes whose ES|QL dry-run was refused (e.g. licence); same aliases as the nodes' esql
+    esql_blocked_clusters: list[str] = []
     rules: int = 0
     rule_technique_links: int = 0
     zeek_datasets: list[str] = []
@@ -104,28 +112,145 @@ def classify(info: DatasetInfo) -> Family:
     return "other"
 
 
+def _merge_field(new: EcsField, prior: EcsField | None) -> EcsField:
+    """A field known from another source: union of types, searchable only if both say so."""
+    if prior is None:
+        return new
+    return EcsField(
+        name=new.name,
+        types=sorted(set(prior.types) | set(new.types)),
+        searchable=prior.searchable and new.searchable,
+        aggregatable=prior.aggregatable and new.aggregatable,
+    )
+
+
+def _merge_data_source(
+    new: DataSource, prior: DataSource | None, source: str, primary: str
+) -> DataSource:
+    """Fold what one source reports about a dataset into the shared node.
+
+    A node written before multi-source support belongs to the primary source. ``doc_count`` is
+    the sum over sources, ``fields`` the union, ``clusters`` has keys of non-primary sources
+    prefixed ``<source>/`` so the same cluster alias on two sources cannot collide, and the
+    community-id ratio is the best one seen on any source.
+    """
+    own_docs = new.doc_count
+    prior_docs: dict[str, int] = {}
+    if prior is not None:
+        prior_docs = dict(prior.source_docs) or {primary: prior.doc_count}
+    docs = {**prior_docs, source: own_docs}
+    ordered = [s for s in (primary, *sorted(docs)) if s in docs]
+    docs = {s: docs[s] for s in dict.fromkeys(ordered)}
+
+    def mine(key: str) -> bool:
+        return key.startswith(f"{source}/") if source != primary else "/" not in key
+
+    clusters = {k: v for k, v in (prior.clusters if prior else {}).items() if not mine(k)}
+    clusters |= {(k if source == primary else f"{source}/{k}"): v for k, v in new.clusters.items()}
+    merged = new.model_copy(
+        update={
+            "sources": list(docs),
+            "source_docs": docs,
+            "doc_count": sum(docs.values()),
+            "clusters": dict(sorted(clusters.items())),
+        }
+    )
+    if prior is not None and any(s != source for s in prior_docs):
+        # other sources hold the dataset too: union what they reported; a lone source simply
+        # replaces its previous report
+        hosts = sorted(set(prior.reporting_hosts) | set(new.reporting_hosts))
+        merged.fields = sorted(set(prior.fields) | set(new.fields))
+        merged.host_os_types = sorted(set(prior.host_os_types) | set(new.host_os_types))
+        merged.reporting_hosts = hosts[:MAX_REPORTING_HOSTS]
+        merged.reporting_host_count = max(
+            len(hosts), new.reporting_host_count, prior.reporting_host_count
+        )
+        merged.community_id_ratio = max(prior.community_id_ratio, new.community_id_ratio)
+        merged.community_id = merged.community_id_ratio >= COMMUNITY_ID_MIN_RATIO
+        merged.module = new.module or prior.module
+    return merged
+
+
+async def run_discovery_sources(
+    sessions: SessionFactory,
+    backends: Mapping[str, SiemBackend],
+    operation: Operation,
+    *,
+    actor: Actor,
+    primary: str,
+) -> dict[str, DiscoverySummary]:
+    """Discovery over every source of the operation scope (primary first), one source at a
+    time: each source is asked on its own, results are merged only in the environment graph."""
+    out: dict[str, DiscoverySummary] = {}
+    for name in operation.scope.source_names(primary):
+        if name in backends:
+            out[name] = await run_discovery(
+                sessions, backends[name], operation, actor=actor, source=name, primary=primary
+            )
+    return out
+
+
+async def _probe_esql(
+    backend: SiemBackend, alias: str, patterns: list[str], window: TimeRange
+) -> tuple[Literal["ok", "blocked", "unknown"], str | None]:
+    """One ES|QL dry-run (``LIMIT 0``, no data fetched) across one remote cluster.
+
+    "blocked" only for the definite licence refusal; every other failure stays "unknown"."""
+    index = next(
+        (
+            split_cluster(p)[1]
+            for p in patterns
+            if p[:1] != "-" and ":" in p and cluster_in_scope(alias, [p])
+        ),
+        None,
+    )
+    if index is None:
+        return "unknown", None
+    request = QueryRequest(
+        language=QueryLanguage.ESQL, text=f"FROM {alias}:{index} | LIMIT 0", time_range=window
+    )
+    try:
+        verdict = await backend.validate(request)
+    except BackendError as exc:
+        error = str(exc)
+    else:
+        if verdict.ok:
+            return "ok", None
+        error = verdict.error or "dry-run refused"
+    if ESQL_CCS_LICENCE_RE.search(error):
+        return "blocked", ESQL_CCS_LICENCE_REASON
+    return "unknown", error[:200]
+
+
 async def run_discovery(
     sessions: SessionFactory,
     backend: SiemBackend,
     operation: Operation,
     *,
     actor: Actor,
+    source: str | None = None,
+    primary: str | None = None,
 ) -> DiscoverySummary:
+    """Discover one source. ``source``/``primary`` default to the single legacy source."""
     scope = operation.scope
     op_scope = str(operation.id)
+    source_name = source or primary or DEFAULT_SOURCE
+    primary_name = primary or source_name
+    is_primary = source_name == primary_name
+    #: value stored in ``source`` props: None for the primary source (stable dedup keys)
+    tag = None if is_primary else source_name
+    patterns = scope.patterns_for(source_name, primary_name)
     window = TimeRange(start=scope.time_from, end=scope.time_to)
     caps = await backend.capabilities()
-    summary = DiscoverySummary()
+    summary = DiscoverySummary(source=source_name)
 
-    report = await backend.discover(scope.index_patterns, window)
-    fields = await backend.field_caps(scope.index_patterns)
+    report = await backend.discover(patterns, window)
+    fields = await backend.field_caps(patterns)
     remotes: list[RemoteClusterInfo] = []
-    if any(":" in p for p in scope.index_patterns):
+    if any(":" in p for p in patterns):
         try:
             remotes = [
-                r
-                for r in await backend.remote_clusters()
-                if cluster_in_scope(r.alias, scope.index_patterns)
+                r for r in await backend.remote_clusters() if cluster_in_scope(r.alias, patterns)
             ]
         except BackendError as exc:
             summary.warnings.append(f"remote clusters not read: {exc}")
@@ -135,6 +260,20 @@ async def run_discovery(
             summary.warnings.append(
                 f"remote cluster {remote.alias} is DISCONNECTED: its data is missing from "
                 "discovery and from every query until it is back"
+            )
+    esql_probe: dict[str, tuple[Literal["ok", "blocked", "unknown"], str | None]] = {}
+    if caps.dry_run and QueryLanguage.ESQL in caps.languages:
+        for remote in remotes:
+            if remote.connected:
+                esql_probe[remote.alias] = await _probe_esql(
+                    backend, remote.alias, patterns, window
+                )
+    for alias, (state, reason) in esql_probe.items():
+        if state == "blocked":
+            summary.esql_blocked_clusters.append(alias)
+            summary.warnings.append(
+                f"remote cluster {alias}: ES|QL is BLOCKED ({reason}); ES|QL queries naming it "
+                "will be rejected"
             )
     for result in report.cluster_results:
         if result.status != "successful" and result.alias not in summary.disconnected_clusters:
@@ -170,13 +309,24 @@ async def run_discovery(
                     connected=r.connected,
                     skip_unavailable=r.skip_unavailable,
                     mode=r.mode,
+                    source=tag,
+                    esql=esql_probe.get(r.alias, ("unknown", None))[0],
+                    esql_reason=esql_probe.get(r.alias, ("unknown", None))[1],
                 )
                 for r in remotes
             ],
         )
         stream_ids = await put(
-            "data_stream", [DataStream(name=s.name, stream_kind=s.kind) for s in report.streams]
+            "data_stream",
+            [DataStream(name=s.name, stream_kind=s.kind, source=tag) for s in report.streams],
         )
+        stream_names = {
+            DataStream(name=s.name, source=tag).dedup_key(): s.name.lower() for s in report.streams
+        }
+        previous = {
+            n.dedup_key: DataSource.model_validate(n.props)
+            for n in await store.nodes(session, graph=Graph.ENV, scope=op_scope, kind="data_source")
+        }
         sources: list[DataSource] = []
         sensors: dict[str, Sensor] = {}
         observed: list[tuple[str, str]] = []  # (data_source key, sensor key)
@@ -190,7 +340,7 @@ async def run_discovery(
                 if family == "endpoint"
                 else []
             )
-            source = DataSource(
+            ds = DataSource(
                 dataset=info.dataset,
                 module=info.module,
                 family=family,
@@ -210,7 +360,8 @@ async def run_discovery(
                 if family == "endpoint"
                 else 0,
             )
-            sources.append(source)
+            ds = _merge_data_source(ds, previous.get(ds.dedup_key()), source_name, primary_name)
+            sources.append(ds)
             if family == "zeek":
                 summary.zeek_datasets.append(info.dataset)
             elif family == "suricata":
@@ -220,18 +371,22 @@ async def run_discovery(
             if family in ("zeek", "suricata"):
                 for cluster, name in sensor_names(info, family):
                     sensor = Sensor(
-                        name=name, sensor_kind=family, community_id=has_cid, cluster=cluster
+                        name=name,
+                        sensor_kind=family,
+                        community_id=has_cid,
+                        cluster=cluster,
+                        source=tag,
                     )
                     prior = sensors.get(sensor.dedup_key())
                     if prior is not None:
                         sensor.community_id = sensor.community_id or prior.community_id
                     sensors[sensor.dedup_key()] = sensor
-                    observed.append((source.dedup_key(), sensor.dedup_key()))
+                    observed.append((ds.dedup_key(), sensor.dedup_key()))
             for index in info.indices:
-                for stream_key in stream_ids:
+                for stream_key, stream_name in stream_names.items():
                     # backing indices look like .ds-<stream>-<date>-<gen>
-                    if _stream_provides(stream_key, index):
-                        provides.append((stream_key, source.dedup_key()))
+                    if _stream_provides(stream_name, index):
+                        provides.append((stream_key, ds.dedup_key()))
 
         source_ids = await put("data_source", sources)
         existing_sensors = {
@@ -248,20 +403,28 @@ async def run_discovery(
             else:
                 merged.append(sensor)
         sensor_ids = await put("sensor", merged)
+        known_fields = {
+            n.dedup_key: EcsField.model_validate(n.props)
+            for n in await store.nodes(session, graph=Graph.ENV, scope=op_scope, kind="ecs_field")
+        }
         await put(
             "ecs_field",
             [
-                EcsField(
-                    name=f.name,
-                    types=list(f.types),
-                    searchable=f.searchable,
-                    aggregatable=f.aggregatable,
+                _merge_field(
+                    EcsField(
+                        name=f.name,
+                        types=list(f.types),
+                        searchable=f.searchable,
+                        aggregatable=f.aggregatable,
+                    ),
+                    known_fields.get(f.name) if not is_primary else None,
                 )
                 for f in fields.values()
             ],
         )
         rule_ids = await put(
-            "existing_rule", [ExistingRule(**r.model_dump(exclude={"query"})) for r in rules]
+            "existing_rule",
+            [ExistingRule(**r.model_dump(exclude={"query"}), source=tag) for r in rules],
         )
         edges: set[tuple[uuid.UUID, uuid.UUID, str]] = set()
         edges.update((source_ids[s], sensor_ids[n], "observed_on") for s, n in observed)
@@ -279,7 +442,9 @@ async def run_discovery(
                 if node_id is None:
                     unknown_techniques.add(tid)
                 else:
-                    edges.add((rule_ids[rule.rule_id], node_id, "covers_technique"))
+                    edges.add(
+                        (rule_ids[source_key(tag, rule.rule_id)], node_id, "covers_technique")
+                    )
                     summary.rule_technique_links += 1
         if unknown_techniques:
             summary.warnings.append(
@@ -299,12 +464,13 @@ async def run_discovery(
                 operation_id=operation.id,
                 actor=str(actor),
                 backend=caps.backend,
+                source=source_name,
                 language="discovery",
                 query_text="discover + field_caps + list_rules",
                 query_hash="discovery",
                 time_from=window.start,
                 time_to=window.end,
-                target=",".join(scope.index_patterns),
+                target=",".join(patterns),
                 hit_count=summary.data_sources,
                 status="ok",
                 classification=operation.classification,

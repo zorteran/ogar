@@ -7,7 +7,7 @@ import importlib
 from typing import Any, cast
 
 from ogar.backends.base import NetworkEvidenceBackend, SiemBackend
-from ogar.config import Settings
+from ogar.config import Settings, SourceConfig
 
 _SIEM_FACTORIES = {
     "elastic": "ogar.backends.elastic:create_backend",
@@ -16,11 +16,11 @@ _SIEM_FACTORIES = {
 }
 
 
-def create_siem_backend(settings: Settings) -> SiemBackend:
-    spec = _SIEM_FACTORIES[settings.siem.backend]
+def create_siem_backend(cfg: SourceConfig) -> SiemBackend:
+    spec = _SIEM_FACTORIES[cfg.siem.backend]
     module_name, _, attr = spec.partition(":")
     factory = getattr(importlib.import_module(module_name), attr)
-    return cast(SiemBackend, factory(settings))
+    return cast(SiemBackend, factory(cfg))
 
 
 _NETWORK_FACTORIES = {
@@ -29,23 +29,25 @@ _NETWORK_FACTORIES = {
 }
 
 
-def create_network_backend(settings: Settings) -> NetworkEvidenceBackend | None:
-    """Network-evidence backend (Arkime), or None when not configured."""
-    name = settings.network.backend
+def create_network_backend(cfg: SourceConfig) -> NetworkEvidenceBackend | None:
+    """Network-evidence backend (Arkime) of one source, or None when not configured."""
+    name = cfg.network.backend
     if name is None:
         return None
     module_name, _, attr = _NETWORK_FACTORIES[name].partition(":")
     factory = getattr(importlib.import_module(module_name), attr)
-    return cast(NetworkEvidenceBackend, factory(settings))
+    return cast(NetworkEvidenceBackend, factory(cfg))
 
 
-def create_arkime_writer(settings: Settings) -> Any:
-    """Write client for Arkime - only the approval-gated actuator may call this."""
+def create_arkime_writer(settings: Settings, source: str | None = None) -> Any:
+    """Write client for the Arkime of ``source`` (None = primary of the default environment) -
+    only the approval-gated actuator may call this."""
     module = importlib.import_module("ogar.backends.arkime.actuator")
-    return module.ArkimeWriter(settings.network.arkime)
+    name = source or settings.primary_source()
+    return module.ArkimeWriter(settings.source(name).network.arkime)
 
 
-def create_kibana_rule_writer(settings: Settings) -> Any:
-    """Kibana rule writer - only the approval-gated actuator may call this."""
+def create_kibana_rule_writer(settings: Settings, source: str | None = None) -> Any:
+    """Kibana rule writer of ``source`` - only the approval-gated actuator may call this."""
     module = importlib.import_module("ogar.backends.elastic.actuator")
-    return module.KibanaRuleWriter(settings)
+    return module.KibanaRuleWriter(settings, source=source)

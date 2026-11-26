@@ -12,6 +12,7 @@ import hashlib
 import json
 import time
 import uuid
+from collections.abc import Mapping
 from datetime import timedelta
 from enum import StrEnum
 from typing import Any
@@ -30,9 +31,10 @@ from ogar.backends.base import (
     RemoteClusterInfo,
     SiemBackend,
 )
+from ogar.config import DEFAULT_SOURCE, ResolvedEnvironment
 from ogar.db.models import QueryLedgerRow
 from ogar.db.session import SessionFactory
-from ogar.domain.models import QueryContext, TimeRange
+from ogar.domain.models import Operation, QueryContext, TimeRange
 from ogar.evidence import store as evidence
 from ogar.evidence.summary import ResultSummary, summarize
 from ogar.guard import esql_inspect, ppl_inspect
@@ -79,6 +81,10 @@ class QueryOutcome(BaseModel):
         return self.status is QueryStatus.OK
 
 
+class SourceError(ValueError):
+    """The operation's environment or the requested source cannot be used on this instance."""
+
+
 class _Rejected(Exception):
     def __init__(self, status: QueryStatus, reason: str) -> None:
         super().__init__(reason)
@@ -102,19 +108,107 @@ def serialize_result(result: QueryResult) -> bytes:
 
 
 class QueryService:
+    """Guard in front of the SIEM backends of one instance: one backend per configured source.
+
+    A query goes to exactly one source; results of two connections are never merged
+    (ADR-013). ``source=None`` means the primary source of the operation's environment.
+    """
+
     def __init__(
         self,
         sessions: SessionFactory,
-        backend: SiemBackend,
+        backends: SiemBackend | Mapping[str, SiemBackend],
         store: evidence.EvidenceStore,
         environment: str = "default",
+        *,
+        environments: Mapping[str, ResolvedEnvironment] | None = None,
     ) -> None:
-        self._environment = environment
         self._sessions = sessions
-        self._backend = backend
+        self._backends: dict[str, SiemBackend] = (
+            dict(backends) if isinstance(backends, Mapping) else {DEFAULT_SOURCE: backends}
+        )
+        names = tuple(self._backends)
+        self._environments: dict[str, ResolvedEnvironment] = (
+            dict(environments)
+            if environments is not None
+            else {
+                environment: ResolvedEnvironment(
+                    environment, names, DEFAULT_SOURCE if DEFAULT_SOURCE in names else names[0]
+                )
+            }
+        )
         self._store = store
-        self._field_cache: dict[tuple[str, ...], tuple[float, dict[str, FieldInfo]]] = {}
-        self._remote_cache: tuple[float, list[RemoteClusterInfo]] | None = None
+        self._field_cache: dict[
+            tuple[str, tuple[str, ...]], tuple[float, dict[str, FieldInfo]]
+        ] = {}
+        self._remote_cache: dict[str, tuple[float, list[RemoteClusterInfo]]] = {}
+
+    # ------------------------------------------------------------------ sources
+
+    @property
+    def environments(self) -> dict[str, ResolvedEnvironment]:
+        return self._environments
+
+    def environment_of(self, operation: Operation) -> ResolvedEnvironment:
+        env = self._environments.get(operation.environment)
+        if env is None:
+            raise SourceError(
+                f"operation belongs to environment {operation.environment!r}, which is not "
+                f"configured on this instance (configured: {', '.join(sorted(self._environments))})"
+            )
+        return env
+
+    def resolve(self, operation: Operation, source: str | None = None) -> str:
+        """Name of the source a call for ``operation`` goes to; raises :class:`SourceError`."""
+        env = self.environment_of(operation)
+        name = source or env.primary
+        if name not in env.sources:
+            raise SourceError(
+                f"source {name!r} is not a member of environment {env.name!r} "
+                f"(members: {', '.join(env.sources)})"
+            )
+        if name not in self._backends:
+            raise SourceError(f"source {name!r} has no backend on this instance")
+        return name
+
+    def sources_for(self, operation: Operation) -> list[str]:
+        """Sources the operation scope covers and this instance can reach, primary first."""
+        env = self.environment_of(operation)
+        covered = operation.scope.source_names(env.primary)
+        return [s for s in covered if s in env.sources and s in self._backends]
+
+    def primary_of(self, operation: Operation) -> str:
+        """Primary source of the operation's environment (the default when unconfigured)."""
+        env = self._environments.get(operation.environment)
+        return env.primary if env is not None else next(iter(self._backends))
+
+    def targets_for(self, operation: Operation, source: str | None = None) -> list[str]:
+        """Scope index patterns of one source (what FROM may name there)."""
+        primary = self.primary_of(operation)
+        name = source or primary
+        patterns = operation.scope.patterns_for(name, primary)
+        if not patterns:
+            raise SourceError(f"the operation scope has no index patterns for source {name!r}")
+        return patterns
+
+    async def source_infos(self, operation: Operation) -> list[dict[str, Any]]:
+        """Name, backend kind and primary flag of the operation's sources (never URLs or keys)."""
+        primary = self.primary_of(operation)
+        try:
+            names = self.sources_for(operation)
+        except SourceError:
+            return []
+        return [
+            {
+                "name": n,
+                "kind": (await self._backends[n].capabilities()).backend,
+                "primary": n == primary,
+            }
+            for n in names
+        ]
+
+    def backend_of(self, source: str) -> SiemBackend:
+        return self._backends[source]
 
     async def run(
         self,
@@ -126,34 +220,45 @@ class QueryService:
         target: str | None = None,
         max_rows: int | None = None,
         analytic: bool = False,
+        source: str | None = None,
     ) -> QueryOutcome:
         """Run one query. ``analytic=True`` raises the row cap for deterministic primitives."""
         scope = ctx.operation.scope
         limits = scope.limits
         window = time_range or TimeRange(start=scope.time_from, end=scope.time_to)
         try:
+            name = self.resolve(ctx.operation, source)
+        except SourceError as exc:
+            return await self._finish(
+                ctx, source, language, text, window, target, QueryStatus.REJECTED_SCOPE, str(exc)
+            )
+        backend = self._backends[name]
+        try:
             request, targets = await self._admit(
-                ctx, language, text, window, target, max_rows, analytic
+                ctx, name, language, text, window, target, max_rows, analytic
             )
         except _Rejected as rej:
             reason = rej.reason
             if rej.status is QueryStatus.ERROR:
-                reason += await self._unreachable_note(self._targets_of(language, text, target))
-            return await self._finish(ctx, language, text, window, target, rej.status, reason)
+                reason += await self._unreachable_note(
+                    name, self._targets_of(language, text, target)
+                )
+            return await self._finish(ctx, name, language, text, window, target, rej.status, reason)
 
         started = time.monotonic()
         try:
-            result = await self._backend.execute(request)
+            result = await backend.execute(request)
         except BackendError as exc:
             took = int((time.monotonic() - started) * 1000)
-            reason = str(exc) + await self._unreachable_note(targets)
+            reason = str(exc) + await self._unreachable_note(name, targets)
             return await self._finish(
-                ctx, language, request.text, window, target, QueryStatus.ERROR, reason, took
+                ctx, name, language, request.text, window, target, QueryStatus.ERROR, reason, took
             )
         took = int((time.monotonic() - started) * 1000)
-        incomplete = await self._incomplete_clusters(result, targets)
+        incomplete = await self._incomplete_clusters(name, result, targets)
         return await self._finish(
             ctx,
+            name,
             language,
             request.text,
             window,
@@ -163,24 +268,29 @@ class QueryService:
             took,
             result=result,
             summary=summarize(result, limits.sample_size),
-            deep_link=self._backend.deep_link(request),
+            deep_link=backend.deep_link(request),
             incomplete=incomplete,
         )
 
     # ------------------------------------------------------------------ cross-cluster state
 
-    async def _remote_state(self) -> list[RemoteClusterInfo]:
+    async def _remote_state(self, source: str) -> list[RemoteClusterInfo]:
         """Remote clusters of the source, cached for REMOTE_CACHE_TTL_S. Never raises: when the
         source cannot say, the answer is "unknown" (empty), not a failed query."""
         now = time.monotonic()
-        if self._remote_cache and now - self._remote_cache[0] < REMOTE_CACHE_TTL_S:
-            return self._remote_cache[1]
+        cached = self._remote_cache.get(source)
+        if cached and now - cached[0] < REMOTE_CACHE_TTL_S:
+            return cached[1]
         try:
-            remotes = await self._backend.remote_clusters()
+            remotes = await self._backends[source].remote_clusters()
         except BackendError:
             return []
-        self._remote_cache = (now, remotes)
+        self._remote_cache[source] = (now, remotes)
         return remotes
+
+    async def remote_clusters(self, source: str) -> list[RemoteClusterInfo]:
+        """Remote clusters one source reports (cached; empty when it cannot say)."""
+        return await self._remote_state(source)
 
     @staticmethod
     def _targets_of(language: QueryLanguage, text: str, target: str | None) -> list[str]:
@@ -194,7 +304,9 @@ class QueryService:
             return []
         return [t.strip() for t in (target or "").split(",") if t.strip()]
 
-    async def _incomplete_clusters(self, result: QueryResult, targets: list[str]) -> list[str]:
+    async def _incomplete_clusters(
+        self, source: str, result: QueryResult, targets: list[str]
+    ) -> list[str]:
         """Clusters that did not answer fully: anything the response reports as not successful,
         plus targeted remotes that the source reports as disconnected but the response does not
         mention at all (cross-cluster search drops them silently)."""
@@ -202,7 +314,7 @@ class QueryService:
             return []
         reported = {c.alias: c.status for c in result.clusters}
         out = {alias for alias, status in reported.items() if status != "successful"}
-        for remote in await self._remote_state():
+        for remote in await self._remote_state(source):
             if (
                 not remote.connected
                 and remote.alias not in reported
@@ -211,13 +323,13 @@ class QueryService:
                 out.add(remote.alias)
         return sorted(out)
 
-    async def _unreachable_note(self, targets: list[str]) -> str:
+    async def _unreachable_note(self, source: str, targets: list[str]) -> str:
         """Suffix naming targeted remote clusters that are disconnected, for error reasons."""
         if not any(":" in t for t in targets):
             return ""
         down = sorted(
             r.alias
-            for r in await self._remote_state()
+            for r in await self._remote_state(source)
             if not r.connected and cluster_in_scope(r.alias, targets)
         )
         return f" [cluster(s) not connected: {', '.join(down)}]" if down else ""
@@ -227,6 +339,7 @@ class QueryService:
     async def _admit(
         self,
         ctx: QueryContext,
+        source: str,
         language: QueryLanguage,
         text: str,
         window: TimeRange,
@@ -236,13 +349,9 @@ class QueryService:
     ) -> tuple[QueryRequest, list[str]]:
         scope = ctx.operation.scope
         limits = scope.limits
-        if ctx.operation.environment != self._environment:
-            raise _Rejected(
-                QueryStatus.REJECTED_SCOPE,
-                f"operation belongs to environment {ctx.operation.environment!r}, this instance "
-                f"is connected to {self._environment!r}",
-            )
-        caps = await self._backend.capabilities()
+        backend = self._backends[source]
+        primary = self.environment_of(ctx.operation).primary
+        caps = await backend.capabilities()
         if language not in caps.languages:
             raise _Rejected(
                 QueryStatus.REJECTED_VALIDATION,
@@ -275,7 +384,7 @@ class QueryService:
             targets = [t.strip() for t in (target or "").split(",") if t.strip()]
 
         try:
-            check_targets(targets, scope)
+            check_targets(targets, scope, source, primary)
             check_time_range(window, scope)
         except ScopeViolation as exc:
             raise _Rejected(QueryStatus.REJECTED_SCOPE, str(exc)) from exc
@@ -302,12 +411,12 @@ class QueryService:
         unknown: list[str] = []
         known: dict[str, FieldInfo] = {}
         if referenced:
-            known = await self._fields([t for t in targets if not t.startswith("-")])
+            known = await self._fields([t for t in targets if not t.startswith("-")], source)
             unknown = sorted(f for f in referenced if f not in known)
         hint = self._suggest(unknown, known) if unknown else ""
         if caps.dry_run:
             try:
-                verdict = await self._backend.validate(request)
+                verdict = await backend.validate(request)
             except BackendError as exc:
                 raise _Rejected(QueryStatus.ERROR, f"dry-run failed: {exc}") from exc
             if not verdict.ok:
@@ -318,13 +427,13 @@ class QueryService:
             raise _Rejected(QueryStatus.REJECTED_VALIDATION, f"unknown fields{hint}")
         return request, targets
 
-    async def _fields(self, targets: list[str]) -> dict[str, FieldInfo]:
-        key = tuple(sorted(targets))
+    async def _fields(self, targets: list[str], source: str) -> dict[str, FieldInfo]:
+        key = (source, tuple(sorted(targets)))
         cached = self._field_cache.get(key)
         if cached and time.monotonic() - cached[0] < FIELD_CACHE_TTL_S:
             return cached[1]
         try:
-            fields = await self._backend.field_caps(list(key))
+            fields = await self._backends[source].field_caps(list(key[1]))
         except BackendError as exc:
             raise _Rejected(QueryStatus.ERROR, f"field_caps failed: {exc}") from exc
         self._field_cache[key] = (time.monotonic(), fields)
@@ -364,6 +473,7 @@ class QueryService:
     async def _finish(
         self,
         ctx: QueryContext,
+        source: str | None,
         language: QueryLanguage,
         text: str,
         window: TimeRange,
@@ -377,7 +487,11 @@ class QueryService:
         deep_link: str | None = None,
         incomplete: list[str] | None = None,
     ) -> QueryOutcome:
-        caps = await self._backend.capabilities()
+        backend_kind = (
+            (await self._backends[source].capabilities()).backend
+            if source in self._backends
+            else "none"
+        )
         ledger_id = uuid.uuid4()
         classification = ctx.operation.classification
         async with self._sessions() as session, session.begin():
@@ -397,7 +511,8 @@ class QueryService:
                     mission_id=ctx.mission_id,
                     intent_id=ctx.intent_id,
                     actor=str(ctx.actor),
-                    backend=caps.backend,
+                    backend=backend_kind,
+                    source=source,
                     language=language.value,
                     query_text=text,
                     query_hash=query_hash(language, text),
@@ -440,14 +555,31 @@ class QueryService:
         payload = json.loads(self._store.get(evidence_ref))
         return [c["name"] for c in payload["columns"]], payload["rows"]
 
-    async def known_fields(self, targets: list[str]) -> dict[str, FieldInfo]:
-        return await self._fields(targets)
+    async def known_fields(
+        self, targets: list[str], source: str | None = None
+    ) -> dict[str, FieldInfo]:
+        """Field caps of ``targets`` on a source (None = the primary of the default
+        environment). Unlike ``run`` this is not scope-checked: callers pass scope patterns."""
+        name = source or self._default_primary()
+        if name not in self._backends:
+            raise SourceError(f"source {name!r} has no backend on this instance")
+        return await self._fields(targets, name)
 
-    async def backend_capabilities(self) -> Capabilities:
-        return await self._backend.capabilities()
+    async def fields_for(
+        self, operation: Operation, source: str | None = None
+    ) -> dict[str, FieldInfo]:
+        """Field caps of the operation's scope on one source (None = the primary source)."""
+        name = source or self.primary_of(operation)
+        return await self.known_fields(self.targets_for(operation, name), name)
 
-    def deep_link_for(self, request: QueryRequest) -> str | None:
-        return self._backend.deep_link(request)
+    def _default_primary(self) -> str:
+        return next(iter(self._environments.values())).primary
+
+    async def backend_capabilities(self, source: str | None = None) -> Capabilities:
+        return await self._backends[source or self._default_primary()].capabilities()
+
+    def deep_link_for(self, request: QueryRequest, source: str | None = None) -> str | None:
+        return self._backends[source or self._default_primary()].deep_link(request)
 
     @property
     def store(self) -> evidence.EvidenceStore:

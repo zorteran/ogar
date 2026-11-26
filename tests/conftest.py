@@ -163,3 +163,107 @@ async def deps(sessions: SessionFactory, operation: Operation, tmp_path: Path) -
         hunt=HuntService(sessions),
         query=QueryService(sessions, backend, FilesystemEvidenceStore(tmp_path / "ev")),
     )
+
+
+# ------------------------------------------------------------------ two sources (ADR-013)
+
+
+def two_source_backends() -> dict[str, MemorySiemBackend]:
+    """``central`` (Zeek connections + endpoint + a private index) and ``sonda`` (the SAME
+    dataset zeek.connection with different data, plus zeek.dns that only it holds)."""
+    from tests.helpers import beacon_docs
+
+    central = sample_indices()
+    central["logs-zeek.connection-default"] += beacon_docs()
+    sonda_conn = [
+        {
+            "@timestamp": ts(i),
+            "event.dataset": "zeek.connection",
+            "event.module": "zeek",
+            "observer.name": "sonda07",
+            "source.ip": "10.7.0.9",
+            "destination.ip": "198.51.100.50",
+            "destination.port": 8443,
+            "network.community_id": f"1:s{i}",
+        }
+        for i in range(12)
+    ]
+    sonda_dns = [
+        {
+            "@timestamp": ts(i),
+            "event.dataset": "zeek.dns",
+            "event.module": "zeek",
+            "observer.name": "sonda07",
+            "source.ip": "10.7.0.9",
+            "dns.question.name": f"h{i}.example.test",
+        }
+        for i in range(5)
+    ]
+    return {
+        "central": MemorySiemBackend(central),
+        "sonda": MemorySiemBackend(
+            {
+                "filebeat-sonda-conn": sonda_conn,
+                "filebeat-sonda-dns": sonda_dns,
+                "private-sonda": [{"@timestamp": ts(0), "secret": 1}],
+            }
+        ),
+    }
+
+
+def two_source_environments() -> dict[str, Any]:
+    from ogar.config import ResolvedEnvironment
+
+    return {
+        "prod": ResolvedEnvironment("prod", ("central", "sonda"), "central"),
+        "lab": ResolvedEnvironment("lab", ("sonda",), "sonda"),
+    }
+
+
+async def add_operation(
+    sessions: SessionFactory,
+    name: str,
+    *,
+    environment: str = "prod",
+    scope: dict[str, Any] | Scope | None = None,
+) -> Operation:
+    """Store an operation. ``scope`` may be a raw JSON dict, i.e. exactly what the database
+    holds - an old row has only ``index_patterns``."""
+    if scope is None:
+        scope = make_scope(sources={"sonda": ["filebeat-*"]})
+    raw = scope.model_dump(mode="json") if isinstance(scope, Scope) else scope
+    op = Operation(
+        id=uuid.uuid4(),
+        name=name,
+        classification="JAWNE",
+        environment=environment,
+        scope=Scope.model_validate(raw),
+    )
+    async with sessions() as session, session.begin():
+        session.add(
+            OperationRow(
+                id=op.id,
+                name=name,
+                phase=op.phase.value,
+                classification="JAWNE",
+                environment=environment,
+                scope=raw,
+            )
+        )
+    return op
+
+
+@pytest.fixture
+def source_backends() -> dict[str, MemorySiemBackend]:
+    return two_source_backends()
+
+
+@pytest.fixture
+def multi_service(
+    sessions: SessionFactory,
+    source_backends: dict[str, MemorySiemBackend],
+    evidence_store: FilesystemEvidenceStore,
+) -> QueryService:
+    return QueryService(
+        sessions, source_backends, evidence_store, "prod", environments=two_source_environments()
+    )
