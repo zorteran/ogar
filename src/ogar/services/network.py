@@ -64,6 +64,7 @@ class NetOutcome(BaseModel):
     reason: str | None = None
     sessions: list[NetSession] = Field(default_factory=list)
     unique: list[UniqueValue] = Field(default_factory=list)
+    hunts: list[dict[str, Any]] = Field(default_factory=list)
     payload: bytes | None = None
     evidence_ref: str | None = None
     deep_link: str | None = None
@@ -172,6 +173,31 @@ class NetworkService:
             return expression
         clause = " || ".join(f"node == {n}" for n in nodes)
         return f"({expression}) && ({clause})" if expression.strip() else clause
+
+    def scoped(self, ctx: QueryContext, expression: str) -> str:
+        """Expression restricted to the operation's sensors (for jobs run by the actuator)."""
+        return self._scoped(ctx, expression)
+
+    async def hunt_status(self, ctx: QueryContext, hunt_id: str | None = None) -> NetOutcome:
+        """Read the state of Arkime packet-search jobs (one, or all); ledgered like a query."""
+        text = f"hunt status: {hunt_id or 'all'}"
+        getter = getattr(self._backend, "hunts", None)
+        if getter is None:
+            reason = "this network backend has no packet-search jobs"
+            ledger_id, _ = await self._finish(ctx, text, None, QueryStatus.ERROR, reason)
+            return NetOutcome(status=QueryStatus.ERROR, ledger_id=ledger_id, reason=reason)
+        try:
+            hunts: list[dict[str, Any]] = await getter()
+        except BackendError as exc:
+            ledger_id, _ = await self._finish(ctx, text, None, QueryStatus.ERROR, str(exc))
+            return NetOutcome(status=QueryStatus.ERROR, ledger_id=ledger_id, reason=str(exc))
+        if hunt_id:
+            hunts = [h for h in hunts if h.get("id") == hunt_id]
+        blob = json.dumps(hunts, sort_keys=True, default=str).encode()
+        ledger_id, ref = await self._finish(
+            ctx, text, None, QueryStatus.OK, None, blob=blob, hits=len(hunts)
+        )
+        return NetOutcome(status=QueryStatus.OK, ledger_id=ledger_id, hunts=hunts, evidence_ref=ref)
 
     async def _finish(
         self,

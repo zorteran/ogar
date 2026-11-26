@@ -15,6 +15,7 @@ from urllib.parse import quote
 
 import httpx
 
+from ogar.backends.http import tls_verify, warn_if_unverified
 from ogar.backends.registry import create_kibana_rule_writer
 from ogar.config import Settings
 from ogar.domain.models import Operation
@@ -96,10 +97,12 @@ def _gitlab(
     cfg = settings.detection.gitlab
     if not cfg.url or not cfg.project or cfg.token is None:
         raise ValueError("detection.gitlab url, project and token are required")
+    verify = tls_verify(cfg.ca_path, cfg.verify_tls)
+    warn_if_unverified(cfg.url, verify)
     client = httpx.AsyncClient(
         base_url=f"{cfg.url.rstrip('/')}/api/v4",
         headers={"PRIVATE-TOKEN": cfg.token.get_secret_value()},
-        verify=str(cfg.ca_path) if cfg.ca_path else cfg.verify_tls,
+        verify=verify,
         transport=transport,
         trust_env=False,
         timeout=60,

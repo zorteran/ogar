@@ -35,6 +35,7 @@ api:
 
 llm:                            # OpenAI-compatible endpoint inside your network (LiteLLM/vLLM)
   base_url: http://127.0.0.1:4000/v1
+  # ca_path: /etc/ogar/ca.pem     # https endpoint signed by your own CA
   default_model: ogar-worker
   models:
     intake: ogar-planner

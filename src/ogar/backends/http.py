@@ -8,13 +8,36 @@ read-only role on the cluster itself.
 
 from __future__ import annotations
 
+import logging
 import re
+import ssl
+from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
 import httpx
 
 from ogar.backends.base import BackendError, WriteBlockedError
+
+log = logging.getLogger(__name__)
+
+
+def tls_verify(ca_path: Path | None, verify_tls: bool) -> bool | ssl.SSLContext:
+    """httpx ``verify=`` value: a context trusting only ``ca_path`` when set, else the flag."""
+    if ca_path is not None:
+        return ssl.create_default_context(cafile=str(ca_path))
+    return verify_tls
+
+
+def warn_if_unverified(base_url: str, verify: bool | ssl.SSLContext) -> None:
+    """One loud line when TLS certificate verification is switched off for a client."""
+    if verify is False and base_url.lower().startswith("https://"):
+        log.warning(
+            "TLS certificate verification is DISABLED for %s (verify_tls=false); "
+            "set ca_path to your CA instead",
+            base_url,
+        )
+
 
 # An index expression as one path segment: no slash, no leading underscore (API namespaces).
 _T = r"(?!_)[A-Za-z0-9_.\-*:,]+"
@@ -57,7 +80,7 @@ class ReadOnlyHttp:
         allowlist: tuple[tuple[str, re.Pattern[str]], ...],
         *,
         api_key: str | None = None,
-        verify: bool | str = True,
+        verify: bool | ssl.SSLContext = True,
         extra_headers: dict[str, str] | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
@@ -65,6 +88,7 @@ class ReadOnlyHttp:
         if api_key:
             headers["Authorization"] = f"ApiKey {api_key}"
         self._allowlist = allowlist
+        warn_if_unverified(base_url, verify)
         self._client = httpx.AsyncClient(
             base_url=base_url.rstrip("/"),
             headers=headers,

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import signal
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -15,7 +16,7 @@ from typing import Annotated, Any
 import typer
 from sqlalchemy import select
 
-from ogar.actuator.arkime import TAG_SESSIONS
+from ogar.actuator.arkime import PACKET_HUNT, TAG_SESSIONS
 from ogar.actuator.service import ActionError
 from ogar.agents import mainagent, roles
 from ogar.agents.deps import Deps
@@ -593,6 +594,89 @@ def action_tag_sessions(
             except ActionError as exc:
                 raise _fail(str(exc)) from exc
             typer.echo(f"requested {row.id} (pending approval): {row.summary}")
+
+    _run(go)
+
+
+@action_app.command("packet-hunt")
+def action_packet_hunt(
+    operation: OperationOpt,
+    search: Annotated[str, typer.Option("--search", help="ASCII string to find in the packets")],
+    expression: Annotated[str, typer.Option("--expression", "-e", help="Arkime session query")],
+    time_from: Annotated[str | None, typer.Option("--from")] = None,
+    time_to: Annotated[str | None, typer.Option("--to")] = None,
+    mission: Annotated[str | None, typer.Option("--mission", help="Mission id")] = None,
+    name: Annotated[str | None, typer.Option("--name")] = None,
+    config: ConfigOpt = None,
+) -> None:
+    """Request an Arkime packet search (Hunt) over the sessions a query selects.
+
+    The query first runs through the network guard (scope, fields, ledger); the job itself is
+    created in Arkime only after a human approves the action.
+    """
+    settings = load_settings(config)
+
+    async def go() -> None:
+        async with runtime(settings) as deps:
+            async with deps.sessions() as session:
+                op = await operations.get_operation(session, operation)
+            if deps.net is None or deps.actuator is None:
+                raise _fail("no network backend configured")
+            window = TimeRange(
+                start=_parse_ts(time_from) if time_from else op.scope.time_from,
+                end=_parse_ts(time_to) if time_to else op.scope.time_to,
+            )
+            mission_id = uuid.UUID(mission) if mission else None
+            ctx = QueryContext(operation=op, actor=_actor(), mission_id=mission_id)
+            found = await deps.net.sessions(ctx, expression, time_range=window, limit=200)
+            if not found.ok:
+                raise _fail(f"{found.status.value}: {found.reason}")
+            if not found.sessions:
+                raise _fail("the query matches no sessions; nothing to hunt in")
+            try:
+                row = await deps.actuator.request(
+                    op,
+                    kind=PACKET_HUNT,
+                    summary=f"Packet search {search!r} in {len(found.sessions)} session(s)",
+                    params={
+                        "name": name or f"ogar {datetime.now(UTC):%Y%m%d-%H%M%S}",
+                        "expression": deps.net.scoped(ctx, expression),
+                        "search": search,
+                        "time_from": window.start.isoformat(),
+                        "time_to": window.end.isoformat(),
+                        "total": len(found.sessions),
+                    },
+                    actor=_actor(),
+                    mission_id=mission_id,
+                )
+            except ActionError as exc:
+                raise _fail(str(exc)) from exc
+            typer.echo(f"requested {row.id} (pending approval): {row.summary}")
+
+    _run(go)
+
+
+@action_app.command("hunt-status")
+def action_hunt_status(
+    operation: OperationOpt,
+    hunt_id: Annotated[str | None, typer.Option("--id", help="Arkime hunt id")] = None,
+    config: ConfigOpt = None,
+) -> None:
+    """Status and match counts of Arkime packet-search jobs (read only, ledgered)."""
+    settings = load_settings(config)
+
+    async def go() -> None:
+        async with runtime(settings) as deps:
+            async with deps.sessions() as session:
+                op = await operations.get_operation(session, operation)
+            if deps.net is None:
+                raise _fail("no network backend configured")
+            outcome = await deps.net.hunt_status(
+                QueryContext(operation=op, actor=_actor()), hunt_id
+            )
+            if not outcome.ok:
+                raise _fail(f"{outcome.status.value}: {outcome.reason}")
+            _echo_json(outcome.hunts)
 
     _run(go)
 
@@ -1531,10 +1615,17 @@ def schedule_add(
 
 @schedule_app.command("run-due")
 def schedule_run_due(config: ConfigOpt = None) -> None:
-    """Run every schedule that is due (call from cron / a systemd timer)."""
+    """Run every schedule that is due (call from cron / a systemd timer).
+
+    Safe to overlap: a schedule is claimed before it runs. SIGTERM stops after releasing the
+    claim, so the next call picks the slot up again.
+    """
     settings = load_settings(config)
 
     async def go() -> None:
+        task = asyncio.current_task()
+        assert task is not None
+        asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, task.cancel)
         async with runtime(settings) as deps:
             due = await recurring.due_schedules(deps)
             typer.echo(f"{len(due)} schedule(s) due")
@@ -1545,12 +1636,26 @@ def schedule_run_due(config: ConfigOpt = None) -> None:
                 if window is None:
                     typer.echo(f"  {schedule.id}: outside the operation window, skipped")
                     continue
-                new = await recurring.clone_for_window(
-                    deps, op, schedule.mission_id, window, actor=recurring.SCHEDULER
-                )
-                await run_mission(deps, op, new.id)
-                await build_report(deps, op, new.id)
-                await memory_store.remember_mission(deps, new.id)
+                previous_run = schedule.last_run_at
+                if not await recurring.claim_schedule(deps, schedule):
+                    typer.echo(f"  {schedule.id}: already being run elsewhere, skipped")
+                    continue
+                try:
+                    new = await recurring.clone_for_window(
+                        deps, op, schedule.mission_id, window, actor=recurring.SCHEDULER
+                    )
+                    await run_mission(deps, op, new.id)
+                    await build_report(deps, op, new.id)
+                    await memory_store.remember_mission(deps, new.id)
+                except asyncio.CancelledError:
+                    await asyncio.shield(
+                        recurring.release_schedule(deps, schedule, previous_run, reason="sigterm")
+                    )
+                    typer.echo(f"  {schedule.id}: interrupted by SIGTERM, slot released")
+                    raise
+                except Exception:
+                    await recurring.release_schedule(deps, schedule, previous_run, reason="error")
+                    raise
                 previous = schedule.last_mission_id or schedule.mission_id
                 diff = await recurring.diff_missions(deps, previous, new.id)
                 await recurring.mark_run(deps, schedule.id, new.id)
@@ -1564,7 +1669,10 @@ def schedule_run_due(config: ConfigOpt = None) -> None:
                         actor=recurring.SCHEDULER, source="schedule",
                     )  # fmt: skip
 
-    _run(go)
+    try:
+        _run(go)
+    except asyncio.CancelledError:
+        raise typer.Exit(code=143) from None
 
 
 @memory_app.command("remember")

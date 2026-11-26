@@ -64,6 +64,9 @@ class LlmConfig(BaseModel):
 
     base_url: str = "http://127.0.0.1:4000/v1"
     api_key: SecretStr | None = None
+    #: TLS to the model endpoint: trust only this CA when set; never disable in production
+    verify_tls: bool = True
+    ca_path: Path | None = None
     #: model alias per agent role; unknown roles fall back to ``default_model``
     models: dict[str, str] = Field(
         default_factory=lambda: {

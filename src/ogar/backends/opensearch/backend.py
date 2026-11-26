@@ -30,7 +30,7 @@ from ogar.backends.base import (
     flatten_source_paths,
     select_dataset_fields,
 )
-from ogar.backends.http import ReadOnlyHttp, error_reason
+from ogar.backends.http import ReadOnlyHttp, error_reason, tls_verify
 from ogar.config import ElasticConfig
 from ogar.domain.models import TimeRange
 from ogar.guard import ppl_inspect
@@ -58,7 +58,7 @@ class OpenSearchBackend:
         self._http = ReadOnlyHttp(
             config.url,
             ALLOWLIST,
-            verify=str(config.ca_path) if config.ca_path else config.verify_tls,
+            verify=tls_verify(config.ca_path, config.verify_tls),
             extra_headers=headers,
             transport=transport,
         )

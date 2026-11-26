@@ -12,6 +12,7 @@ from typing import Any
 import httpx
 
 from ogar.backends.base import BackendError, WriteBlockedError
+from ogar.backends.http import tls_verify, warn_if_unverified
 from ogar.config import Settings
 
 _CREATE = re.compile(r"/s/([a-z0-9_\-]+)/api/detection_engine/rules")
@@ -24,10 +25,12 @@ class KibanaRuleWriter:
         if not cfg.kibana_url or key is None:
             raise BackendError("kibana_url and detection.kibana_write_api_key are required")
         self._spaces = set(settings.detection.kibana_spaces_allowlist)
+        verify = tls_verify(cfg.ca_path, cfg.verify_tls)
+        warn_if_unverified(cfg.kibana_url, verify)
         self._client = httpx.AsyncClient(
             base_url=cfg.kibana_url.rstrip("/"),
             headers={"Authorization": f"ApiKey {key.get_secret_value()}", "kbn-xsrf": "ogar"},
-            verify=str(cfg.ca_path) if cfg.ca_path else cfg.verify_tls,
+            verify=verify,
             transport=transport,
             trust_env=False,
             timeout=60,

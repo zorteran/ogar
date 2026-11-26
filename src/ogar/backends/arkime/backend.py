@@ -26,6 +26,12 @@ BASE_FIELDS = (
 )  # fmt: skip
 
 
+_HUNT_KEYS = (
+    "id", "name", "status", "search", "searchType", "type", "userId", "created",
+    "totalSessions", "searchedSessions", "matchedSessions", "errors",
+)  # fmt: skip
+
+
 def _flatten(obj: dict[str, Any], prefix: str = "") -> dict[str, Any]:
     out: dict[str, Any] = {}
     for key, value in obj.items():
@@ -154,6 +160,15 @@ class ArkimeBackend:
                 f"arkime: PCAP of {len(response.content)} bytes exceeds the limit of {limit}"
             )
         return response.content
+
+    async def hunts(self) -> list[dict[str, Any]]:
+        """Packet-search jobs on the viewer, with status and match counts (read only)."""
+        data = (await self._http.request("GET", "/api/hunts", params={"length": 100})).json()
+        if not isinstance(data, dict) or data.get("success") is False:
+            raise BackendError(f"arkime: {data.get('text') if isinstance(data, dict) else data}")
+        return [
+            {k: h.get(k) for k in _HUNT_KEYS} for h in data.get("data", []) if isinstance(h, dict)
+        ]
 
     def deep_link(self, expression: str, time_range: TimeRange) -> str | None:
         query = urlencode(_time(time_range) | {"expression": expression})

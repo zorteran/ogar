@@ -111,9 +111,24 @@ class Viewer:
                     "junk": "not a field",
                 },
             )
+        if path == "/api/hunt":
+            if not request.headers.get("x-arkime-cookie", "").startswith("{"):
+                return httpx.Response(500, json={"success": False, "text": "Missing token"})
+            return httpx.Response(200, json={"success": True, "hunt": {"id": "h1"}})
+        if path == "/api/hunts":
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"id": "h1", "name": "n", "status": "finished", "matchedSessions": 2},
+                        {"id": "h2", "status": "queued", "secret": "x"},
+                    ]
+                },
+            )
         if path == "/api/sessions":
             return httpx.Response(
                 200,
+                headers={"set-cookie": "ARKIME-COOKIE=%7B%22iv%22%3A%221%22%7D; Path=/"},
                 json={
                     "data": [
                         {
@@ -177,6 +192,24 @@ async def test_arkime_backend_discovers_fields_and_shapes_requests() -> None:
     link = backend.deep_link("communityId == x", WINDOW)
     assert link is not None and link.startswith("https://arkime.test:8005/sessions?startTime=")
     assert {r.method for r in viewer.requests} == {"GET"}
+
+
+async def test_arkime_hunt_sends_viewer_token_and_status_is_readable() -> None:
+    viewer = Viewer()
+    cfg = ArkimeConfig(url="https://arkime.test:8005", auth="none")
+    writer = ArkimeWriter(cfg, transport=httpx.MockTransport(viewer))
+    result = await writer.create_hunt(
+        name="n", expression="ip.dst == 1.2.3.4", search="x", time_range=WINDOW, total=3
+    )
+    assert result["hunt"]["id"] == "h1"
+    post = viewer.requests[-1]
+    assert post.headers["x-arkime-cookie"] == '{"iv":"1"}'  # decoded, as the UI sends it
+    assert {r.method for r in viewer.requests} == {"GET", "POST"}
+    with pytest.raises(WriteBlockedError):
+        await writer._http.request("POST", "/api/hunt/h1/removefromsessions")
+    hunts = await _arkime(viewer).hunts()
+    assert [h["id"] for h in hunts] == ["h1", "h2"] and "secret" not in hunts[1]
+    assert hunts[0]["matchedSessions"] == 2
 
 
 async def test_arkime_writer_only_knows_tags_and_hunts() -> None:
@@ -259,6 +292,23 @@ async def test_scope_sensors_restrict_arkime_nodes(
     assert net._scoped(QueryContext(operation=scoped, actor=ANALYST), "ip.dst == 1.2.3.4") == (
         "(ip.dst == 1.2.3.4) && (node == arkime02)"
     )
+
+
+async def test_hunt_status_is_ledgered_and_filtered(
+    net: NetworkService, ctx: QueryContext, sessions: SessionFactory
+) -> None:
+    unsupported = await net.hunt_status(ctx)
+    assert unsupported.status is QueryStatus.ERROR  # memory backend has no packet-search jobs
+
+    async def hunts() -> list[dict[str, Any]]:
+        return [{"id": "h1", "matchedSessions": 2}, {"id": "h2"}]
+
+    net.backend.hunts = hunts  # type: ignore[attr-defined]
+    one = await net.hunt_status(ctx, "h1")
+    assert one.ok and one.hunts == [{"id": "h1", "matchedSessions": 2}] and one.evidence_ref
+    async with sessions() as session:
+        rows = (await session.execute(select(QueryLedgerRow))).scalars().all()
+    assert [r.query_text for r in rows] == ["hunt status: all", "hunt status: h1"]
 
 
 # ------------------------------------------------------------------ pivot: network <-> host

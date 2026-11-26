@@ -32,6 +32,7 @@ from ogar.backends.elastic.client import (
     ReadOnlyHttp,
     error_reason,
 )
+from ogar.backends.http import tls_verify
 from ogar.config import ElasticConfig
 from ogar.domain.models import TimeRange
 
@@ -70,7 +71,7 @@ class ElasticBackend:
         kibana_transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self._cfg = config
-        verify: bool | str = str(config.ca_path) if config.ca_path else config.verify_tls
+        verify = tls_verify(config.ca_path, config.verify_tls)
         api_key = config.api_key.get_secret_value() if config.api_key else None
         self._es = ReadOnlyHttp(
             config.url, ES_ALLOWLIST, api_key=api_key, verify=verify, transport=es_transport

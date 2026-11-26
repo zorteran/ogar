@@ -96,6 +96,8 @@ services:
       ARKIME__passwordSecret: ogar-lab-arkime
       ARKIME__pcapDir: /lab-data/arkime-pcap
       ARKIME__viewHost: 0.0.0.0
+      # the viewer that runs periodic queries is also the one that executes packet-search (Hunt) jobs
+      ARKIME__cronQueries: "true"
     volumes: &arkime_volumes
       - ./lab/pcap:/pcap:ro
       - ./lab/data:/lab-data

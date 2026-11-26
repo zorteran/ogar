@@ -6,9 +6,10 @@ import uuid
 from datetime import UTC, datetime, timedelta
 
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from ogar.agents.deps import Deps
+from ogar.audit import log as audit
 from ogar.db.models import HuntScheduleRow, MissionRow, as_utc
 from ogar.domain.models import Actor, Operation, TimeRange
 from ogar.graphs.kinds import Traffic
@@ -127,6 +128,19 @@ async def add_schedule(
             created_by=str(actor),
         )
         session.add(row)
+        audit.record(
+            session,
+            actor=actor,
+            action="schedule.created",
+            outcome="ok",
+            object_ref=f"hunt_schedule:{row.id}",
+            operation_id=operation.id,
+            detail={
+                "mission": str(mission_id),
+                "interval_hours": interval_hours,
+                "window_hours": window_hours,
+            },
+        )
     return row
 
 
@@ -158,11 +172,73 @@ def schedule_window(
     return TimeRange(start=start, end=end) if start < end else None
 
 
+async def claim_schedule(
+    deps: Deps, schedule: HuntScheduleRow, now: datetime | None = None
+) -> bool:
+    """Take the due slot before running it: compare-and-swap on ``last_run_at``.
+
+    Two overlapping ``run-due`` calls (cron overlapping a long run, two replicas) both see the
+    schedule as due; only the one whose swap succeeds may run it. The previous value is kept
+    in ``schedule.last_run_at`` of the caller's object so :func:`release_schedule` can restore it.
+    """
+    seen = schedule.last_run_at
+    swap = update(HuntScheduleRow).where(
+        HuntScheduleRow.id == schedule.id, HuntScheduleRow.enabled.is_(True)
+    )
+    swap = swap.where(
+        HuntScheduleRow.last_run_at.is_(None)
+        if seen is None
+        else HuntScheduleRow.last_run_at == seen
+    )
+    async with deps.sessions() as session, session.begin():
+        result = await session.execute(swap.values(last_run_at=now or datetime.now(UTC)))
+        claimed = bool(result.rowcount)  # type: ignore[attr-defined]
+        audit.record(
+            session,
+            actor=SCHEDULER,
+            action="schedule.fired" if claimed else "schedule.skipped",
+            outcome="claimed" if claimed else "already_claimed",
+            object_ref=f"hunt_schedule:{schedule.id}",
+            operation_id=schedule.operation_id,
+        )
+    return claimed
+
+
+async def release_schedule(
+    deps: Deps, schedule: HuntScheduleRow, previous: datetime | None, *, reason: str
+) -> None:
+    """Give the slot back after a failed or interrupted run, so the next call retries it."""
+    async with deps.sessions() as session, session.begin():
+        await session.execute(
+            update(HuntScheduleRow)
+            .where(HuntScheduleRow.id == schedule.id)
+            .values(last_run_at=previous)
+        )
+        audit.record(
+            session,
+            actor=SCHEDULER,
+            action="schedule.released",
+            outcome=reason,
+            object_ref=f"hunt_schedule:{schedule.id}",
+            operation_id=schedule.operation_id,
+        )
+
+
 async def mark_run(
     deps: Deps, schedule_id: uuid.UUID, mission_id: uuid.UUID, now: datetime | None = None
 ) -> None:
     async with deps.sessions() as session, session.begin():
         row = await session.get(HuntScheduleRow, schedule_id)
         assert row is not None
-        row.last_run_at = now or datetime.now(UTC)
+        if now is not None:
+            row.last_run_at = now
         row.last_mission_id = mission_id
+        audit.record(
+            session,
+            actor=SCHEDULER,
+            action="schedule.completed",
+            outcome="ok",
+            object_ref=f"hunt_schedule:{schedule_id}",
+            operation_id=row.operation_id,
+            detail={"mission": str(mission_id)},
+        )

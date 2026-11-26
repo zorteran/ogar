@@ -11,6 +11,7 @@ from typing import Any
 
 import httpx
 import pytest
+from sqlalchemy import select
 
 from ogar.agents import roles
 from ogar.agents.deps import Deps
@@ -19,6 +20,7 @@ from ogar.api.app import app
 from ogar.backends.base import QueryLanguage, QueryRequest, WriteBlockedError
 from ogar.backends.opensearch import OpenSearchBackend
 from ogar.config import ElasticConfig
+from ogar.db.models import AuditLogRow
 from ogar.domain.models import Operation, QueryContext, TimeRange
 from ogar.export.docx import markdown_to_docx
 from ogar.guard import ppl_inspect
@@ -222,6 +224,25 @@ async def test_rerun_on_a_new_window_and_diff(deps: Deps, operation: Operation) 
     await recurring.mark_run(deps, schedule.id, again.id, now)
     assert await recurring.due_schedules(deps, now + timedelta(hours=23)) == []
     assert len(await recurring.due_schedules(deps, now + timedelta(hours=25))) == 1
+
+    # overlapping run-due calls: only one may take the slot; a released slot is due again
+    (due,) = await recurring.due_schedules(deps, now + timedelta(hours=25))
+    previous = due.last_run_at
+    assert await recurring.claim_schedule(deps, due, now + timedelta(hours=25))
+    assert not await recurring.claim_schedule(deps, due, now + timedelta(hours=25))
+    assert await recurring.due_schedules(deps, now + timedelta(hours=26)) == []
+    await recurring.release_schedule(deps, due, previous, reason="sigterm")
+    assert len(await recurring.due_schedules(deps, now + timedelta(hours=25))) == 1
+    async with deps.sessions() as session:
+        actions = [
+            a.action
+            for a in (await session.execute(select(AuditLogRow).order_by(AuditLogRow.id))).scalars()
+            if a.action.startswith("schedule.")
+        ]
+    assert actions == [
+        "schedule.created", "schedule.completed", "schedule.fired", "schedule.skipped",
+        "schedule.released",
+    ]  # fmt: skip
 
 
 # ------------------------------------------------------------------ hunt memory

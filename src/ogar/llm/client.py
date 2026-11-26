@@ -8,13 +8,21 @@ from __future__ import annotations
 
 import asyncio
 import json
+import ssl
 from collections.abc import Callable
 from typing import Any, Protocol
 
 import httpx
 from pydantic import BaseModel, Field
 
+from ogar.backends.http import tls_verify, warn_if_unverified
 from ogar.config import LlmConfig
+
+
+def _verify(config: LlmConfig) -> bool | ssl.SSLContext:
+    verify = tls_verify(config.ca_path, config.verify_tls)
+    warn_if_unverified(config.base_url, verify)
+    return verify
 
 
 class LLMError(Exception):
@@ -61,6 +69,7 @@ class OpenAIChatClient:
             timeout=config.timeout_s,
             transport=transport,
             trust_env=False,
+            verify=_verify(config),
         )
 
     async def chat(
@@ -179,6 +188,7 @@ async def embed_texts(
             timeout=120,
             trust_env=False,
             transport=transport,
+            verify=_verify(config),
         ) as client:
             response = await client.post(
                 "/embeddings", json={"model": config.embedding_model, "input": texts}

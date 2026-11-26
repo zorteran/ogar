@@ -91,10 +91,13 @@ class ArkimeHttp:
         *,
         params: dict[str, Any] | None = None,
         json: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
     ) -> httpx.Response:
         check_request(method, path, self._allowlist)
         try:
-            response = await self._client.request(method, path, params=params, json=json)
+            response = await self._client.request(
+                method, path, params=params, json=json, headers=headers
+            )
         except httpx.HTTPError as exc:
             raise BackendError(f"arkime: {type(exc).__name__}: {exc}") from exc
         if response.status_code >= 400:
