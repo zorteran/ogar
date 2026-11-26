@@ -60,7 +60,7 @@ stage2() {
   step "Stage 2: mission from a Suricata alert -> Arkime session, PCAP, process"
   ogar mission from-alert -o "$OP"
   ogar mission from-alert -o "$OP" -s "OGAR LAB beacon check-in URI" --out "$STATE/alert-mission.md"
-  grep -n "Arkime\](" "$STATE/alert-mission.md" | head -3
+  grep -n "Arkime\](" "$STATE/alert-mission.md" | sed -n '1,3p'
   M="$(last_mission 'Alert:%')"; echo "$M" > "$STATE/alert_mission"
   approve_all "$(ogar action tag-sessions -o "$OP" --mission "$M")"
 }
@@ -87,8 +87,8 @@ stage4() {
   keys
   step "Stage 4: CTI report (PDF) -> TTPs, Navigator layers, proposed missions, IOC sweep"
   ogar cti extract lab/cti/lab-cti-2026-01.pdf -o "$OP"
-  ogar coverage show -o "$OP" --out "var/coverage/$OP" | head -12
-  ogar coverage missions -o "$OP" | head -12
+  ogar coverage show -o "$OP" --out "var/coverage/$OP" | sed -n '1,12p'
+  ogar coverage missions -o "$OP" | sed -n '1,12p'
   ogar cti sweep -o "$OP"
 }
 

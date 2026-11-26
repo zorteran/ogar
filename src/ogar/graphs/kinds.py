@@ -7,6 +7,7 @@ model registered here, and computes the dedup key in code (never taken from an a
 from __future__ import annotations
 
 import ipaddress
+from collections.abc import Mapping
 from enum import StrEnum
 from typing import Any, Literal
 
@@ -327,6 +328,24 @@ class Finding(Props):
 
     def dedup_key(self) -> str:
         return _digest(self.title)
+
+
+def finding_match_key(props: Mapping[str, Any]) -> str:
+    """Wording-independent identity of a finding, for matching it between runs of a hunt.
+
+    Computed from the sorted ATT&CK technique ids and the sorted normalised entities; the
+    title is used only when the finding has neither. Works on stored props, so rows written
+    before this existed need no migration.
+    """
+    techniques = sorted(
+        {str(t).strip().upper() for t in props.get("technique_ids") or [] if str(t).strip()}
+    )
+    entities = sorted(
+        {" ".join(str(e).lower().split()) for e in props.get("entities") or [] if str(e).strip()}
+    )
+    if not techniques and not entities:
+        return "title:" + _digest(str(props.get("title", "")))
+    return "content:" + _digest(",".join(techniques), ",".join(entities))
 
 
 class Lead(Props):

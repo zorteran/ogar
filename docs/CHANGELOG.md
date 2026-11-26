@@ -50,8 +50,31 @@ Każdy punkt niżej był dotąd **TEST**. Próby na żywo znalazły błędy w cz
   znalezisko bywa pokazane jako „nowe" i „zniknęło"; misja przerwana SIGTERM-em zostaje w
   stanie `running` (do dokończenia przez `ogar mission resume`); najkrótszy interwał to 1 h.
 
+- **Demo etapów 2–7 jednym ciągiem — LAB** (świeża operacja, bez ponownego ładowania danych).
+  Etapy 2, 3, 4, 6 i 7 przeszły: misja z alertu z przypisaniem procesu, sygnatura Suricaty i
+  reguła Elastic (wyłączona, space `dev`), CTI z PDF i sweep IOC, emulacja z wykryciem (6
+  trafień), pamięć, ponowny przebieg z diffem, serwer MCP. **Etap 5 się wyłożył:** raport
+  końcowy i paczka przekazania kończyły się `KeyError: 'host_coverage'` — rekomendacje nie znały
+  rodzaju luki dodanego w ADR-011. Naprawione, test obejmuje teraz każdy rodzaj luki; oba
+  raporty wygenerowane na żywo. Skrypt: `| head` przy `pipefail` zabijał etap 4.
+- **Ponowna publikacja kandydata aktualizuje MR** zamiast kończyć się błędem: commit na
+  istniejącą gałąź (tylko zmienione pliki), istniejący otwarty MR jest zwracany. Sprawdzone na
+  żywym GitLabie dla niezmienionej treści (nadal 1 MR, 1 commit); ścieżka ze zmienioną treścią
+  ma tylko testy. Klient GitLaba dostał allowlistę: wyłącznie GET/HEAD/POST na gałęzie, pliki,
+  commity, MR-y i issue jednego projektu.
+- **Diff huntów cyklicznych** dopasowuje ustalenia po technikach i encjach, nie po tytule
+  (**TEST**; bez ponownej próby na modelu).
+
+Znane wady jakości wykryte przez demo, nienaprawione:
+- plik Sigma towarzyszący regule Elastic bywa niezgodny z samą regułą (przykład: reguła na
+  `zeek.http` i ścieżkę check-in, a Sigma na dowolne połączenie na port 80) — nic nie sprawdza
+  zgodności Sigma z zapytaniem;
+- sygnatura Suricaty bywa węższa niż jej opis (zaszyty adres docelowy);
+- raport misji potrafi podać różne liczby alertów dla tego samego przepływu i powtórzyć link;
+- ekstrakcja CTI z tego samego PDF dała raz 6, raz 8 technik.
+
 Nadal tylko **TEST**: embeddingi (na hoście modelu nie ma modelu embeddingów), runner SSH i
-Atomic Red Team, eksport DOCX, pełny `scripts/demo_stages.sh` jednym ciągiem, profil compose
+Atomic Red Team, eksport DOCX, etap 1 w ramach `scripts/demo_stages.sh`, profil compose
 `scheduler`.
 
 ## Po Etapie 7 — karty pól i zapytania strukturalne — 2026-11-26

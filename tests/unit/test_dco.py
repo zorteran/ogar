@@ -7,7 +7,7 @@ import json
 import zipfile
 from datetime import timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 import pytest
 from sqlalchemy import func, select
@@ -26,7 +26,7 @@ from ogar.dco.terrain import TerrainError, import_terrain, parse_csv
 from ogar.domain.models import Operation, Phase, TimeRange
 from ogar.evidence.store import FilesystemEvidenceStore
 from ogar.graphs import store
-from ogar.graphs.kinds import Baseline, Graph, HostInventory, KeyTerrain, Sensor
+from ogar.graphs.kinds import Baseline, Gap, Graph, HostInventory, KeyTerrain, Sensor
 from ogar.llm.client import LLMResponse, ScriptedLLM, call
 from tests.conftest import ANALYST, T0
 from tests.helpers import C2, scripted_team
@@ -181,8 +181,20 @@ async def test_sitrep_final_report_handover_and_aar(deps: Deps, operation: Opera
     assert "Misje rozpoczęte: 1, zamknięte: 1" in text and "zeek.smb" in text
     assert "[x] Zakres/ROE zdefiniowany jako kod" in text
 
+    # every gap kind must have a recommendation: an unknown kind used to crash the report
+    for kind in get_args(Gap.model_fields["missing"].annotation):
+        await deps.hunt.record_gap(
+            mission.id,
+            description=f"gap of kind {kind}",
+            missing=kind,
+            technique_ids=[],
+            subject=f"subject-{kind}",
+            actor=ANALYST,
+        )
+
     final = await reports.final_report(deps, operation)
     assert "| sonda-dmz | zeek |" in final and "## 7. Rekomendacje" in final
+    assert "Zainstaluj agenta na hostach bez telemetrii:** subject-host_coverage" in final
     assert "Uruchom zbieranie brakującej telemetrii:** zeek.smb" in final
     assert "OGAR nie prowadzi response" in final
 

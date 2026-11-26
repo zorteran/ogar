@@ -8,13 +8,15 @@ anything to a sensor.
 from __future__ import annotations
 
 import asyncio
+import base64
 import re
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, unquote, urlsplit
 
 import httpx
 
+from ogar.backends.base import WriteBlockedError
 from ogar.backends.http import tls_verify, warn_if_unverified
 from ogar.backends.registry import create_kibana_rule_writer
 from ogar.config import Settings
@@ -75,20 +77,87 @@ async def repo_commit(
             repo, "commit", "-q", "--allow-empty", "-m", "chore: initialise rules repository"
         )
     base = await _git(repo, "rev-parse", "--abbrev-ref", "HEAD")
-    await _git(repo, "checkout", "-q", "-b", branch, "main")
+    existed = await _branch_exists(repo, branch)
+    if existed:
+        await _git(repo, "checkout", "-q", branch)  # commit on top of the earlier publication
+    else:
+        await _git(repo, "checkout", "-q", "-b", branch, "main")
     try:
         for path, data in files.items():
             target = repo / path
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(data)
         await _git(repo, "add", "--", *files)
-        await _git(
-            repo, "commit", "-q", "-m", f"{params['title']}\n\n{params.get('description', '')}"
-        )
+        if await _has_staged_changes(repo):
+            await _git(
+                repo, "commit", "-q", "-m", f"{params['title']}\n\n{params.get('description', '')}"
+            )
         commit = await _git(repo, "rev-parse", "HEAD")
     finally:
         await _git(repo, "checkout", "-q", base)
-    return {"repo": str(repo), "branch": branch, "commit": commit, "files": sorted(files)}
+    return {
+        "repo": str(repo),
+        "branch": branch,
+        "commit": commit,
+        "files": sorted(files),
+        "updated": existed,
+    }
+
+
+async def _branch_exists(repo: Path, branch: str) -> bool:
+    try:
+        await _git(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}")
+    except RuntimeError:
+        return False
+    return True
+
+
+async def _has_staged_changes(repo: Path) -> bool:
+    try:
+        await _git(repo, "diff", "--cached", "--quiet")
+    except RuntimeError:
+        return True  # exit code 1: there is a difference
+    return False
+
+
+_SEG = r"[A-Za-z0-9._\-%]+"
+#: (method, path below ``/projects/<project>/``) the executor may send; nothing else leaves.
+GITLAB_ALLOWLIST: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("GET", re.compile(rf"repository/branches/{_SEG}")),
+    ("GET", re.compile(rf"repository/files/{_SEG}")),
+    ("HEAD", re.compile(rf"repository/files/{_SEG}")),
+    ("POST", re.compile(r"repository/commits")),
+    ("GET", re.compile(r"merge_requests")),
+    ("POST", re.compile(r"merge_requests")),
+    ("POST", re.compile(r"issues")),
+)
+
+
+class _GitlabClient(httpx.AsyncClient):
+    """httpx client that refuses anything off the allowlist before any network I/O."""
+
+    project_prefix = ""
+
+    async def send(self, request: httpx.Request, **kwargs: Any) -> httpx.Response:
+        check_gitlab_request(
+            request.method, request.url.raw_path.decode().split("?")[0], self.project_prefix
+        )
+        return await super().send(request, **kwargs)
+
+
+def check_gitlab_request(method: str, raw_path: str, project_prefix: str) -> None:
+    """Raise :class:`WriteBlockedError` unless ``method path`` is an allowed project endpoint."""
+    path = raw_path
+    if path.startswith(project_prefix):
+        rest = path[len(project_prefix) :]
+        # encoded slashes of the project/file/branch are fine; traversal never is
+        if (
+            ".." not in unquote(rest)
+            and "\\" not in rest
+            and any(m == method and p.fullmatch(rest) for m, p in GITLAB_ALLOWLIST)
+        ):
+            return
+    raise WriteBlockedError(f"{method} {raw_path} is not on the GitLab allowlist")
 
 
 def _gitlab(
@@ -99,15 +168,18 @@ def _gitlab(
         raise ValueError("detection.gitlab url, project and token are required")
     verify = tls_verify(cfg.ca_path, cfg.verify_tls)
     warn_if_unverified(cfg.url, verify)
-    client = httpx.AsyncClient(
-        base_url=f"{cfg.url.rstrip('/')}/api/v4",
+    base = f"{cfg.url.rstrip('/')}/api/v4"
+    client = _GitlabClient(
+        base_url=base,
         headers={"PRIVATE-TOKEN": cfg.token.get_secret_value()},
         verify=verify,
         transport=transport,
         trust_env=False,
         timeout=60,
     )
-    return client, quote(str(cfg.project), safe="")
+    project = quote(str(cfg.project), safe="")
+    client.project_prefix = f"{urlsplit(base).path}/projects/{project}/"
+    return client, project
 
 
 async def _post(client: httpx.AsyncClient, path: str, body: dict[str, Any]) -> dict[str, Any]:
@@ -118,31 +190,97 @@ async def _post(client: httpx.AsyncClient, path: str, body: dict[str, Any]) -> d
     return data
 
 
+async def _get(
+    client: httpx.AsyncClient, path: str, params: dict[str, str] | None = None
+) -> Any | None:
+    """JSON of a GET, or None for 404."""
+    response = await client.get(path, params=params)
+    if response.status_code == 404:
+        return None
+    if response.status_code >= 400:
+        raise RuntimeError(f"gitlab {path}: HTTP {response.status_code}: {response.text[:300]}")
+    return response.json()
+
+
+async def _commit_actions(
+    client: httpx.AsyncClient, project: str, branch: str, files: dict[str, bytes], *, existing: bool
+) -> list[dict[str, str]]:
+    """Per-file create/update actions; on an existing branch unchanged files are dropped."""
+    actions: list[dict[str, str]] = []
+    for path, data in files.items():
+        action = "create"
+        if existing:
+            found = await _get(
+                client,
+                f"/projects/{project}/repository/files/{quote(path, safe='')}",
+                {"ref": branch},
+            )
+            if found is not None:
+                if base64.b64decode(found.get("content", "")) == data:
+                    continue
+                action = "update"
+        actions.append({"action": action, "file_path": path, "content": data.decode()})
+    return actions
+
+
 async def gitlab_merge_request(
     settings: Settings,
     operation: Operation,
     params: dict[str, Any],
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> dict[str, Any]:
-    """One commit on a new branch plus a merge request carrying the lifecycle label."""
+    """Commit on a branch plus a merge request carrying the lifecycle label.
+
+    Re-publishing the same candidate reuses its branch and open merge request: the new
+    content is committed on top (nothing when it is identical) and the MR is returned.
+    """
     cfg = settings.detection.gitlab
     files = _contents(settings, params["files"])
     branch = _branch(params)
     client, project = _gitlab(settings, transport)
     try:
-        commit = await _post(
-            client,
-            f"/projects/{project}/repository/commits",
-            {
-                "branch": branch,
-                "start_branch": cfg.target_branch,
-                "commit_message": params["title"],
-                "actions": [
-                    {"action": "create", "file_path": path, "content": data.decode()}
-                    for path, data in files.items()
-                ],
-            },
+        existing = await _get(
+            client, f"/projects/{project}/repository/branches/{quote(branch, safe='')}"
         )
+        actions = await _commit_actions(
+            client, project, branch, files, existing=existing is not None
+        )
+        commit_id: Any
+        if existing is None:
+            commit = await _post(
+                client,
+                f"/projects/{project}/repository/commits",
+                {
+                    "branch": branch,
+                    "start_branch": cfg.target_branch,
+                    "commit_message": params["title"],
+                    "actions": actions,
+                },
+            )
+            commit_id = commit.get("id")
+        elif actions:
+            commit = await _post(
+                client,
+                f"/projects/{project}/repository/commits",
+                {"branch": branch, "commit_message": params["title"], "actions": actions},
+            )
+            commit_id = commit.get("id")
+        else:
+            commit_id = (existing.get("commit") or {}).get("id")
+        if existing is not None:
+            opened = await _get(
+                client,
+                f"/projects/{project}/merge_requests",
+                {"source_branch": branch, "state": "opened"},
+            )
+            if opened:
+                mr = opened[0]
+                return {
+                    "commit": commit_id,
+                    "merge_request": mr.get("web_url"),
+                    "iid": mr.get("iid"),
+                    "updated": True,
+                }
         mr = await _post(
             client,
             f"/projects/{project}/merge_requests",
@@ -157,7 +295,12 @@ async def gitlab_merge_request(
         )
     finally:
         await client.aclose()
-    return {"commit": commit.get("id"), "merge_request": mr.get("web_url"), "iid": mr.get("iid")}
+    return {
+        "commit": commit_id,
+        "merge_request": mr.get("web_url"),
+        "iid": mr.get("iid"),
+        "updated": existing is not None,
+    }
 
 
 async def gitlab_issue(

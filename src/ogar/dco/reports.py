@@ -367,10 +367,11 @@ def recommendations(facts: OperationFacts) -> list[str]:
         action = {
             "data_source": "Uruchom zbieranie brakującej telemetrii",
             "sensor_visibility": "Uzupełnij widoczność sond (położenie TAP/SPAN, kierunek, deszyfracja) albo dostaw sondę",
+            "host_coverage": "Zainstaluj agenta na hostach bez telemetrii",
             "field": "Popraw parsowanie/mapowanie pól",
             "retention": "Wydłuż retencję",
             "other": "Usuń ograniczenie",
-        }[g.props["missing"]]
+        }.get(g.props["missing"], "Usuń ograniczenie")
         out.append(f"- **{action}:** {g.props.get('subject') or g.props['description'][:120]}")
     for r in facts.coverage:
         if r.in_focus and not r.rules and r.telemetry_available:

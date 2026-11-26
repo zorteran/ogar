@@ -23,6 +23,7 @@ from ogar.config import ElasticConfig
 from ogar.db.models import AuditLogRow
 from ogar.domain.models import Operation, QueryContext, TimeRange
 from ogar.export.docx import markdown_to_docx
+from ogar.graphs.kinds import finding_match_key
 from ogar.guard import ppl_inspect
 from ogar.guard.esql_inspect import EsqlSyntaxError
 from ogar.guard.policy import PolicyViolation
@@ -423,3 +424,67 @@ def test_docx_export_keeps_structure() -> None:
     assert "Raport" in document and "Ustalenia" in document and "zagnieżdżony" in document
     assert "x|y" in document and "link (https://example.test)" in document and "JAWNE" in header
     assert "<w:tbl>" in document and "**" not in document
+
+
+# ------------------------------------------------------------------ diff matches findings by content
+
+
+class _Node:
+    def __init__(self, **props: Any) -> None:
+        self.props = props
+        self.dedup_key = "unused"
+
+
+class _Snap:
+    def __init__(self, findings: list[_Node]) -> None:
+        self._findings = findings
+
+    def of(self, kind: str) -> list[_Node]:
+        return self._findings if kind == "finding" else []
+
+
+async def _diff(old: list[_Node], new: list[_Node]) -> recurring.MissionDiff:
+    snaps = {uuid.UUID(int=1): _Snap(old), uuid.UUID(int=2): _Snap(new)}
+
+    class _Hunt:
+        async def snapshot(self, mission_id: uuid.UUID) -> _Snap:
+            return snaps[mission_id]
+
+    class _Deps:
+        hunt = _Hunt()
+
+    return await recurring.diff_missions(_Deps(), uuid.UUID(int=1), uuid.UUID(int=2))  # type: ignore[arg-type]
+
+
+async def test_diff_matches_findings_by_techniques_and_entities_not_title() -> None:
+    old = _Node(title="DNS tunnelling to evil.example", technique_ids=["T1071.004", "T1048"],
+                entities=["evil.example", "10.0.0.5"])  # fmt: skip
+    new = _Node(title="Suspected DNS exfiltration via evil.example", technique_ids=["T1048", "T1071.004"],
+                entities=["10.0.0.5", "evil.example"])  # fmt: skip
+    diff = await _diff([old], [new])
+    assert not diff.new_findings and not diff.gone_findings
+    assert diff.still_present == ["Suspected DNS exfiltration via evil.example"]
+    assert not diff.changed
+    # the key also ignores case/whitespace noise in stored entities
+    noisy = _Node(
+        title="x", technique_ids=["t1048", "T1071.004"], entities=[" EVIL.example", "10.0.0.5"]
+    )
+    assert finding_match_key(noisy.props) == finding_match_key(old.props)
+
+
+async def test_diff_reports_a_genuinely_new_entity_set_as_new() -> None:
+    old = _Node(title="Beaconing", technique_ids=["T1071"], entities=["10.0.0.5"])
+    new = _Node(title="Beaconing", technique_ids=["T1071"], entities=["10.0.0.5", "10.0.0.9"])
+    diff = await _diff([old], [new])
+    assert diff.new_findings == ["Beaconing"] and diff.gone_findings == ["Beaconing"]
+    assert diff.new_entities == ["10.0.0.9"]
+
+
+async def test_diff_falls_back_to_normalised_title_without_techniques_or_entities() -> None:
+    a = _Node(title="Odd  Thing ", technique_ids=[], entities=[])
+    same = _Node(title="odd thing", technique_ids=[], entities=[])
+    other = _Node(title="Something else", entities=[])
+    diff = await _diff([a], [same])
+    assert not diff.new_findings and not diff.gone_findings
+    diff = await _diff([a], [other])
+    assert diff.new_findings == ["Something else"] and diff.gone_findings == ["Odd  Thing "]

@@ -12,7 +12,7 @@ from ogar.agents.deps import Deps
 from ogar.audit import log as audit
 from ogar.db.models import HuntScheduleRow, MissionRow, as_utc
 from ogar.domain.models import Actor, Operation, TimeRange
-from ogar.graphs.kinds import Traffic
+from ogar.graphs.kinds import Traffic, finding_match_key
 from ogar.hunt.service import HuntError
 
 SCHEDULER = Actor(type="system", id="scheduler")
@@ -24,6 +24,8 @@ class MissionDiff(BaseModel):
     verdict_changes: list[str] = Field(default_factory=list)
     new_findings: list[str] = Field(default_factory=list)
     gone_findings: list[str] = Field(default_factory=list)
+    #: findings present in both runs (newer title); not a change, shown for context
+    still_present: list[str] = Field(default_factory=list)
     new_entities: list[str] = Field(default_factory=list)
     gone_entities: list[str] = Field(default_factory=list)
 
@@ -39,6 +41,7 @@ class MissionDiff(BaseModel):
         lines = [f"verdict: {v}" for v in self.verdict_changes]
         lines += [f"NEW finding: {f}" for f in self.new_findings]
         lines += [f"finding no longer present: {f}" for f in self.gone_findings]
+        lines += [f"finding still present: {f}" for f in self.still_present]
         if self.new_entities:
             lines.append("new entities: " + ", ".join(self.new_entities))
         if self.gone_entities:
@@ -95,7 +98,8 @@ async def diff_missions(deps: Deps, previous_id: uuid.UUID, current_id: uuid.UUI
             )
 
     def titles(snapshot: object) -> dict[str, str]:
-        return {f.dedup_key: f.props["title"] for f in snapshot.of("finding")}  # type: ignore[attr-defined]
+        # matched by content (techniques + entities), not by the model's wording of the title
+        return {finding_match_key(f.props): f.props["title"] for f in snapshot.of("finding")}  # type: ignore[attr-defined]
 
     def entities(snapshot: object) -> set[str]:
         return {e for f in snapshot.of("finding") for e in f.props["entities"]}  # type: ignore[attr-defined]
@@ -103,6 +107,7 @@ async def diff_missions(deps: Deps, previous_id: uuid.UUID, current_id: uuid.UUI
     old_titles, new_titles = titles(before), titles(after)
     result.new_findings = sorted(new_titles[k] for k in new_titles.keys() - old_titles.keys())
     result.gone_findings = sorted(old_titles[k] for k in old_titles.keys() - new_titles.keys())
+    result.still_present = sorted(new_titles[k] for k in new_titles.keys() & old_titles.keys())
     result.new_entities = sorted(entities(after) - entities(before))
     result.gone_entities = sorted(entities(before) - entities(after))
     return result

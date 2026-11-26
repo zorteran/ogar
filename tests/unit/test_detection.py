@@ -346,38 +346,48 @@ async def test_repo_commit_refuses_paths_outside_rule_folders(
         )
 
 
-async def test_gitlab_merge_request_commits_then_opens_mr_with_lifecycle_label(
-    operation: Operation, tmp_path: Path
-) -> None:
+def _gitlab_settings(tmp_path: Path, content: bytes) -> tuple[Settings, str]:
     from ogar.evidence.store import FilesystemEvidenceStore
 
-    sha, _ = FilesystemEvidenceStore(tmp_path).put(b"[rule]\nname = 'x'\n")
+    sha, _ = FilesystemEvidenceStore(tmp_path).put(content)
     settings = Settings()
     settings.evidence.root = tmp_path
     settings.detection.gitlab.url = "https://gitlab.test"
     settings.detection.gitlab.project = "soc/rules"
     settings.detection.gitlab.token = SecretStr("glpat-test")
+    return settings, sha
+
+
+_MR = {"iid": 7, "web_url": "https://gitlab.test/soc/rules/-/merge_requests/7"}
+_PARAMS = {"branch": "ogar/x", "title": "feat(detection): x", "description": "d", "labels": ["DE::Budowa"]}  # fmt: skip
+
+
+async def test_gitlab_merge_request_commits_then_opens_mr_with_lifecycle_label(
+    operation: Operation, tmp_path: Path
+) -> None:
+    settings, sha = _gitlab_settings(tmp_path, b"[rule]\nname = 'x'\n")
     seen: list[httpx.Request] = []
 
     def gitlab(request: httpx.Request) -> httpx.Response:
         seen.append(request)
+        if request.url.raw_path.decode().endswith("/repository/branches/ogar%2Fx"):
+            return httpx.Response(404, json={"message": "404 Branch Not Found"})
         if request.url.path.endswith("/repository/commits"):
             return httpx.Response(201, json={"id": "abc123"})
-        return httpx.Response(
-            201, json={"iid": 7, "web_url": "https://gitlab.test/soc/rules/-/merge_requests/7"}
-        )
+        return httpx.Response(201, json=_MR)
 
     result = await actions.gitlab_merge_request(
-        settings, operation,
-        {"files": {"rules/x.toml": sha}, "branch": "ogar/x", "title": "feat(detection): x", "description": "d", "labels": ["DE::Budowa"]},
+        settings, operation, {**_PARAMS, "files": {"rules/x.toml": sha}},
         transport=httpx.MockTransport(gitlab),
     )  # fmt: skip
     assert result == {
         "commit": "abc123",
         "merge_request": "https://gitlab.test/soc/rules/-/merge_requests/7",
         "iid": 7,
+        "updated": False,
     }
-    commit, mr = (json.loads(r.content) for r in seen)
+    assert [r.method for r in seen] == ["GET", "POST", "POST"]
+    commit, mr = (json.loads(r.content) for r in seen[1:])
     assert seen[0].url.raw_path.decode().startswith("/api/v4/projects/soc%2Frules/")
     assert seen[0].headers["private-token"] == "glpat-test"
     assert commit["actions"] == [
@@ -388,7 +398,153 @@ async def test_gitlab_merge_request_commits_then_opens_mr_with_lifecycle_label(
         and mr["labels"] == "DE::Budowa"
         and mr["source_branch"] == "ogar/x"
     )
-    assert {r.method for r in seen} == {"POST"} and len(seen) == 2
+
+
+async def test_gitlab_republish_commits_on_existing_branch_and_reuses_open_mr(
+    operation: Operation, tmp_path: Path
+) -> None:
+    import base64
+
+    settings, sha = _gitlab_settings(tmp_path, b"new rule\n")
+    seen: list[httpx.Request] = []
+
+    def gitlab(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        path = request.url.raw_path.decode().split("?")[0]
+        if path.endswith("/repository/branches/ogar%2Fx"):
+            return httpx.Response(200, json={"name": "ogar/x", "commit": {"id": "old1"}})
+        if path.endswith("/repository/files/rules%2Fx.toml"):
+            return httpx.Response(200, json={"content": base64.b64encode(b"old rule\n").decode()})
+        if path.endswith("/repository/files/tests%2Fx.json"):
+            return httpx.Response(404, json={"message": "404 File Not Found"})
+        if path.endswith("/repository/commits"):
+            return httpx.Response(201, json={"id": "new2"})
+        if path.endswith("/merge_requests") and request.method == "GET":
+            assert request.url.params["source_branch"] == "ogar/x"
+            assert request.url.params["state"] == "opened"
+            return httpx.Response(200, json=[_MR])
+        raise AssertionError(f"unexpected {request.method} {path}")
+
+    result = await actions.gitlab_merge_request(
+        settings, operation, {**_PARAMS, "files": {"rules/x.toml": sha, "tests/x.json": sha}},
+        transport=httpx.MockTransport(gitlab),
+    )  # fmt: skip
+    assert result == {
+        "commit": "new2",
+        "merge_request": _MR["web_url"],
+        "iid": 7,
+        "updated": True,
+    }
+    (commit,) = (json.loads(r.content) for r in seen if r.url.path.endswith("/commits"))
+    assert "start_branch" not in commit and commit["branch"] == "ogar/x"
+    assert [(a["action"], a["file_path"]) for a in commit["actions"]] == [
+        ("update", "rules/x.toml"),
+        ("create", "tests/x.json"),
+    ]
+    assert not any(r.method == "POST" and r.url.path.endswith("/merge_requests") for r in seen)
+
+
+async def test_gitlab_republish_of_identical_content_makes_no_commit_and_creates_missing_mr(
+    operation: Operation, tmp_path: Path
+) -> None:
+    import base64
+
+    settings, sha = _gitlab_settings(tmp_path, b"same\n")
+    seen: list[httpx.Request] = []
+
+    def gitlab(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        path = request.url.raw_path.decode().split("?")[0]
+        if path.endswith("/repository/branches/ogar%2Fx"):
+            return httpx.Response(200, json={"commit": {"id": "head1"}})
+        if "/repository/files/" in path:
+            return httpx.Response(200, json={"content": base64.b64encode(b"same\n").decode()})
+        if path.endswith("/merge_requests") and request.method == "GET":
+            return httpx.Response(200, json=[])
+        if path.endswith("/merge_requests"):
+            return httpx.Response(201, json=_MR)
+        raise AssertionError(f"unexpected {request.method} {path}")
+
+    result = await actions.gitlab_merge_request(
+        settings, operation, {**_PARAMS, "files": {"rules/x.toml": sha}},
+        transport=httpx.MockTransport(gitlab),
+    )  # fmt: skip
+    assert result["commit"] == "head1" and result["updated"] is True and result["iid"] == 7
+    assert not any(r.url.path.endswith("/commits") for r in seen)
+
+
+async def test_gitlab_client_refuses_requests_off_the_allowlist_before_any_io(
+    tmp_path: Path,
+) -> None:
+    settings, _ = _gitlab_settings(tmp_path, b"x")
+    hits: list[httpx.Request] = []
+
+    def gitlab(request: httpx.Request) -> httpx.Response:
+        hits.append(request)
+        return httpx.Response(200, json={})
+
+    client, project = actions._gitlab(settings, httpx.MockTransport(gitlab))
+    try:
+        await client.get(f"/projects/{project}/repository/branches/ogar%2Fx")  # allowed
+        assert len(hits) == 1
+        for method, path in [
+            ("DELETE", f"/projects/{project}/repository/branches/ogar%2Fx"),
+            ("PUT", f"/projects/{project}/merge_requests/7"),
+            ("POST", f"/projects/{project}/repository/branches"),
+            ("GET", "/projects/other%2Fproject/merge_requests"),
+            ("GET", "/user"),
+            ("GET", f"/projects/{project}/repository/files/..%2F..%2Fsecret"),
+            ("GET", f"/projects/{project}/variables"),
+        ]:
+            with pytest.raises(WriteBlockedError):
+                await client.request(method, path)
+        assert len(hits) == 1  # nothing else reached the transport
+    finally:
+        await client.aclose()
+
+
+def test_branch_validation_is_strict() -> None:
+    assert actions._branch({"branch": "ogar/abc-1.2_x"}) == "ogar/abc-1.2_x"
+    for bad in ("a..b", "a b", "a?x=1", "a;b", "", "a%2Fb"):
+        with pytest.raises(ValueError, match="invalid branch"):
+            actions._branch({"branch": bad})
+
+
+async def test_repo_commit_republish_commits_on_top_of_existing_branch(
+    operation: Operation, tmp_path: Path
+) -> None:
+    from ogar.evidence.store import FilesystemEvidenceStore
+
+    store = FilesystemEvidenceStore(tmp_path)
+    v1, _ = store.put(b"v1\n")
+    v2, _ = store.put(b"v2\n")
+    settings = Settings()
+    settings.evidence.root = tmp_path
+    settings.detection.repo_path = tmp_path / "repo"
+    params = {"branch": "ogar/x", "title": "t", "description": "d"}
+    first = await actions.repo_commit(
+        settings, operation, {**params, "files": {"rules/x.toml": v1}}
+    )
+    again = await actions.repo_commit(
+        settings, operation, {**params, "files": {"rules/x.toml": v1}}
+    )
+    assert first["updated"] is False and again["updated"] is True
+    assert again["commit"] == first["commit"]  # identical content: no new commit
+    third = await actions.repo_commit(
+        settings, operation, {**params, "files": {"rules/x.toml": v2}}
+    )
+    assert third["updated"] is True and third["commit"] != first["commit"]
+    repo = settings.detection.repo_path
+    count = subprocess.run(
+        ["git", "-C", str(repo), "rev-list", "--count", "main..ogar/x"],
+        capture_output=True, text=True, check=True,
+    ).stdout.strip()  # fmt: skip
+    assert count == "2"
+    shown = subprocess.run(
+        ["git", "-C", str(repo), "show", "ogar/x:rules/x.toml"],
+        capture_output=True, text=True, check=True,
+    ).stdout  # fmt: skip
+    assert shown == "v2\n"
 
 
 async def test_kibana_writer_only_creates_disabled_rules_in_allowlisted_spaces() -> None:
