@@ -1,6 +1,6 @@
 # ADR-005: UI bez kroku budowania
 
-Status: przyjęty (Etap 1) · Data: 2026-11-25 · Zmienia: stack frontendu z ADR-001
+Status: zastąpiony przez [ADR-014](ADR-014-frontend.md) (zasada „bez builda” utrzymana) · przyjęty (Etap 1) · Data: 2026-11-25 · Zmienia: stack frontendu z ADR-001
 
 ## Kontekst
 Specyfikacja wstępna zakładała Next.js (static export) + Tailwind. UI Etapu 1 to kilka widoków:

@@ -34,12 +34,12 @@ export function ledgerTable(rows, options = {}) {
     { label: t("ledger.col.source"), cls: "fit", render: (r) => h("span", { class: "mono" }, r.source || "–"), sort: (r) => r.source },
     { label: t("ledger.col.query"), render: (r) => h("span", { class: "clip mono", title: r.query_text }, r.query_text) },
     { label: t("ledger.col.hits"), cls: "fit num", render: (r) => (r.hit_count === null || r.hit_count === undefined ? h("span", { class: "faint" }, "–") : fmt.num(r.hit_count)), sort: (r) => r.hit_count },
-    { label: t("ledger.col.ms"), cls: "fit num", render: (r) => (r.duration_ms === null || r.duration_ms === undefined ? h("span", { class: "faint" }, "–") : fmt.num(r.duration_ms)), sort: (r) => r.duration_ms },
-    { label: t("ledger.col.evidence"), cls: "fit", render: (r) => (r.evidence_ref ? h("span", { class: "mono muted" }, r.evidence_ref.slice(0, 10)) : h("span", { class: "faint" }, "–")) },
+    { label: t("ledger.col.ms"), cls: "fit num opt", render: (r) => (r.duration_ms === null || r.duration_ms === undefined ? h("span", { class: "faint" }, "–") : fmt.num(r.duration_ms)), sort: (r) => r.duration_ms },
+    { label: t("ledger.col.evidence"), cls: "fit opt", render: (r) => (r.evidence_ref ? h("span", { class: "mono muted" }, r.evidence_ref.slice(0, 10)) : h("span", { class: "faint" }, "–")) },
   ];
   if (options.missions) {
     columns.splice(3, 0, {
-      label: t("ledger.col.mission"), cls: "fit",
+      label: t("ledger.col.mission"), cls: "fit opt",
       render: (r) => (r.mission_id ? h("a", { class: "clip", style: { "max-width": "200px" }, href: options.ctx.hrefMission(r.mission_id), title: options.missions[r.mission_id] || r.mission_id }, options.missions[r.mission_id] || short(r.mission_id)) : h("span", { class: "faint" }, "–")),
     });
   }

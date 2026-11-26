@@ -1,6 +1,7 @@
 // Markdown to DOM nodes for reports. Builds elements, never markup; only http(s) links pass.
 
 import { h } from "./dom.js";
+import { safeUrl } from "./ui.js";
 
 function inline(text) {
   const out = [];
@@ -12,7 +13,7 @@ function inline(text) {
     if (m[2]) out.push(h("strong", {}, inline(m[2])));
     else if (m[3]) out.push(h("code", {}, m[3]));
     else if (m[4] || m[5]) out.push(h("em", {}, m[4] || m[5]));
-    else if (/^https?:\/\//i.test(m[7])) out.push(h("a", { href: m[7], target: "_blank", rel: "noopener noreferrer" }, m[6]));
+    else if (safeUrl(m[7])) out.push(h("a", { href: m[7], target: "_blank", rel: "noopener noreferrer" }, m[6]));
     else out.push(m[6]);
     last = pattern.lastIndex;
   }

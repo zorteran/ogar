@@ -241,7 +241,7 @@ function drawerBody(ctx, m, node) {
       sessionRefs(p.net_session_refs),
       h("div", { class: "divider" }),
       h("h3", { class: "title" }, t("mission.ledger_row", { ref: row ? row.ref : short(p.ledger_id) })),
-      row ? ledgerDetail(ctx, row) : ui.loader(() => api.get(`/api/ledger/${p.ledger_id}`), (found) => ledgerDetail(ctx, found), { onError: () => ui.note(t("ledger.row_missing"), "amber", "warning") }),
+      row ? ledgerDetail(ctx, row, { [m.mission.id]: m.mission.title }) : ui.loader(() => api.get(`/api/ledger/${p.ledger_id}`), (found) => ledgerDetail(ctx, found), { onError: () => ui.note(t("ledger.row_missing"), "amber", "warning") }),
       parent, meta,
     ];
   }
@@ -337,7 +337,7 @@ function ledgerTab(ctx, m) {
   const rejected = rows.filter((r) => r.status.startsWith("rejected")).length;
   const shown = rows.filter((r) => !status || (status === "rejected" ? r.status.startsWith("rejected") : r.status === status));
   const selected = ctx.q.row ? m.ledger.find((r) => r.id === ctx.q.row) : null;
-  if (selected && !ctx.q.n) ctx.drawer(ledgerDrawer(ctx, selected, null, () => ctx.setQuery({ row: null })));
+  if (selected && !ctx.q.n) ctx.drawer(ledgerDrawer(ctx, selected, { [m.mission.id]: m.mission.title }, () => ctx.setQuery({ row: null })));
   const intentNode = intent ? m.byId.get(intent) : null;
   return [
     h("div", { class: "toolbar" },

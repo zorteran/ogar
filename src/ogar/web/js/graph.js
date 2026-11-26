@@ -161,7 +161,7 @@ export function huntGraph(snapshot, options = {}) {
   const fit = () => {
     const box = viewport.getBoundingClientRect();
     if (!box.width) return;
-    state.k = Math.max(0.35, Math.min(1, box.width / width));
+    state.k = Math.max(0.62, Math.min(1, box.width / width)); // never shrink text below legibility; pan instead
     state.x = Math.max(0, (box.width - width * state.k) / 2);
     state.y = 0;
     apply();

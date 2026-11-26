@@ -8,19 +8,20 @@
   --surface-2: #10243a;
   --surface-3: #17304b;
   --border: #1f3a57;
-  --border-strong: #2f5278;
+  --border-strong: #55799f;
   --overlay: rgb(2 8 16 / 0.72);
   --shadow: 0 12px 40px rgb(0 0 0 / 0.55);
 
   /* text */
   --text: #e6edf5;
   --text-2: #a9b8c8;
-  --text-3: #8496aa;
+  --text-3: #8fa1b4;
   --link: #7cc4ff;
 
   /* brand */
   --accent: #42f175;
   --accent-text: #42f175;
+  --accent-fill: #42f175;
   --accent-ink: #05111f;
   --accent-soft: rgb(66 241 117 / 0.12);
   --focus: #42f175;
@@ -36,15 +37,15 @@
   --blue-soft: rgb(111 179 255 / 0.13);
   --violet: #b794f6;
   --violet-soft: rgb(183 148 246 / 0.14);
-  --grey: #8496aa;
+  --grey: #8fa1b4;
   --grey-soft: rgb(132 150 170 / 0.14);
 
   /* severity */
-  --sev-critical: #ff4d6d;
+  --sev-critical: #ff6482;
   --sev-high: #ff8a4c;
   --sev-medium: #f5b942;
   --sev-low: #6fb3ff;
-  --sev-info: #8496aa;
+  --sev-info: #8fa1b4;
 
   /* classification strip, by level index (0 = lowest) */
   --cls-0-bg: #0f3d24;
@@ -98,7 +99,7 @@
   --surface-2: #eef2f6;
   --surface-3: #e2e8ef;
   --border: #d0d8e2;
-  --border-strong: #8d9bab;
+  --border-strong: #72839a;
   --overlay: rgb(11 27 43 / 0.45);
   --shadow: 0 12px 40px rgb(11 27 43 / 0.22);
 
@@ -109,17 +110,18 @@
 
   --accent: #0e9f4c;
   --accent-text: #0a6e35;
+  --accent-fill: #0b7a3b;
   --accent-ink: #ffffff;
   --accent-soft: rgb(14 159 76 / 0.12);
   --focus: #0a6e35;
 
-  --red: #c0262d;
+  --red: #ad1f26;
   --red-soft: rgb(192 38 45 / 0.1);
-  --green: #1b7f4d;
-  --green-soft: rgb(27 127 77 / 0.1);
-  --amber: #8a5a00;
+  --green: #156c3d;
+  --green-soft: rgb(21 108 61 / 0.1);
+  --amber: #7a5000;
   --amber-soft: rgb(180 120 0 / 0.14);
-  --blue: #1d5fbf;
+  --blue: #1a55ab;
   --blue-soft: rgb(29 95 191 / 0.1);
   --violet: #6b3fc4;
   --violet-soft: rgb(107 63 196 / 0.1);
@@ -127,9 +129,9 @@
   --grey-soft: rgb(88 106 126 / 0.12);
 
   --sev-critical: #b3123a;
-  --sev-high: #b4480a;
-  --sev-medium: #8a5a00;
-  --sev-low: #1d5fbf;
+  --sev-high: #a03d06;
+  --sev-medium: #7a5000;
+  --sev-low: #1a55ab;
   --sev-info: #586a7e;
 
   --cls-0-bg: #d6f3e1;

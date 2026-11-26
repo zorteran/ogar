@@ -2,7 +2,8 @@
 
 Dokument opisuje architekturę po Etapach 0–7. Decyzje z uzasadnieniem są w [ADR-ach](adr/)
 (001 stack, 002 pętla agentowa, 003 grafy, 004 backendy, 005 UI, 006 zdarzenia i silnik,
-007 profile workera, 008 detekcje i actuator, 009 drugi SIEM i środowiska, 010 pamięć, MCP).
+007 profile workera, 008 detekcje i actuator, 009 drugi SIEM i środowiska, 010 pamięć, MCP,
+014 frontend). Projekt interfejsu: [UX.md](UX.md).
 
 ## 1. Idee przeniesione z ARTEX
 
@@ -54,7 +55,7 @@ CLI / API (FastAPI) ──► services ──► Guard ──► SiemBackend / N
 | `ogar.dco` | fazy i checklisty, teren, baseline i anomalie, SITREP/raport/pakiet/AAR, archiwum operacji |
 | `ogar.emulation` | testy Atomic Red Team na hostach z allowlisty, weryfikacja detected/missed |
 | `ogar.memory` | pamięć huntów (embeddingi lub leksykalnie) |
-| `ogar.mcpserver`, `ogar.api`, `ogar.web`, `ogar.cli` | serwer MCP, API z RBAC i SSE, UI bez builda, CLI |
+| `ogar.mcpserver`, `ogar.api`, `ogar.web`, `ogar.cli` | serwer MCP, API z RBAC i SSE, UI bez builda i bez zależności (ADR-014), CLI |
 
 ## 3. Potok guarda
 

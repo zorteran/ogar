@@ -119,7 +119,8 @@ function context(route) {
     setQuery: (patch, replace = true) => router.patchQuery(patch, replace),
     rerender: () => { if (current()) render(); },
     /** Drop cached GETs under a prefix and draw again (after a write or a live event). */
-    refresh: (prefix = "/api/") => { api.invalidate(prefix); if (current()) render(); },
+    // not guarded by current(): a write confirmed in a dialog outlives the render that opened it
+    refresh: (prefix = "/api/") => { api.invalidate(prefix); render(); },
     drawer: (content) => {
       if (!current()) return;
       app.drawerSet = true;

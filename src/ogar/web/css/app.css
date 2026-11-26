@@ -109,7 +109,7 @@ pre,
   top: -100px;
   z-index: 100;
   padding: var(--s-2) var(--s-3);
-  background: var(--accent);
+  background: var(--accent-fill);
   color: var(--accent-ink);
   border-radius: var(--r-1);
   font-weight: 600;
@@ -592,14 +592,14 @@ h3.title {
 }
 
 .btn.primary {
-  background: var(--accent);
-  border-color: var(--accent);
+  background: var(--accent-fill);
+  border-color: var(--accent-fill);
   color: var(--accent-ink);
   font-weight: 650;
 }
 
 .btn.primary:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--accent) 86%, var(--text));
+  background: color-mix(in srgb, var(--accent-fill) 86%, var(--text));
 }
 
 .btn.danger {
@@ -1114,11 +1114,29 @@ table.data td {
   max-width: 0;
 }
 
+/* the free-width text column never collapses: the table scrolls sideways instead */
+table.data th:not(.fit) {
+  min-width: 240px;
+}
+
+/* columns marked optional step aside while the detail drawer is open */
+@media (max-width: 2000px) {
+  #app:has(#drawer:not(:empty)) table.data .opt {
+    display: none;
+  }
+}
+
 table.data td.fit,
 table.data th.fit {
   width: 1%;
   max-width: none;
   white-space: nowrap;
+}
+
+table.data td.cell-mission {
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 table.data tr:last-child td {
@@ -1880,4 +1898,11 @@ a.card:hover,
     display: block;
     height: auto;
   }
+}
+
+/* the main region takes focus on navigation (for screen readers) without drawing a ring */
+#main:focus,
+#main:focus-visible,
+#drawer-title:focus-visible {
+  outline: none;
 }

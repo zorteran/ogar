@@ -1070,6 +1070,9 @@ async def security_headers(request: Request, call_next: Any) -> Any:
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "no-referrer")
+    if request.url.path == "/" or request.url.path.startswith("/static/"):
+        # UI modules must match the installed version: revalidate (ETag) instead of caching
+        response.headers.setdefault("Cache-Control", "no-cache")
     response.headers.setdefault(
         "Content-Security-Policy",
         "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:",

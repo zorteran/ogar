@@ -68,13 +68,13 @@ export function view(ctx) {
       return [toolbar, ui.table([
         { label: t("missions.col.status"), cls: "fit", render: (m) => ui.badge("mission", m.status), sort: (m) => m.status },
         { label: t("missions.col.title"), render: (m) => h("a", { class: "clip", href: ctx.hrefMission(m.id), title: m.title }, m.title), sort: (m) => m.title.toLowerCase() },
-        { label: t("missions.col.kind"), cls: "fit", render: (m) => h("span", { class: "row" }, h("span", { class: "chip" }, tk("input", m.input_kind)), m.parent_mission_id ? h("span", { class: "chip", title: t("missions.rerun") }, icon("refresh")) : null), sort: (m) => m.input_kind },
+        { label: t("missions.col.kind"), cls: "opt fit", render: (m) => h("span", { class: "row" }, h("span", { class: "chip" }, tk("input", m.input_kind)), m.parent_mission_id ? h("span", { class: "chip", title: t("missions.rerun") }, icon("refresh")) : null), sort: (m) => m.input_kind },
         { label: t("missions.col.verdicts"), cls: "fit", render: (m) => verdicts(per(m).hypotheses) },
         { label: t("missions.col.findings"), cls: "fit", render: (m) => topSeverity(per(m).findings), sort: (m) => sum(per(m).findings) },
         { label: t("missions.col.gaps"), cls: "fit", render: (m) => (sum(per(m).gaps) ? h("span", { class: "badge tone-violet" }, icon("eyeoff"), String(sum(per(m).gaps))) : h("span", { class: "faint" }, "–")), sort: (m) => sum(per(m).gaps) },
-        { label: t("missions.col.leads"), cls: "fit num", render: (m) => ((per(m).leads || {}).open ? fmt.num(per(m).leads.open) : h("span", { class: "faint" }, "–")), sort: (m) => (per(m).leads || {}).open || 0 },
+        { label: t("missions.col.leads"), cls: "opt fit num", render: (m) => ((per(m).leads || {}).open ? fmt.num(per(m).leads.open) : h("span", { class: "faint" }, "–")), sort: (m) => (per(m).leads || {}).open || 0 },
         { label: t("missions.col.created"), cls: "fit", render: (m) => ui.time(m.created_at), sort: (m) => m.created_at },
-        { label: t("missions.col.by"), cls: "fit", render: (m) => ui.actor(m.created_by), sort: (m) => m.created_by },
+        { label: t("missions.col.by"), cls: "opt fit", render: (m) => ui.actor(m.created_by), sort: (m) => m.created_by },
       ], rows, { key: (m) => m.id, onOpen: (m) => ctx.go(["o", ctx.op.name, "m", m.id]), label: t("nav.missions"), empty: ui.empty(t("state.no_match"), null, { compact: true }) })];
     }, { lines: 8 });
   return [head, body];

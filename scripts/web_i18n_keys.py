@@ -39,7 +39,9 @@ def main() -> int:
         keys = set(json.loads((WEB / "i18n" / f"{lang}.json").read_text(encoding="utf-8")))
         missing = sorted(k for k in literal if k not in keys)
         missing += sorted(f"{p}.other" for p in plurals if f"{p}.other" not in keys)
-        missing += sorted(f"{p}.*" for p in prefixes if not any(k.startswith(p + ".") for k in keys))
+        missing += sorted(
+            f"{p}.*" for p in prefixes if not any(k.startswith(p + ".") for k in keys)
+        )
         known = literal | {f"{p}.{f}" for p in plurals for f in PLURAL_FORMS}
         unused = sorted(
             k for k in keys if k not in known and not any(k.startswith(p + ".") for p in prefixes)

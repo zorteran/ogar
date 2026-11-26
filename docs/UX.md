@@ -88,7 +88,7 @@ Każdy stan ma kolor **i** ikonę **i** etykietę tekstową.
 
 | Znaczenie | Wartości | Ciemny | Jasny | Ikona |
 |---|---|---|---|---|
-| Werdykt | potwierdzona | `#ff7a7a` | `#c0262d` | ◆ |
+| Werdykt | potwierdzona | `#ff7a7a` | `#ad1f26` | ◆ |
 | | odrzucona | `#5ad19a` | `#1b7f4d` | ○ |
 | | nierozstrzygnięta | `#f5b942` | `#8a5a00` | ◐ |
 | | w toku / otwarta | `#6fb3ff` / `--text-3` | `#1d5fbf` / `--text-3` | ◌ |
