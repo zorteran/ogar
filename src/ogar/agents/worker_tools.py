@@ -18,7 +18,7 @@ from ogar.agents.deps import Deps
 from ogar.agents.loop import Tool, ToolError
 from ogar.analytics import primitives
 from ogar.analytics.community_id import community_id_v1
-from ogar.analytics.render import render_cell, render_outcome, short_id
+from ogar.analytics.render import render_cell, render_outcome, short_id, with_hint
 from ogar.backends.base import NetSession, QueryLanguage
 from ogar.db.models import AgentStepRow, GraphNodeRow
 from ogar.domain.models import Actor, Operation, QueryContext, TimeRange
@@ -89,7 +89,7 @@ class WorkerContext:
 
     def rows(self, outcome: QueryOutcome) -> tuple[list[str], list[list[object]]]:
         if not outcome.ok or outcome.evidence_ref is None:
-            raise ToolError(f"query rejected: {outcome.reason}")
+            raise ToolError(f"query rejected: {outcome.reason}{with_hint(outcome.hint)}")
         return self.deps.query.load_rows(outcome.evidence_ref)
 
 

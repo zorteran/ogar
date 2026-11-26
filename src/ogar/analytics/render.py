@@ -46,9 +46,14 @@ def render_summary(summary: ResultSummary, *, rows: int = MAX_SAMPLE_ROWS) -> st
     return "\n".join(lines)
 
 
+def with_hint(hint: str | None) -> str:
+    """Suffix for a rejection text: a newline plus the repair hint, or nothing."""
+    return f"\nHINT: {hint}" if hint else ""
+
+
 def render_outcome(outcome: QueryOutcome) -> str:
     """What a worker sees after a query: status, ledger id and a bounded summary."""
     head = f"ledger_id: {short_id(outcome.ledger_id)} | status: {outcome.status.value}"
     if not outcome.ok or outcome.summary is None:
-        return f"{head}\nREJECTED: {outcome.reason}"
+        return f"{head}\nREJECTED: {outcome.reason}{with_hint(outcome.hint)}"
     return f"{head}\n{render_summary(outcome.summary)}"

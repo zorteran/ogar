@@ -178,9 +178,14 @@ def network_event(ts: dt.datetime, sport: int, entity: str) -> dict:
     }
 
 
-def build(seed: int) -> list[tuple[str, dict]]:
+def build(seed: int, span_hours: float = 2.0) -> list[tuple[str, dict]]:
+    """Benign noise is spread over ``span_hours`` ending now; planted events sit in the last two
+    hours. A longer span gives every host continuous telemetry over a multi-day window."""
     rng = random.Random(seed)
-    start = dt.datetime.now(dt.UTC) - dt.timedelta(hours=2)
+    now = dt.datetime.now(dt.UTC)
+    span = span_hours * 3600 - 600
+    noise_start = now - dt.timedelta(hours=span_hours)
+    start = now - dt.timedelta(hours=2)
     docs: list[tuple[str, dict]] = []
     for _ in range(400):
         host = rng.choice(HOSTS)
@@ -189,7 +194,12 @@ def build(seed: int) -> list[tuple[str, dict]]:
             (
                 PROCESS_INDEX,
                 process_event(
-                    start + dt.timedelta(seconds=rng.uniform(0, 6600)), host, parent, name, cmd, rng
+                    noise_start + dt.timedelta(seconds=rng.uniform(0, span)),
+                    host,
+                    parent,
+                    name,
+                    cmd,
+                    rng,
                 ),
             )
         )
@@ -199,7 +209,7 @@ def build(seed: int) -> list[tuple[str, dict]]:
                 (
                     SYSMON_INDEX,
                     lsass_access(
-                        start + dt.timedelta(seconds=rng.uniform(0, 6600)),
+                        noise_start + dt.timedelta(seconds=rng.uniform(0, span)),
                         host,
                         "MsMpEng.exe",
                         "C:\\ProgramData\\Microsoft\\Windows Defender\\Platform\\MsMpEng.exe",
@@ -325,6 +335,7 @@ def main() -> None:
     parser.add_argument("--es", default="http://127.0.0.1:9200")
     parser.add_argument("--password", default="ogar-lab-elastic")
     parser.add_argument("--seed", type=int, default=11)
+    parser.add_argument("--span-hours", type=float, default=2.0, help="spread of benign noise")
     args = parser.parse_args()
     auth = base64.b64encode(f"elastic:{args.password}".encode()).decode()
 
@@ -344,7 +355,7 @@ def main() -> None:
             call("DELETE", f"/{index}", b"")
         except urllib.error.HTTPError:
             pass
-    docs = build(args.seed)
+    docs = build(args.seed, args.span_hours)
     lines = []
     for index, doc in docs:
         lines.append(json.dumps({"index": {"_index": index}}))

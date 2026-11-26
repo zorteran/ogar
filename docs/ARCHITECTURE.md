@@ -73,6 +73,8 @@ jeden w `audit_log`.
    `rejected_budget`.
 5. **Pola** — identyfikatory z zapytania vs `field_caps` celu (heurystyka, podpowiada
    najbliższe nazwy).
+   Odrzucenie dostaje dodatkowo (tylko w prezentacji dla agenta) jedną deterministyczną
+   wskazówkę naprawczą z `guard/hints.py`; ledger i audyt przechowują surowy powód.
 6. **Dry-run** — ES|QL z `| LIMIT 0`, EQL z `size: 0`. To on rozstrzyga o poprawności;
    błąd → `rejected_validation` z komunikatem backendu i podpowiedziami z kroku 5. Backend bez
    dry-run: krok 5 jest wiążący.

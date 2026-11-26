@@ -11,6 +11,7 @@ from sqlalchemy import select
 from ogar.agents import prompts
 from ogar.agents.deps import Deps
 from ogar.agents.loop import Tool, ToolError, run_agent
+from ogar.analytics.render import with_hint
 from ogar.backends.base import QueryLanguage, QueryRequest
 from ogar.db.models import QueryLedgerRow
 from ogar.detection import artifacts
@@ -134,7 +135,10 @@ async def engineer_detection(
             max_rows=1,
         )
         if not probe.ok:
-            raise ToolError(f"the query was rejected ({probe.status.value}): {probe.reason}")
+            raise ToolError(
+                f"the query was rejected ({probe.status.value}): {probe.reason}"
+                f"{with_hint(probe.hint)}"
+            )
         validation = Validation(
             ok=True, checks=[f"{args.language} query accepted by the SIEM dry-run"]
         )

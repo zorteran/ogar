@@ -35,6 +35,7 @@ from ogar.domain.models import QueryContext, TimeRange
 from ogar.evidence import store as evidence
 from ogar.evidence.summary import ResultSummary, summarize
 from ogar.guard import esql_inspect, ppl_inspect
+from ogar.guard.hints import repair_hint
 from ogar.guard.policy import PolicyViolation, check_esql_policy
 from ogar.guard.scope import ScopeViolation, check_targets, check_time_range
 
@@ -65,6 +66,8 @@ class QueryOutcome(BaseModel):
     evidence_ref: str | None = None
     deep_link: str | None = None
     duration_ms: int | None = None
+    #: presentation-only repair hint for rejected queries; never stored in the ledger
+    hint: str | None = None
 
     @property
     def ok(self) -> bool:
@@ -356,6 +359,7 @@ class QueryService:
             evidence_ref=evidence_ref,
             deep_link=deep_link,
             duration_ms=duration_ms,
+            hint=repair_hint(language.value, status.value, reason) if reason else None,
         )
 
     def load_rows(self, evidence_ref: str) -> tuple[list[str], list[list[Any]]]:

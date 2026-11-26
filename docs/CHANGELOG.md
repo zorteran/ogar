@@ -12,6 +12,7 @@ Legenda weryfikacji: **LAB** = sprawdzone na labie z prawdziwym modelem i prawdz
 
 Weryfikacja na labie zostanie wykonana osobno; na razie wyłącznie testy automatyczne.
 
+- **Podpowiedzi naprawcze dla odrzuconych zapytań (**TEST**).** Nowy `guard/hints.py` (`repair_hint`): tabela regex → jedna krótka wskazówka po angielsku (nieznana funkcja ES|QL → poprawny idiom, agregat poza `STATS`, konflikt typów, nieznana kolumna, grupowanie, dataset użyty jako indeks, rzutowanie typów, `LIKE`, błędy parsera). Wskazówka trafia do agenta jako linia `HINT:` (`QueryOutcome.hint` → `render_outcome`, `rows()` w narzędziach workera, inżynier detekcji, MCP); `reject_reason` w ledgerze i audyt bez zmian, decyzje guarda nietknięte. Punkt odniesienia z laba: 154 z 701 zapytań odrzuconych przez walidację przed tą zmianą; efekt do zmierzenia na labie. Testy: `tests/unit/test_guard_hints.py`.
 - **Widoczność hostów (ADR-011).** `refuted` wymaga widoczności każdej modelowanej rodziny
   źródeł: sond sieciowych (pominięte `traffic` = `any`, już nie omija sprawdzenia) i agentów
   endpointowych (`DataSource.reporting_hosts`, węzeł `host_inventory`, `Hypothesis.hosts`,
