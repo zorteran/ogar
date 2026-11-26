@@ -116,3 +116,38 @@ async def request_publication(
             )
         )
     return rows
+
+
+async def request_issue(
+    deps: Deps,
+    operation: Operation,
+    mission_id: uuid.UUID,
+    candidate_ref: str,
+    *,
+    actor: Actor,
+    stage: str = "tuning",
+    note: str = "",
+) -> ActionRequestRow:
+    """Queue a GitLab issue tracking lifecycle work on a candidate. Waits for approval."""
+    assert deps.actuator is not None
+    cfg = deps.settings.detection.gitlab
+    if not cfg.url:
+        raise PublishError("no GitLab is configured (detection.gitlab.url): issues need one")
+    if stage not in cfg.lifecycle_labels:
+        raise PublishError(f"unknown stage {stage!r}; one of {', '.join(cfg.lifecycle_labels)}")
+    candidate = await find_candidate(deps, mission_id, candidate_ref)
+    title = candidate.props["title"]
+    body = describe(candidate, mission_id) + (f"\n\n### Note\n{note}" if note else "")
+    return await deps.actuator.request(
+        operation,
+        kind=actions.GITLAB_ISSUE,
+        summary=f"Issue ({stage}): {title}",
+        params={
+            "candidate": str(candidate.id),
+            "title": f"[{stage}] {title}",
+            "description": body,
+            "labels": [cfg.lifecycle_labels[stage]],
+        },
+        actor=actor,
+        mission_id=mission_id,
+    )

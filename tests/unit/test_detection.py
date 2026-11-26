@@ -413,3 +413,30 @@ async def test_kibana_writer_only_creates_disabled_rules_in_allowlisted_spaces()
     (request,) = seen
     assert request.url.path == "/s/dev/api/detection_engine/rules" and request.headers["kbn-xsrf"]
     assert json.loads(request.content)["enabled"] is False  # forced, whatever the caller asked
+
+
+async def test_issue_request_needs_gitlab_and_waits_for_approval(
+    deps: Deps, operation: Operation
+) -> None:
+    from ogar.detection.publish import request_issue
+
+    mission_id, finding = await _finding(deps, operation)
+    deps.llm = ScriptedLLM([call("propose_elastic_rule", **_spec().model_dump())])
+    node_id, _ = await engineer_detection(deps, operation, mission_id, finding)
+    deps.actuator = Actuator(deps.sessions, deps.settings)
+    deps.actuator.register(actions.GITLAB_ISSUE, actions.gitlab_issue)
+    allowed = operation.model_copy(
+        update={"scope": make_scope(allowed_actions=[actions.GITLAB_ISSUE])}
+    )
+    with pytest.raises(PublishError, match="no GitLab is configured"):
+        await request_issue(deps, allowed, mission_id, short(node_id), actor=ANALYST)
+    deps.settings.detection.gitlab.url = "https://gitlab.test"
+    with pytest.raises(PublishError, match="unknown stage"):
+        await request_issue(deps, allowed, mission_id, short(node_id), actor=ANALYST, stage="x")
+    with pytest.raises(ActionError, match="not allowed in operation"):
+        await request_issue(deps, operation, mission_id, short(node_id), actor=ANALYST)
+    row = await request_issue(
+        deps, allowed, mission_id, short(node_id), actor=ANALYST, note="too noisy on proxies"
+    )
+    assert row.status == "pending" and row.kind == actions.GITLAB_ISSUE
+    assert row.params["labels"] == ["DE::Tuning"] and "too noisy" in row.params["description"]

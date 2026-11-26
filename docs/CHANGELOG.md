@@ -8,6 +8,52 @@ Testy: 277 jednostkowych/kontraktowych/architektury + 22 integracyjne; ruff i my
 Legenda weryfikacji: **LAB** = sprawdzone na labie z prawdziwym modelem i prawdziwymi usługami;
 **TEST** = tylko testy automatyczne (mock LLM / atrapa API).
 
+## Po Etapie 7 — próby na żywo tego, co miało tylko testy — 2026-11-26
+
+Każdy punkt niżej był dotąd **TEST**. Próby na żywo znalazły błędy w czterech z pięciu obszarów.
+
+- **GitLab: merge request i issue — LAB.** GitLab CE 19.6.2 na osobnej VM, projekt
+  `soc/detection-rules`, token projektu z rolą Developer. Misja z alertu Suricaty → kandydat
+  sygnatury → `ogar detection publish` → przed zatwierdzeniem 0 MR-ów w GitLabie → po
+  `ogar action approve` MR nr 1: gałąź `ogar/<id>-…`, trzy pliki (reguła, opis triage, wynik
+  backtestu), etykieta `DE::Budowa`, `main` nietknięty. **Znalezione:** executor issue nie miał
+  żadnego wywołującego — doszło `ogar detection issue` (etykieta etapu cyklu życia, też za
+  bramką zatwierdzenia); issue nr 1 utworzone na żywo. **Ograniczenie:** ponowna publikacja
+  tego samego kandydata kończy się błędem „gałąź już istnieje" (akcja `failed`, nic nie
+  nadpisuje); aktualizacji istniejącego MR nie ma.
+- **TLS do Elasticsearch — LAB** (osobny kontener ES 9.3.0 z HTTPS i własnym CA). Z poprawnym
+  `ca_path` działa; bez CA, z obcym CA i przy niezgodnej nazwie hosta połączenie jest
+  odrzucane. **Poprawki:** ostrzeżenie w logu przy `verify_tls: false`; wspólny `tls_verify`
+  (koniec z przestarzałą formą httpx); klient LLM dostał `verify_tls` / `ca_path`, których nie
+  miał. Test integracyjny `tests/integration/test_tls.py` (6 przypadków). Klienci Kibany,
+  GitLaba i Arkime: opcje przeczytane w kodzie, bez próby z prawdziwym TLS.
+- **Paczka offline — LAB (częściowo).** `scripts/fetch_offline_bundle.sh` uruchomiony naprawdę:
+  2,1 GB, 8 obrazów, 70 kół, ATT&CK 20.1, sumy SHA-256 i `verify.sh`. **Poprawki:** skrypt
+  pobierał obrazy i koła dla platformy hosta (na Macu: arm64) — teraz `--platform`, domyślnie
+  linux/amd64; w paczce brakowało koła samego `ogar`; ścieżka offline w `Dockerfile` wskazywała
+  nieistniejący katalog. Instalacja z paczki w kontenerze amd64 z `--network none` przeszła
+  (`ogar --help`, parsowanie STIX). Nie sprawdzono: `ogar attack load` do bazy offline,
+  uruchomienia obrazów Elastic/Zeek/Suricata/Arkime na maszynie amd64.
+- **Arkime Hunt — LAB.** Nie dało się go w ogóle zamówić (executor bez wywołującego) i nie
+  działał (brak nagłówka `x-arkime-cookie`). Doszły `ogar action packet-hunt` i
+  `ogar action hunt-status`; akcja czeka na zatwierdzenie. Na labie: 180 sesji do hosta C2,
+  ciąg `/api/v1/checkin`, przeszukane 180, trafione 120. Zadanie skończyło jako `paused`
+  z błędem „node down": 60 sesji należy do starego importu pod inną nazwą węzła (wada danych
+  labu). Lab: `ARKIME__cronQueries` na viewerze i `lab/arkime_enable_hunt.sh` (uprawnienie
+  `packetSearch`). Zadań Hunt OGAR nie usuwa ani nie anuluje (denylista).
+- **Hunty cykliczne — LAB.** Demona nie ma: jest `ogar schedule run-due` wołane z crona albo
+  profilu compose (ADR-010). **Błędy:** dwa nakładające się wywołania odpalały tę samą misję
+  dwa razy (teraz slot jest zajmowany przed startem); harmonogram nie zostawiał wierszy audytu;
+  SIGTERM zabijał przebieg bez zwolnienia slotu. Na żywo: przebieg z przesuniętym oknem 24 h,
+  diff względem poprzedniego, brak ponownego odpalenia po restarcie. **Ograniczenia:** diff
+  porównuje ustalenia po tytule, a tytuły różnią się między przebiegami modelu, więc to samo
+  znalezisko bywa pokazane jako „nowe" i „zniknęło"; misja przerwana SIGTERM-em zostaje w
+  stanie `running` (do dokończenia przez `ogar mission resume`); najkrótszy interwał to 1 h.
+
+Nadal tylko **TEST**: embeddingi (na hoście modelu nie ma modelu embeddingów), runner SSH i
+Atomic Red Team, eksport DOCX, pełny `scripts/demo_stages.sh` jednym ciągiem, profil compose
+`scheduler`.
+
 ## Po Etapie 7 — karty pól i zapytania strukturalne — 2026-11-26
 
 **LAB — golden hunty na Qwen 3.5 27B, 11 × 3, operacja `eval-4`** (nowy punkt odniesienia w

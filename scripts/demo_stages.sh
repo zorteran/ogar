@@ -36,6 +36,7 @@ prepare() {
   [[ -f lab/pcap/baseline.pcap ]] || python3 lab/gen_sample_pcap.py lab/pcap/baseline.pcap --baseline --seed 3
   docker compose -f docker-compose.lab.yml --profile arkime --profile emulation up -d
   lab/replay_pcap.sh lab/pcap/sample.pcap --arkime
+  lab/arkime_enable_hunt.sh
   python3 lab/seed_host_events.py --span-hours 40   # continuous telemetry, or "no hits" proves nothing
   python3 lab/gen_cti_pdf.py
   keys

@@ -42,7 +42,13 @@ from ogar.dco.inventory import coverage as inventory_coverage
 from ogar.dco.terrain import TerrainError, import_terrain
 from ogar.detection import review as detection_review
 from ogar.detection.engineer import DetectionError, engineer_detection
-from ogar.detection.publish import PublishError, export_files, find_candidate, request_publication
+from ogar.detection.publish import (
+    PublishError,
+    export_files,
+    find_candidate,
+    request_issue,
+    request_publication,
+)
 from ogar.discovery.job import run_discovery
 from ogar.domain.models import Actor, Operation, QueryContext, Scope, TimeRange
 from ogar.emulation.atomics import load_tests
@@ -792,6 +798,33 @@ def detection_export(
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(data)
                 typer.echo(str(target))
+
+    _run(go)
+
+
+@detection_app.command("issue")
+def detection_issue(
+    operation: OperationOpt,
+    mission: MissionOpt,
+    candidate: str,
+    stage: Annotated[str, typer.Option("--stage", help="Lifecycle stage label.")] = "tuning",
+    note: Annotated[str, typer.Option("--note")] = "",
+    config: ConfigOpt = None,
+) -> None:
+    """Request a GitLab issue for lifecycle work on a candidate (after `ogar action approve`)."""
+    settings = load_settings(config)
+
+    async def go() -> None:
+        async with runtime(settings) as deps:
+            async with deps.sessions() as session:
+                op = await operations.get_operation(session, operation)
+            try:
+                row = await request_issue(
+                    deps, op, uuid.UUID(mission), candidate, actor=_actor(), stage=stage, note=note
+                )
+            except (PublishError, ActionError) as exc:
+                raise _fail(str(exc)) from exc
+            typer.echo(f"requested {row.id} [{row.kind}] pending approval: {row.summary}")
 
     _run(go)
 
