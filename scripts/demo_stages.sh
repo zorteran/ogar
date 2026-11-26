@@ -47,6 +47,7 @@ prepare() {
   ogar discover -o "$OP" >/dev/null
   ogar sensor set -o "$OP" --name sonda-lab-01 --direction north-south --tls metadata --segment LAN >/dev/null
   ogar sensor list -o "$OP"
+  ogar inventory import -o "$OP" lab/inventory.txt
   ogar terrain import -o "$OP" lab/terrain.csv
   ogar baseline compute -o "$OP" --label reference
 }

@@ -5,6 +5,9 @@ Baseline process activity on a handful of hosts plus two planted behaviours:
   * T1059.001 - WINWORD.EXE spawning powershell.exe with an encoded command (host ws-07)
   * T1003.001 - procdump64.exe opening lsass.exe with full access (host srv-02), next to the
     benign, low-privilege LSASS access every Windows box shows
+  * T1547.001 - reg.exe adding a Run key (host ws-11)
+  * T1070.001 - wevtutil.exe clearing the Security and System logs (host srv-02)
+The benign noise contains no scheduled-task activity (schtasks.exe); golden hunts rely on that.
 
 Usage: seed_host_events.py [--es http://127.0.0.1:9200] [--password ...] [--seed N]
 """
@@ -279,6 +282,40 @@ def build(seed: int) -> list[tuple[str, dict]]:
     for i in range(60):
         docs.append(
             (NETWORK_INDEX, network_event(start + dt.timedelta(seconds=60 * i), 40000 + i, entity))
+        )
+    # planted last so the RNG draws of every event above stay unchanged
+    # planted: Run-key persistence
+    t3 = start + dt.timedelta(minutes=83)
+    docs.append(
+        (
+            PROCESS_INDEX,
+            process_event(
+                t3,
+                "ws-11",
+                "cmd.exe",
+                "reg.exe",
+                "reg add HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run "
+                "/v OneDriveSync /t REG_SZ "
+                "/d C:\\Users\\m.kaczmarek\\AppData\\Roaming\\sync.exe /f",
+                rng,
+            ),
+        )
+    )
+    # planted: event log clearing
+    t4 = start + dt.timedelta(minutes=95)
+    for offset, log in ((0, "Security"), (6, "System")):
+        docs.append(
+            (
+                PROCESS_INDEX,
+                process_event(
+                    t4 + dt.timedelta(seconds=offset),
+                    "srv-02",
+                    "cmd.exe",
+                    "wevtutil.exe",
+                    f"wevtutil cl {log}",
+                    rng,
+                ),
+            )
         )
     return docs
 

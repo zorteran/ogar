@@ -23,6 +23,17 @@ Weryfikacja na labie zostanie wykonana osobno; na razie wyłącznie testy automa
 - Hunty cykliczne zachowują `hosts` hipotezy. Archiwum operacji niesie `host_inventory`.
 - Testy: nowy `tests/unit/test_host_visibility.py`, asercja kontraktowa na `host_names`
   (pamięć; Elastic/OpenSearch w `-m integration` — nieuruchamiane).
+- **Harness golden huntów jako bramka jakości (**TEST**).** `ogar eval` ma `--repeat N`,
+  `--tag`, `--baseline`, `--save-baseline`, `--no-compare`; agregat per hunt (pass rate, recall,
+  tokeny średnio/min/max, zapytania, odrzucenia, czas, wymuszone zamknięcia, błędy) i porównanie
+  z `evals/baseline.json` (regresja: niższy pass rate, brak huntu bazowego w przebiegu bez
+  filtrów, tokeny >25% powyżej bazy — te ostatnie jako ostrzeżenie, ale kod wyjścia nadal 1).
+  Każdy nieudany przebieg wypisuje powody (`HuntScore.reasons`); nowe pole `expect_gap_kinds`.
+- 11 huntów (było 5): negatywne (brute force SSH, schtasks w całym środowisku i na ws-01),
+  luka (Kerberoasting) oraz dwa nowe pozytywne (klucz Run, czyszczenie dzienników). Dane lab:
+  `lab/seed_host_events.py` sadzi reg.exe (ws-11) i wevtutil (srv-02); `lab/inventory.txt`
+  (hosty bez agenta) importuje `scripts/demo_stages.sh prepare`. Baseline powstanie dopiero
+  z przebiegu na labie.
 
 ## Etap 7 — Operacjonalizacja
 

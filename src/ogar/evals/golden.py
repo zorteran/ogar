@@ -40,6 +40,10 @@ class GoldenHunt(BaseModel):
     expect_gap: bool = False
     #: verdicts that must not appear on any hypothesis
     forbid_verdicts: list[str] = Field(default_factory=list)
+    #: free-form labels for filtering (`positive`, `negative`, `gap`)
+    tags: list[str] = Field(default_factory=list)
+    #: every one of these `Gap.missing` values must be present among the mission's gaps
+    expect_gap_kinds: list[str] = Field(default_factory=list)
 
 
 class HuntScore(BaseModel):
@@ -61,11 +65,94 @@ class HuntScore(BaseModel):
     forced_close: bool
     mission_id: str
     error: str | None = None
+    #: why the run failed (empty when it passed)
+    reasons: list[str] = Field(default_factory=list)
+
+
+class HuntAggregate(BaseModel):
+    id: str
+    runs: int
+    pass_rate: float
+    verdict_ok_rate: float
+    mean_recall: float
+    mean_tokens: float
+    min_tokens: int
+    max_tokens: int
+    mean_queries: float
+    mean_rejected_ratio: float
+    mean_seconds: float
+    forced_close: int
+    errors: int
+
+
+class Baseline(BaseModel):
+    model: str
+    created_at: str
+    repeat: int
+    hunts: dict[str, HuntAggregate]
+
+
+class Regression(BaseModel):
+    hunt: str
+    kind: Literal["pass_rate", "tokens", "missing"]
+    detail: str
+
+    @property
+    def is_warning(self) -> bool:
+        """Token growth is reported as a warning; it still fails the eval run."""
+        return self.kind == "tokens"
 
 
 def load_golden(path: Path) -> list[GoldenHunt]:
     data = yaml.safe_load(path.read_text(encoding="utf-8"))
     return [GoldenHunt.model_validate(item) for item in data["hunts"]]
+
+
+def judge(
+    hunt: GoldenHunt,
+    *,
+    verdicts: list[str],
+    haystack: str,
+    gap_kinds: list[str],
+    error: str | None,
+) -> tuple[bool, float, bool, list[str]]:
+    """Pure scoring: (verdict_ok, recall, gap_ok, reasons). `haystack` must be lower-case."""
+    reasons: list[str] = []
+    missing = [e for e in hunt.expect_entities if e.lower() not in haystack]
+    recall = 1.0 - len(missing) / len(hunt.expect_entities) if hunt.expect_entities else 1.0
+    if missing:
+        reasons.append(f"missing entities: {', '.join(missing)}")
+    forbidden = sorted(set(verdicts) & set(hunt.forbid_verdicts))
+    if forbidden:
+        reasons.append(f"forbidden verdict present: {', '.join(forbidden)}")
+    verdict_present = hunt.expect_verdict in verdicts
+    if not verdict_present:
+        reasons.append(
+            f"verdict mismatch: expected {hunt.expect_verdict}, got {', '.join(verdicts) or 'none'}"
+        )
+    verdict_ok = verdict_present and not forbidden
+    gap_ok = True
+    if hunt.expect_gap and not gap_kinds:
+        gap_ok = False
+        reasons.append("missing gap: expected at least one gap")
+    absent = [k for k in hunt.expect_gap_kinds if k not in gap_kinds]
+    if absent:
+        gap_ok = False
+        reasons.append(
+            f"missing gap kind: {', '.join(absent)} (got {', '.join(gap_kinds) or 'none'})"
+        )
+    if error is not None:
+        reasons.append(f"error: {error}")
+    return verdict_ok, recall, gap_ok, reasons
+
+
+def select_hunts(
+    hunts: list[GoldenHunt], only: list[str] | None = None, tags: list[str] | None = None
+) -> list[GoldenHunt]:
+    """Hunts matching `only` (ids) and, if given, carrying at least one of `tags`."""
+    return [
+        h for h in hunts if (not only or h.id in only) and (not tags or set(tags) & set(h.tags))
+    ]
 
 
 async def run_golden(deps: Deps, operation: Operation, hunt: GoldenHunt) -> HuntScore:
@@ -92,10 +179,10 @@ async def run_golden(deps: Deps, operation: Operation, hunt: GoldenHunt) -> Hunt
         f"{f.props['title']} {f.props['description']} {' '.join(f.props['entities'])}"
         for f in findings
     ).lower()
-    hits = [e for e in hunt.expect_entities if e.lower() in haystack]
-    recall = len(hits) / len(hunt.expect_entities) if hunt.expect_entities else 1.0
-    verdict_ok = hunt.expect_verdict in verdicts and not set(verdicts) & set(hunt.forbid_verdicts)
-    gap_ok = bool(snapshot.of("gap")) or not hunt.expect_gap
+    gap_kinds = [g.props["missing"] for g in snapshot.of("gap")]
+    verdict_ok, recall, gap_ok, reasons = judge(
+        hunt, verdicts=verdicts, haystack=haystack, gap_kinds=gap_kinds, error=error
+    )
     async with deps.sessions() as session:
         ledger = (
             (
@@ -127,26 +214,187 @@ async def run_golden(deps: Deps, operation: Operation, hunt: GoldenHunt) -> Hunt
         forced_close=forced,
         mission_id=str(mission.id),
         error=error,
+        reasons=reasons,
     )
 
 
-def write_results(scores: list[HuntScore], out_dir: Path, model: str) -> Path:
+def _mean(values: list[float]) -> float:
+    return sum(values) / len(values) if values else 0.0
+
+
+def aggregate(scores: list[HuntScore]) -> list[HuntAggregate]:
+    """Per-hunt statistics over repeated runs, in first-seen hunt order."""
+    grouped: dict[str, list[HuntScore]] = {}
+    for s in scores:
+        grouped.setdefault(s.id, []).append(s)
+    result = []
+    for hunt_id, runs in grouped.items():
+        tokens = [r.prompt_tokens + r.completion_tokens for r in runs]
+        result.append(
+            HuntAggregate(
+                id=hunt_id,
+                runs=len(runs),
+                pass_rate=round(_mean([float(r.passed) for r in runs]), 3),
+                verdict_ok_rate=round(_mean([float(r.verdict_ok) for r in runs]), 3),
+                mean_recall=round(_mean([r.recall for r in runs]), 3),
+                mean_tokens=round(_mean([float(t) for t in tokens]), 1),
+                min_tokens=min(tokens),
+                max_tokens=max(tokens),
+                mean_queries=round(_mean([float(r.queries) for r in runs]), 2),
+                mean_rejected_ratio=round(_mean([r.rejected_ratio for r in runs]), 3),
+                mean_seconds=round(_mean([r.seconds for r in runs]), 1),
+                forced_close=sum(1 for r in runs if r.forced_close),
+                errors=sum(1 for r in runs if r.error is not None),
+            )
+        )
+    return result
+
+
+def compare(
+    current: list[HuntAggregate],
+    baseline: Baseline,
+    *,
+    token_tolerance: float = 0.25,
+    pass_rate_tolerance: float = 0.0,
+    check_missing: bool = False,
+) -> list[Regression]:
+    """Regressions of `current` against `baseline`.
+
+    `check_missing` must be set only for an unfiltered run: a hunt present in the baseline but
+    absent from a filtered run is not a regression.
+    """
+    by_id = {a.id: a for a in current}
+    found: list[Regression] = []
+    for hunt_id, base in baseline.hunts.items():
+        cur = by_id.get(hunt_id)
+        if cur is None:
+            if check_missing:
+                found.append(Regression(hunt=hunt_id, kind="missing", detail="not run"))
+            continue
+        if cur.pass_rate < base.pass_rate - pass_rate_tolerance:
+            found.append(
+                Regression(
+                    hunt=hunt_id,
+                    kind="pass_rate",
+                    detail=f"pass rate {cur.pass_rate:.2f} < baseline {base.pass_rate:.2f}",
+                )
+            )
+        if base.mean_tokens > 0 and cur.mean_tokens > base.mean_tokens * (1 + token_tolerance):
+            found.append(
+                Regression(
+                    hunt=hunt_id,
+                    kind="tokens",
+                    detail=(
+                        f"mean tokens {cur.mean_tokens:.0f} > baseline {base.mean_tokens:.0f} "
+                        f"(+{cur.mean_tokens / base.mean_tokens - 1:.0%}, "
+                        f"tolerance {token_tolerance:.0%})"
+                    ),
+                )
+            )
+    return found
+
+
+def new_hunts(current: list[HuntAggregate], baseline: Baseline) -> list[str]:
+    """Hunt ids in the run that the baseline does not know (reported, not regressions)."""
+    return [a.id for a in current if a.id not in baseline.hunts]
+
+
+def make_baseline(aggregates: list[HuntAggregate], model: str, repeat: int) -> Baseline:
+    return Baseline(
+        model=model,
+        created_at=datetime.now(UTC).isoformat(),
+        repeat=repeat,
+        hunts={a.id: a for a in aggregates},
+    )
+
+
+def save_baseline(baseline: Baseline, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(baseline.model_dump_json(indent=2) + "\n", encoding="utf-8")
+
+
+def load_baseline(path: Path) -> Baseline:
+    return Baseline.model_validate_json(path.read_text(encoding="utf-8"))
+
+
+def write_results(
+    scores: list[HuntScore],
+    out_dir: Path,
+    model: str,
+    aggregates: list[HuntAggregate] | None = None,
+) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / f"golden-{datetime.now(UTC):%Y%m%dT%H%M%S}-{uuid.uuid4().hex[:6]}.json"
     path.write_text(
-        json.dumps({"model": model, "scores": [s.model_dump() for s in scores]}, indent=2),
+        json.dumps(
+            {
+                "model": model,
+                "scores": [s.model_dump() for s in scores],
+                "aggregates": [a.model_dump() for a in (aggregates or aggregate(scores))],
+            },
+            indent=2,
+        ),
         encoding="utf-8",
     )
     return path
 
 
 def render_table(scores: list[HuntScore]) -> str:
-    head = f"{'hunt':24} {'pass':5} {'verdicts':28} {'recall':6} {'q':>3} {'rej':>4} {'tokens':>9} {'sec':>6}"
+    head = f"{'hunt':28} {'pass':5} {'verdicts':28} {'recall':6} {'q':>3} {'rej':>4} {'tokens':>9} {'sec':>6}"
     lines = [head, "-" * len(head)]
     for s in scores:
         lines.append(
-            f"{s.id:24} {'PASS' if s.passed else 'FAIL':5} {','.join(s.verdicts)[:28]:28} "
+            f"{s.id:28} {'PASS' if s.passed else 'FAIL':5} {','.join(s.verdicts)[:28]:28} "
             f"{s.recall:<6} {s.queries:>3} {s.rejected_ratio:>4} "
             f"{s.prompt_tokens + s.completion_tokens:>9} {s.seconds:>6}"
         )
+    return "\n".join(lines)
+
+
+def render_failures(scores: list[HuntScore]) -> str:
+    """One block per failed run with the reasons; empty when everything passed."""
+    lines = []
+    for s in scores:
+        if s.passed:
+            continue
+        lines.append(f"FAIL {s.id} (mission {s.mission_id})")
+        lines.extend(f"    - {r}" for r in s.reasons or ["unknown"])
+    return "\n".join(lines)
+
+
+def render_aggregate(aggregates: list[HuntAggregate]) -> str:
+    head = (
+        f"{'hunt':28} {'runs':>4} {'pass':>5} {'verd':>5} {'recall':>6} "
+        f"{'tok mean':>9} {'min':>8} {'max':>8} {'q':>5} {'rej':>5} {'sec':>6} {'forced':>6} {'err':>3}"
+    )
+    lines = [head, "-" * len(head)]
+    for a in aggregates:
+        lines.append(
+            f"{a.id:28} {a.runs:>4} {a.pass_rate:>5.2f} {a.verdict_ok_rate:>5.2f} "
+            f"{a.mean_recall:>6.2f} {a.mean_tokens:>9.0f} {a.min_tokens:>8} {a.max_tokens:>8} "
+            f"{a.mean_queries:>5.1f} {a.mean_rejected_ratio:>5.2f} {a.mean_seconds:>6.1f} "
+            f"{a.forced_close:>6} {a.errors:>3}"
+        )
+    return "\n".join(lines)
+
+
+def render_comparison(
+    current: list[HuntAggregate], baseline: Baseline, regressions: list[Regression]
+) -> str:
+    bad = {r.hunt for r in regressions}
+    head = f"{'hunt':28} {'pass now/base':>14} {'tokens now/base':>20} {'status':8}"
+    lines = [f"baseline: {baseline.model}, {baseline.created_at}, repeat={baseline.repeat}", head]
+    lines.append("-" * len(head))
+    for a in current:
+        base = baseline.hunts.get(a.id)
+        if base is None:
+            lines.append(f"{a.id:28} {'-':>14} {'-':>20} {'new':8}")
+            continue
+        lines.append(
+            f"{a.id:28} {f'{a.pass_rate:.2f}/{base.pass_rate:.2f}':>14} "
+            f"{f'{a.mean_tokens:.0f}/{base.mean_tokens:.0f}':>20} "
+            f"{'REGRESS' if a.id in bad else 'ok':8}"
+        )
+    for r in regressions:
+        lines.append(f"{'WARNING' if r.is_warning else 'REGRESSION'} {r.hunt}: {r.detail}")
     return "\n".join(lines)

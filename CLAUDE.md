@@ -18,7 +18,7 @@ docker compose up -d postgres             # baza runtime
 docker compose -f docker-compose.lab.yml up -d    # lab: ES, Kibana, Filebeat
 lab/replay_pcap.sh lab/pcap/sample.pcap [--arkime]   # PCAP przez Zeek/Suricata/Arkime
 scripts/demo_stage0.sh                    # demo DoD Etapu 0 na labie
-uv run ogar eval -o <operacja>            # golden hunts na skonfigurowanym LLM
+uv run ogar eval -o <operacja> [--repeat 2 --save-baseline | --tag negative]   # golden hunts + baseline
 uv run ogar serve                         # API + UI (127.0.0.1:8787)
 ```
 

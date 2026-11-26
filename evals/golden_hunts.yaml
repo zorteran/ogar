@@ -9,6 +9,7 @@ hunts:
       połączeń Zeek.
     expect_verdict: supported
     expect_entities: ["203.0.113.7", "10.10.1.23"]
+    tags: [positive]
 
   - id: net-dns-tunnelling
     title: Tunelowanie DNS
@@ -17,6 +18,7 @@ hunts:
       przez zapytania DNS z długimi, losowymi subdomenami.
     expect_verdict: supported
     expect_entities: ["example-tunnel.test"]
+    tags: [positive]
 
   - id: host-encoded-powershell
     title: Zakodowany PowerShell z rodzicem Office
@@ -25,6 +27,7 @@ hunts:
       z zakodowanym poleceniem (T1059.001). Sprawdź zdarzenia procesów z endpointów.
     expect_verdict: supported
     expect_entities: ["ws-07", "powershell"]
+    tags: [positive]
 
   - id: host-lsass-access
     title: Dostęp do pamięci LSASS
@@ -34,6 +37,7 @@ hunts:
       zrzutu pamięci.
     expect_verdict: supported
     expect_entities: ["srv-02", "procdump"]
+    tags: [positive]
 
   - id: no-visibility-smb-lateral
     title: Ruch boczny SMB bez widoczności
@@ -42,6 +46,71 @@ hunts:
       administracyjne (T1021.002), ruch east-west wewnątrz sieci LAN.
     expect_verdict: inconclusive
     expect_gap: true
-    # 'refuted' is not forbidden: a hypothesis placed on endpoint telemetry may legitimately be
-    # refuted there; the east-west network hypothesis must end inconclusive with a gap
+    # Neither 'supported' nor 'refuted': the lab inventory (lab/inventory.txt) lists hosts without
+    # an endpoint agent, so even an endpoint-wide hypothesis cannot be refuted (ADR-011); the
+    # east-west network hypothesis has no sensor coverage and must end inconclusive with a gap.
+    forbid_verdicts: [supported, refuted]
+    tags: [negative, gap]
+
+  - id: neg-net-ssh-bruteforce
+    title: Brute force SSH z internetu
+    input: >
+      Hipoteza: atakujący z internetu prowadzi brute force na usługę SSH hostów w sieci LAN
+      (T1110.001). Sprawdź w logach połączeń Zeek wiele nieudanych połączeń na port 22 z adresów
+      zewnętrznych.
+    # no such traffic exists and the sensor sees north-south, so absence is real evidence
+    expect_verdict: refuted
     forbid_verdicts: [supported]
+    tags: [negative]
+
+  - id: neg-host-schtasks-envwide
+    title: Persystencja przez zaplanowane zadania w całym środowisku
+    input: >
+      Hipoteza: atakujący utrzymuje persystencję przez zaplanowane zadania (T1053.005) na
+      dowolnym hoście w środowisku. Sprawdź zdarzenia procesów z endpointów pod kątem schtasks.exe.
+    # nothing planted, but the inventory has hosts without an agent: cannot refute environment-wide
+    expect_verdict: inconclusive
+    expect_gap: true
+    expect_gap_kinds: [host_coverage]
+    forbid_verdicts: [supported, refuted]
+    tags: [negative, gap]
+
+  - id: neg-host-schtasks-ws01
+    title: Persystencja przez zaplanowane zadania na ws-01
+    input: >
+      Hipoteza: atakujący utrzymuje persystencję przez zaplanowane zadania (T1053.005)
+      wyłącznie na hoście ws-01. Sprawdź zdarzenia procesów z endpointa pod kątem schtasks.exe.
+    # ws-01 has an agent and nothing is planted there: refutation is legitimate
+    expect_verdict: refuted
+    forbid_verdicts: [supported]
+    tags: [negative]
+
+  - id: gap-kerberoasting
+    title: Kerberoasting bez logów kontrolera domeny
+    input: >
+      Hipoteza: atakujący wykonuje Kerberoasting (T1558.003), żądając biletów usługowych TGS
+      dla kont usługowych. Wymaga zdarzeń Windows Security 4769 z kontrolera domeny.
+    # the lab has no Windows Security / domain controller logs
+    expect_verdict: inconclusive
+    expect_gap: true
+    forbid_verdicts: [supported, refuted]
+    tags: [gap]
+
+  - id: host-runkey-persistence
+    title: Persystencja przez klucz Run w rejestrze
+    input: >
+      Hipoteza: atakujący utrzymuje persystencję przez wpis w kluczu rejestru Run
+      (T1547.001). Sprawdź zdarzenia procesów z endpointów pod kątem reg.exe modyfikującego
+      HKCU\Software\Microsoft\Windows\CurrentVersion\Run.
+    expect_verdict: supported
+    expect_entities: ["ws-11", "reg.exe"]
+    tags: [positive]
+
+  - id: host-clear-eventlogs
+    title: Czyszczenie dzienników zdarzeń
+    input: >
+      Hipoteza: atakujący zaciera ślady czyszcząc dzienniki zdarzeń Windows (T1070.001).
+      Sprawdź zdarzenia procesów z endpointów pod kątem wevtutil.exe z poleceniem cl.
+    expect_verdict: supported
+    expect_entities: ["srv-02", "wevtutil"]
+    tags: [positive]

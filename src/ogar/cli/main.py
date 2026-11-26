@@ -47,7 +47,22 @@ from ogar.domain.models import Actor, Operation, QueryContext, Scope, TimeRange
 from ogar.emulation.atomics import load_tests
 from ogar.emulation.service import EmulationError, request_emulation
 from ogar.emulation.service import verify as verify_emulation
-from ogar.evals.golden import load_golden, render_table, run_golden, write_results
+from ogar.evals.golden import (
+    aggregate,
+    compare,
+    load_baseline,
+    load_golden,
+    make_baseline,
+    new_hunts,
+    render_aggregate,
+    render_comparison,
+    render_failures,
+    render_table,
+    run_golden,
+    save_baseline,
+    select_hunts,
+    write_results,
+)
 from ogar.evidence.store import FilesystemEvidenceStore
 from ogar.export.docx import markdown_to_docx
 from ogar.graphs import store as graph_store
@@ -453,11 +468,32 @@ def eval_run(
     only: Annotated[
         list[str] | None, typer.Option("--only", help="Run only these hunt ids")
     ] = None,
+    tag: Annotated[
+        list[str] | None, typer.Option("--tag", help="Run only hunts with this tag (repeatable)")
+    ] = None,
+    repeat: Annotated[int, typer.Option("--repeat", min=1, help="Runs per hunt")] = 1,
+    baseline: Annotated[Path, typer.Option("--baseline", help="Baseline JSON")] = Path(
+        "evals/baseline.json"
+    ),
+    save_baseline_flag: Annotated[
+        bool,
+        typer.Option("--save-baseline", help="Write this run's aggregate to the baseline path"),
+    ] = False,
+    no_compare: Annotated[
+        bool, typer.Option("--no-compare", help="Do not compare with the baseline")
+    ] = False,
     config: ConfigOpt = None,
 ) -> None:
-    """Run golden hunts end to end and print the metrics."""
+    """Run golden hunts end to end and print the metrics.
+
+    Exit code 1 if any run failed OR the aggregate regressed against the baseline (lower pass
+    rate, a baseline hunt missing from an unfiltered run, or mean tokens up more than 25% -
+    the token case is printed as a warning but still fails the command). With --save-baseline
+    the comparison is skipped and the baseline is overwritten.
+    """
     settings = load_settings(config)
-    hunts = [h for h in load_golden(golden) if not only or h.id in only]
+    hunts = select_hunts(load_golden(golden), only, tag)
+    unfiltered = not only and not tag
 
     async def go() -> bool:
         scores = []
@@ -465,13 +501,32 @@ def eval_run(
             async with deps.sessions() as session:
                 op = await operations.get_operation(session, operation)
             for hunt in hunts:
-                typer.echo(f"running {hunt.id} ...")
-                scores.append(await run_golden(deps, op, hunt))
-                typer.echo(f"  -> {'PASS' if scores[-1].passed else 'FAIL'} {scores[-1].verdicts}")
+                for i in range(repeat):
+                    typer.echo(f"running {hunt.id} [{i + 1}/{repeat}] ...")
+                    scores.append(await run_golden(deps, op, hunt))
+                    typer.echo(
+                        f"  -> {'PASS' if scores[-1].passed else 'FAIL'} {scores[-1].verdicts}"
+                    )
+        aggregates = aggregate(scores)
+        model = settings.llm.model_for("worker")
         typer.echo(render_table(scores))
-        path = write_results(scores, Path("var/evals"), settings.llm.model_for("worker"))
-        typer.echo(f"results: {path}")
-        return all(s.passed for s in scores)
+        failures = render_failures(scores)
+        if failures:
+            typer.echo("\n" + failures)
+        typer.echo("\n" + render_aggregate(aggregates))
+        typer.echo(f"results: {write_results(scores, Path('var/evals'), model, aggregates)}")
+        regressed = False
+        if save_baseline_flag:
+            save_baseline(make_baseline(aggregates, model, repeat), baseline)
+            typer.echo(f"baseline saved: {baseline}")
+        elif not no_compare and baseline.exists():
+            base = load_baseline(baseline)
+            regressions = compare(aggregates, base, check_missing=unfiltered)
+            typer.echo("\n" + render_comparison(aggregates, base, regressions))
+            for hunt_id in new_hunts(aggregates, base):
+                typer.echo(f"new hunt (not in baseline): {hunt_id}")
+            regressed = bool(regressions)
+        return all(s.passed for s in scores) and not regressed
 
     if not _run(go):
         raise typer.Exit(code=1)

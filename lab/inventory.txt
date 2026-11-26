@@ -1,0 +1,10 @@
+# Lab host inventory: the five hosts that report endpoint telemetry (lab/seed_host_events.py)
+# plus ws-15 and srv-03, which have NO endpoint agent. They exist so that environment-wide
+# endpoint hypotheses cannot be refuted (host_coverage gap, ADR-011).
+ws-01
+ws-02
+ws-07
+ws-11
+srv-02
+ws-15
+srv-03
