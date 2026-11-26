@@ -25,3 +25,7 @@ Dokumentacja: [architektura](docs/ARCHITECTURE.md), [model danych](docs/DATA_MOD
 [ADR-y](docs/adr/), [wdrożenie i hardening](docs/DEPLOYMENT.md), [changelog](docs/CHANGELOG.md). Zasady pracy w repo: [CLAUDE.md](CLAUDE.md).
 
 OGAR nie prowadzi response — wykrywa, dokumentuje i rekomenduje.
+
+## Licencja
+
+[AGPL-3.0-or-later](LICENSE).

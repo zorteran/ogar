@@ -3,6 +3,8 @@ name = "ogar"
 version = "0.1.0"
 description = "OGAR - multi-agent threat hunting, detection engineering and DCO support (air-gapped, read-only by default)"
 requires-python = ">=3.12,<3.13"
+license = "AGPL-3.0-or-later"
+license-files = ["LICENSE"]
 dependencies = [
     "fastapi>=0.115",
     "uvicorn>=0.30",
