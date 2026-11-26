@@ -103,7 +103,9 @@ class EsqlArgs(BaseModel):
 class FindFieldsArgs(BaseModel):
     contains: str = Field(description="Substring of the field name, e.g. 'dns.question'.")
     dataset: str | None = Field(
-        default=None, description="If set, also count non-null values per field in this dataset."
+        default=None,
+        description="If set, also count documents with a value per field in this dataset "
+        "(fields that are mapped but empty are marked EMPTY).",
     )
 
 
@@ -204,7 +206,9 @@ class LeadArgs(BaseModel):
 
 class GapArgs(BaseModel):
     description: str
-    missing: Literal["data_source", "sensor_visibility", "field", "retention", "other"]
+    missing: Literal[
+        "data_source", "sensor_visibility", "host_coverage", "field", "retention", "other"
+    ]
     subject: str | None = Field(default=None, description="Dataset or sensor name concerned.")
 
 
@@ -237,16 +241,27 @@ def build_worker_tools(ctx: WorkerContext, profile: str) -> list[Tool]:
             return f"no field name contains {args.contains!r}"
         if args.dataset is None:
             return "\n".join(f"{n} ({'/'.join(fields[n].types)})" for n in matches)
+        listing = "\n".join(f"{n} ({'/'.join(fields[n].types)})" for n in matches)
         counted = matches[:15]
         stats = ", ".join(f"c{i} = COUNT({f})" for i, f in enumerate(counted))
         outcome = await ctx.esql(
             f"FROM {ctx.source} | WHERE event.dataset == {_quote(_dataset(args.dataset))} "
             f"| STATS total = COUNT(*), {stats}"
         )
-        columns, rows = ctx.rows(outcome)
+        try:
+            columns, rows = ctx.rows(outcome)
+        except ToolError as exc:
+            return f"{listing}\n(population unknown: {exc})"
         row = dict(zip(columns, rows[0], strict=False)) if rows else {}
-        lines = [f"dataset {args.dataset}: {row.get('total', 0)} documents; non-null values:"]
-        lines += [f"  {f}: {row.get(f'c{i}', 0)}" for i, f in enumerate(counted)]
+        total = row.get("total", 0)
+        lines = [f"dataset {args.dataset}: {total} documents; documents with a value per field:"]
+        for i, f in enumerate(counted):
+            n = row.get(f"c{i}", 0)
+            mark = "  EMPTY (mapped but never populated - do not query it)" if not n else ""
+            lines.append(f"  {f} ({'/'.join(fields[f].types)}): {n}{mark}")
+        lines += [
+            f"  {f} ({'/'.join(fields[f].types)}): population not checked" for f in matches[15:]
+        ]
         return "\n".join(lines)
 
     async def stack_values(args: StackArgs) -> str:

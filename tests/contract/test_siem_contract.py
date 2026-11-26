@@ -129,6 +129,9 @@ async def test_discover_reports_datasets_sensors_and_community_id(siem: SiemBack
     assert zeek.observer_names == ["sonda-dmz"] and "zeek" in zeek.namespaces
     endpoint = by_name["endpoint.events.process"]
     assert endpoint.community_id_count == 0 and endpoint.host_os_types == ["windows"]
+    # endpoint-like datasets report which hosts send telemetry (host-coverage visibility)
+    assert endpoint.host_names == ["ws-01"] and endpoint.host_count == 1
+    assert zeek.host_names == [] and zeek.host_count == 0
 
 
 async def test_list_rules_returns_a_list(siem: SiemBackend) -> None:

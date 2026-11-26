@@ -5,8 +5,9 @@ Every rule that must hold regardless of what a model says lives here, not in a p
 * technique IDs must be valid in the local ATT&CK bundle;
 * an observation must point at a successful ledger row with stored evidence;
 * a finding must point at observations of the same mission;
-* a hypothesis cannot be ``refuted`` when its telemetry is missing or no sensor can see the
-  traffic it is about - only ``inconclusive``, and a ``gap`` is recorded.
+* a hypothesis cannot be ``refuted`` when its telemetry is missing, no sensor can see the
+  traffic it is about, or some hosts it is about send no endpoint telemetry - only
+  ``inconclusive``, and a ``gap`` is recorded (ADR-011).
 
 Agents refer to nodes and ledger rows by the first 8 hex characters of their id.
 """
@@ -32,6 +33,7 @@ from ogar.graphs.kinds import (
     Finding,
     Gap,
     Graph,
+    HostInventory,
     Hypothesis,
     Intent,
     Lead,
@@ -40,11 +42,31 @@ from ogar.graphs.kinds import (
     Props,
     Sensor,
     Traffic,
+    normalise_host,
 )
 from ogar.hunt.events import EventBus, emit
 
 Verdict = Literal["supported", "refuted", "inconclusive"]
 CLOSED = ("supported", "refuted", "inconclusive")
+GapKind = Literal[
+    "data_source", "sensor_visibility", "host_coverage", "field", "retention", "other"
+]
+_NAME_LIST_CAP = 20
+_OVERVIEW_MISSING_CAP = 10
+
+
+@dataclass(frozen=True)
+class VisibilityProblem:
+    message: str
+    gap_kind: GapKind
+    #: missing host names for ``host_coverage``
+    hosts: tuple[str, ...] = ()
+
+
+def _names(items: list[str] | tuple[str, ...] | set[str], cap: int = _NAME_LIST_CAP) -> str:
+    ordered = sorted(items)
+    more = f", ... (+{len(ordered) - cap} more)" if len(ordered) > cap else ""
+    return ", ".join(ordered[:cap]) + more
 
 
 class HuntError(Exception):
@@ -79,6 +101,30 @@ class Snapshot:
 class EnvOverview:
     sources: list[dict[str, Any]]
     sensors: list[dict[str, Any]]
+    inventory: list[str] | None = None
+
+    def _coverage_lines(self) -> list[str]:
+        lines = []
+        for s in self.sources:
+            if s.get("family") != "endpoint":
+                continue
+            reporting = set(s.get("reporting_hosts", []))
+            count = int(s.get("reporting_host_count", 0))
+            if self.inventory is None:
+                lines.append(
+                    f"HOST COVERAGE: {s['dataset']} {count} hosts reporting, inventory unknown"
+                )
+                continue
+            inventory = set(self.inventory)
+            missing = sorted(inventory - reporting)
+            shown = ", ".join(missing[:_OVERVIEW_MISSING_CAP])
+            more = "..." if len(missing) > _OVERVIEW_MISSING_CAP else ""
+            tail = f" (missing: {shown}{more})" if missing else ""
+            lines.append(
+                f"HOST COVERAGE: {s['dataset']} {len(inventory & reporting)}/{len(inventory)} "
+                f"inventoried hosts{tail}"
+            )
+        return lines
 
     def render(self) -> str:
         lines = ["DATA SOURCES (dataset | family | docs | community_id):"]
@@ -93,6 +139,7 @@ class EnvOverview:
             f"{s['segment'] or '?'}"
             for s in self.sensors
         ] or ["- (none)"]
+        lines += self._coverage_lines()
         return "\n".join(lines)
 
 
@@ -196,9 +243,17 @@ class HuntService:
             sensors = await store.nodes(
                 session, graph=Graph.ENV, scope=str(operation.id), kind="sensor"
             )
+            inventory = await store.find_node(
+                session,
+                graph=Graph.ENV,
+                scope=str(operation.id),
+                kind="host_inventory",
+                dedup_key="inventory",
+            )
         return EnvOverview(
             sources=[s.props for s in sources if s.props.get("doc_count", 0) > 0],
             sensors=[s.props for s in sensors],
+            inventory=None if inventory is None else list(inventory.props.get("hosts", [])),
         )
 
     # ------------------------------------------------------------------ mission
@@ -268,6 +323,7 @@ class HuntService:
         technique_ids: list[str],
         data_sources: list[str],
         traffic: Traffic | None = None,
+        hosts: list[str] | None = None,
         missing_telemetry: str | None = None,
         actor: Actor,
     ) -> tuple[uuid.UUID, str]:
@@ -300,6 +356,7 @@ class HuntService:
                 technique_ids=techniques,
                 data_sources=populated,
                 traffic=traffic,
+                hosts=sorted({normalise_host(h) for h in hosts or [] if h.strip()}),
             )
             note = "created, status=open"
             gap: Gap | None = None
@@ -342,35 +399,123 @@ class HuntService:
 
     async def _visibility_problem(
         self, session: AsyncSession, mission: MissionRow, hyp: Hypothesis
-    ) -> str | None:
-        """Why this hypothesis cannot be refuted, or None if it can."""
+    ) -> VisibilityProblem | None:
+        """Why this hypothesis cannot be refuted, or None if it can.
+
+        Strict: every modelled family among its data sources (network sensors, endpoint agents)
+        must be visible; family ``other`` is not modelled. ADR-011.
+        """
         if not hyp.data_sources:
-            return "no telemetry is available for it"
-        if hyp.traffic is None:
-            return None
+            return VisibilityProblem("no telemetry is available for it", "data_source")
         op_scope = str(mission.operation_id)
         sources = {
             n.id: n
             for n in await store.nodes(session, graph=Graph.ENV, scope=op_scope, kind="data_source")
             if n.dedup_key in hyp.data_sources
         }
+        problems: list[VisibilityProblem] = []
+        network = {
+            i: n for i, n in sources.items() if n.props.get("family") in ("zeek", "suricata")
+        }
+        if network:
+            problems += await self._network_problem(session, op_scope, hyp, network)
+        endpoint = [n.props for n in sources.values() if n.props.get("family") == "endpoint"]
+        if endpoint:
+            problems += await self._endpoint_problem(session, op_scope, hyp, endpoint)
+        if not problems:
+            return None
+        return VisibilityProblem(
+            message="; ".join(p.message for p in problems),
+            gap_kind=problems[0].gap_kind,
+            hosts=tuple(h for p in problems for h in p.hosts),
+        )
+
+    @staticmethod
+    async def _network_problem(
+        session: AsyncSession,
+        op_scope: str,
+        hyp: Hypothesis,
+        network: dict[uuid.UUID, GraphNodeRow],
+    ) -> list[VisibilityProblem]:
+        traffic = hyp.traffic or Traffic()  # omitted = any direction, no decryption
         sensors = {
             n.id: Sensor.model_validate(n.props)
             for n in await store.nodes(session, graph=Graph.ENV, scope=op_scope, kind="sensor")
         }
         linked = [
             sensors[dst]
-            for src, dst, kind in await store.edges_of(session, sources)
-            if kind == "observed_on" and src in sources and dst in sensors
+            for src, dst, kind in await store.edges_of(session, network)
+            if kind == "observed_on" and src in network and dst in sensors
         ]
-        if any(sensor_sees(s, hyp.traffic) for s in linked):
-            return None
-        wanted = hyp.traffic.direction + (" decrypted" if hyp.traffic.needs_decryption else "")
-        return (
-            f"no sensor is known to see the traffic it is about ({wanted}); "
-            f"sensors on its data sources: "
-            + (", ".join(f"{s.name}[{s.direction}/{s.tls_visibility}]" for s in linked) or "none")
+        if any(sensor_sees(s, traffic) for s in linked):
+            return []
+        wanted = traffic.direction + (" decrypted" if traffic.needs_decryption else "")
+        return [
+            VisibilityProblem(
+                f"no sensor is known to see the traffic it is about ({wanted}); "
+                f"sensors on its data sources: "
+                + (
+                    ", ".join(f"{s.name}[{s.direction}/{s.tls_visibility}]" for s in linked)
+                    or "none"
+                ),
+                "sensor_visibility",
+            )
+        ]
+
+    @staticmethod
+    async def _endpoint_problem(
+        session: AsyncSession,
+        op_scope: str,
+        hyp: Hypothesis,
+        endpoint: list[dict[str, Any]],
+    ) -> list[VisibilityProblem]:
+        reporting: set[str] = set()
+        incomplete = False
+        for props in endpoint:
+            names = props.get("reporting_hosts", [])
+            reporting.update(names)
+            incomplete |= int(props.get("reporting_host_count", 0)) > len(names)
+        if hyp.hosts:
+            missing = sorted(set(hyp.hosts) - reporting)
+            if not missing:
+                return []
+            return [
+                VisibilityProblem(
+                    f"no endpoint telemetry from: {_names(missing)}",
+                    "host_coverage",
+                    tuple(missing),
+                )
+            ]
+        inv_node = await store.find_node(
+            session, graph=Graph.ENV, scope=op_scope, kind="host_inventory", dedup_key="inventory"
         )
+        if inv_node is None:
+            return [
+                VisibilityProblem(
+                    "host inventory is unknown, so it is not known which hosts lack endpoint "
+                    "telemetry (import one with `ogar inventory import`)",
+                    "host_coverage",
+                )
+            ]
+        if incomplete:
+            return [
+                VisibilityProblem(
+                    "too many hosts to verify coverage (reporting host list is truncated)",
+                    "host_coverage",
+                )
+            ]
+        inventory = {normalise_host(h) for h in HostInventory.model_validate(inv_node.props).hosts}
+        missing = sorted(inventory - reporting)
+        if not missing:
+            return []
+        return [
+            VisibilityProblem(
+                f"{len(missing)} of {len(inventory)} inventoried hosts send no endpoint "
+                f"telemetry: {_names(missing)}",
+                "host_coverage",
+                tuple(missing),
+            )
+        ]
 
     async def conclude_hypothesis(
         self,
@@ -423,7 +568,7 @@ class HuntService:
             if verdict == "refuted":
                 if problem:
                     raise HuntError(
-                        f"cannot conclude refuted: {problem}. Absence of evidence is not "
+                        f"cannot conclude refuted: {problem.message}. Absence of evidence is not "
                         "evidence of absence here - conclude inconclusive instead."
                     )
                 if not observations:
@@ -432,17 +577,21 @@ class HuntService:
                         "for this hypothesis, so nothing shows that anyone looked"
                     )
             if verdict == "inconclusive" and problem:
+                if problem.gap_kind == "host_coverage" and problem.hosts:
+                    subject: str | None = _names(problem.hosts)
+                else:
+                    subject = ", ".join(hyp.data_sources) or None
                 gap = Gap(
-                    description=f"Cannot decide '{hyp.statement}': {problem}",
-                    missing="sensor_visibility" if hyp.data_sources else "data_source",
+                    description=f"Cannot decide '{hyp.statement}': {problem.message}",
+                    missing=problem.gap_kind,
                     technique_ids=hyp.technique_ids,
                     hypothesis_id=str(node.id),
-                    subject=", ".join(hyp.data_sources) or None,
+                    subject=subject,
                 )
                 gap_id = await self._put(session, mission, "gap", gap, actor)
                 await store.upsert_edges(session, [(gap_id, node.id, "derived_from")], actor=actor)
                 self._event(session, mission, "gap.recorded", actor, gap=short(gap_id))
-                note = " A visibility gap was recorded automatically."
+                note = f" A {problem.gap_kind} gap was recorded automatically."
             hyp.status = verdict
             hyp.conclusion_reason = reason.strip()
             await store.set_props(session, node, hyp)
@@ -741,7 +890,7 @@ class HuntService:
         mission_id: uuid.UUID,
         *,
         description: str,
-        missing: Literal["data_source", "sensor_visibility", "field", "retention", "other"],
+        missing: GapKind,
         technique_ids: list[str],
         subject: str | None,
         actor: Actor,

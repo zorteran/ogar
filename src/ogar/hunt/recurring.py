@@ -75,6 +75,7 @@ async def clone_for_window(
             technique_ids=p["technique_ids"],
             data_sources=p["data_sources"],
             traffic=Traffic(**p["traffic"]) if p.get("traffic") else None,
+            hosts=list(p.get("hosts", [])),
             actor=actor,
         )
     return await deps.hunt.get_mission(mission.id)

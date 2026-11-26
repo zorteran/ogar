@@ -173,6 +173,8 @@ class OpenSearchBackend:
                         "observer_vendor": terms("observer.vendor"),
                         "observer_name": terms("observer.name", 100),
                         "host_os_type": terms("host.os.type"),
+                        "host_name": terms("host.name", 2000),
+                        "host_count": {"cardinality": {"field": "host.name"}},
                         "index": terms("_index", 50),
                         "community_id": {"filter": {"exists": {"field": "network.community_id"}}},
                         "ns_zeek": {"filter": {"exists": {"field": "zeek"}}},
@@ -200,6 +202,8 @@ class OpenSearchBackend:
                     observer_vendors=keys(bucket, "observer_vendor"),
                     observer_names=keys(bucket, "observer_name"),
                     host_os_types=keys(bucket, "host_os_type"),
+                    host_names=keys(bucket, "host_name"),
+                    host_count=int(bucket.get("host_count", {}).get("value", 0)),
                     indices=keys(bucket, "index"),
                     community_id_count=int(bucket.get("community_id", {}).get("doc_count", 0)),
                     namespaces=[

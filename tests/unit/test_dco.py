@@ -26,7 +26,7 @@ from ogar.dco.terrain import TerrainError, import_terrain, parse_csv
 from ogar.domain.models import Operation, Phase, TimeRange
 from ogar.evidence.store import FilesystemEvidenceStore
 from ogar.graphs import store
-from ogar.graphs.kinds import Baseline, Graph, KeyTerrain, Sensor
+from ogar.graphs.kinds import Baseline, Graph, HostInventory, KeyTerrain, Sensor
 from ogar.llm.client import LLMResponse, ScriptedLLM, call
 from tests.conftest import ANALYST, T0
 from tests.helpers import C2, scripted_team
@@ -213,6 +213,12 @@ async def test_operation_archive_round_trip_loses_nothing(
     mission = await _run_one_mission(deps, operation)
     await deps.hunt.todo_add(mission.id, "krok 1", [])
     second = await deps.hunt.todo_add(mission.id, "krok 2", [1])
+    async with deps.sessions() as session, session.begin():  # the host inventory must travel too
+        await store.upsert_node(
+            session, graph=Graph.ENV, scope=str(operation.id), kind="host_inventory",
+            props=HostInventory(hosts=["ws-01"], source="t", imported_at="2026-01-01T00:00:00Z"),
+            classification="JAWNE", actor=ANALYST,
+        )  # fmt: skip
     source_store = deps.query.store
     data = await archive.export_operation(deps.sessions, source_store, operation.id, actor=ANALYST)
     before = await archive.digest(deps.sessions, operation.id)

@@ -53,6 +53,7 @@ Kolumna `graph` ∈ `env`, `threat`, `hunt`. Kolumna `scope` to id operacji (env
 | `ecs_field` | `name, types, searchable, aggregatable` | nazwa | ✔ |
 | `network_segment` | `name, cidrs` | nazwa (lower) | ✔ (model), import ◻ |
 | `existing_rule` | `rule_id, name, enabled, rule_type, language, index_patterns, technique_ids, severity` | `rule_id` | ✔ |
+| `host_inventory` | `hosts, source, imported_at` — hosty, które powinny raportować (`ogar inventory import`); jeden na operację | stały `inventory` | ✔ (ADR-011) |
 | `key_terrain`, `host_group` | — | — | ◻ Etap 5 |
 
 Krawędzie: `provides` (data_stream → data_source) ✔, `observed_on` (data_source → sensor) ✔,
@@ -80,9 +81,13 @@ Inwarianty egzekwowane przez store (nie przez prompt):
 
 1. `finding` wymaga co najmniej jednej `observation`, a każda `observation` — `query_ledger_id`
    ze statusem `ok` i niepustym `evidence_ref`. Inaczej zapis jest odrzucany.
-2. `refuted` wymaga, by przynajmniej jedna sonda/źródło zakotwiczone do hipotezy miało
-   widoczność inną niż `unknown`/`none` dla ruchu, którego hipoteza dotyczy; w przeciwnym razie
-   dozwolone jest tylko `inconclusive` + węzeł `gap`.
+2. `refuted` wymaga widoczności **każdej modelowanej rodziny** źródeł hipotezy (ADR-011): dla
+   sieci — sonda z kierunkiem innym niż `unknown` pasującym do `traffic` (pominięte `traffic` =
+   `any`); dla endpointu — raportowanie wszystkich hostów z `hypothesis.hosts` albo, gdy puste,
+   z inwentarza operacji (`host_inventory`); rodzina `other` nie jest modelowana. W przeciwnym
+   razie dozwolone jest tylko `inconclusive` + węzeł `gap` (`sensor_visibility` /
+   `host_coverage` / `data_source`). `Hypothesis.hosts` — konkretne hosty hipotezy (puste =
+   całe środowisko).
 3. `technique_id` w dowolnym węźle przechodzi `validate_technique_id` (status `valid`).
 
 ## 3. Evidence store
@@ -95,8 +100,8 @@ Wynik zapytania to kanoniczny JSON `{columns, rows, truncated}`
 
 - `ecs_field` pochodzi z mapowań (`_field_caps`), nie z danych: pole może istnieć w szablonie
   i nie mieć ani jednej wartości (Filebeat mapuje cały ECS — w labie ~7 tys. pól).
-  Krawędzi `contains_field` per źródło jeszcze nie ma; planner w Etapie 1 dostanie narzędzie
-  sprawdzające wypełnienie pól dla konkretnego datasetu.
+  Krawędzi `contains_field` per źródło jeszcze nie ma; narzędzie `find_fields` z datasetem
+  sprawdza wypełnienie pól i oznacza puste jako `EMPTY` (ADR-011).
 - Upserty zakładają jednego piszącego per (graf, zakres); ograniczenia UNIQUE są bezpiecznikiem.
 - Jedna sonda z dwoma silnikami (Zeek i Suricata pod tą samą `observer.name`) to dziś dwa
   węzły `sensor`; scalenie w „sondę fizyczną" rozważymy przy mapie widoczności (Etap 5).

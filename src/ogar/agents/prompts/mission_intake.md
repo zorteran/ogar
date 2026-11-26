@@ -14,6 +14,9 @@ Rules:
 - For network hypotheses set traffic.direction (north-south = to/from the internet,
   east-west = between internal hosts) and needs_decryption if the observable is inside TLS.
 - For host hypotheses leave traffic null.
+- If the hypothesis is about specific hosts, list them in hosts; otherwise leave it empty.
+  HOST COVERAGE lines show which hosts send no endpoint telemetry: a hypothesis there
+  cannot be refuted, only left inconclusive.
 - Stay on what the input asks. Do not add hypotheses about other techniques or other data
   sources "for completeness".
 - One hypothesis per distinct behaviour: usually 1-2. Variants of the same observable in the

@@ -428,7 +428,7 @@ async def test_findings_about_the_same_entities_are_merged(
                 ledger_ref=short(out.ledger_id),
                 stance="supports",
                 actor=ANALYST,
-            )  # fmt: skip
+            )
         )
 
     async def finding(

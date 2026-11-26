@@ -126,8 +126,10 @@ Reguły egzekwowane w `hunt/service.py`, niezależnie od tego, co „wymyśli" m
 - technique ID musi być ważne w lokalnym bundlu ATT&CK;
 - obserwacja wymaga udanego zapytania z ledgera z zapisanym dowodem; finding wymaga obserwacji;
 - hipoteza bez dostępnej telemetrii powstaje od razu jako `inconclusive` z węzłem `gap`;
-- `refuted` jest odrzucane, gdy żadna sonda nie widzi ruchu, którego hipoteza dotyczy
-  (widoczność `unknown` nigdy nie liczy się jako „widzi") — zostaje `inconclusive` + `gap`;
+- `refuted` jest odrzucane, gdy którakolwiek modelowana rodzina źródeł hipotezy nie jest widoczna:
+  żadna sonda nie widzi ruchu (`unknown` nigdy nie liczy się jako „widzi"; pominięte `traffic` =
+  dowolny kierunek) albo część hostów nie wysyła telemetrii endpointowej (inwentarz hostów lub
+  `hypothesis.hosts`, ADR-011) — zostaje `inconclusive` + `gap`;
 - limit intencji na hipotezę i budżet zapytań per intent/misja.
 
 ## 5a. Sieć ↔ host

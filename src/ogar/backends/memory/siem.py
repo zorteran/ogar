@@ -124,6 +124,7 @@ class MemorySiemBackend:
     async def discover(self, patterns: list[str], time_range: TimeRange) -> DiscoveryReport:
         streams = [StreamInfo(name=n, kind="index") for n in self._resolve(patterns)]
         buckets: dict[str, DatasetInfo] = {}
+        hosts: dict[str, set[str]] = {}
         for index, doc in self._docs(patterns, time_range):
             dataset = str(doc.get("event.dataset", "(none)"))
             info = buckets.setdefault(dataset, DatasetInfo(dataset=dataset))
@@ -138,6 +139,8 @@ class MemorySiemBackend:
                 value = doc.get(key)
                 if value is not None and value not in getattr(info, attr):
                     getattr(info, attr).append(str(value))
+            if doc.get("host.name"):
+                hosts.setdefault(dataset, set()).add(str(doc["host.name"]))
             if index not in info.indices:
                 info.indices.append(index)
             if doc.get("network.community_id"):
@@ -145,6 +148,9 @@ class MemorySiemBackend:
             for ns in ("zeek", "suricata"):
                 if ns not in info.namespaces and any(k.startswith(ns + ".") for k in doc):
                     info.namespaces.append(ns)
+        for dataset, names in hosts.items():
+            buckets[dataset].host_names = sorted(names)[:2000]
+            buckets[dataset].host_count = len(names)
         return DiscoveryReport(
             streams=streams, datasets=sorted(buckets.values(), key=lambda d: d.dataset)
         )

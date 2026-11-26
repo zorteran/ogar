@@ -52,6 +52,7 @@ async def chat(
                 technique_ids=args.technique_ids,
                 data_sources=args.data_sources,
                 traffic=Traffic(**args.traffic.model_dump()) if args.traffic else None,
+                hosts=args.hosts,
                 missing_telemetry=args.missing_telemetry,
                 actor=actor,
             )

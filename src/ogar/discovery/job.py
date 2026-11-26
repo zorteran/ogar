@@ -19,6 +19,7 @@ from ogar.domain.models import Actor, Operation, TimeRange
 from ogar.graphs import store
 from ogar.graphs.kinds import (
     GLOBAL_SCOPE,
+    MAX_REPORTING_HOSTS,
     DataSource,
     DataStream,
     EcsField,
@@ -26,6 +27,7 @@ from ogar.graphs.kinds import (
     Graph,
     Props,
     Sensor,
+    normalise_host,
 )
 
 Family = Literal["zeek", "suricata", "endpoint", "other"]
@@ -109,6 +111,11 @@ async def run_discovery(
             family = classify(info)
             ratio = info.community_id_count / info.doc_count if info.doc_count else 0.0
             has_cid = ratio >= COMMUNITY_ID_MIN_RATIO
+            hosts = (
+                sorted({normalise_host(h) for h in info.host_names if h.strip()})
+                if family == "endpoint"
+                else []
+            )
             source = DataSource(
                 dataset=info.dataset,
                 module=info.module,
@@ -117,6 +124,15 @@ async def run_discovery(
                 community_id_ratio=round(ratio, 4),
                 community_id=has_cid,
                 host_os_types=info.host_os_types,
+                reporting_hosts=hosts[:MAX_REPORTING_HOSTS],
+                reporting_host_count=(
+                    # the list is complete -> exact count after normalisation
+                    len(hosts)
+                    if info.host_count <= len(info.host_names)
+                    else max(info.host_count, len(hosts))
+                )
+                if family == "endpoint"
+                else 0,
             )
             sources.append(source)
             if family == "zeek":

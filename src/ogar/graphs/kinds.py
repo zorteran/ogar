@@ -6,6 +6,7 @@ model registered here, and computes the dedup key in code (never taken from an a
 
 from __future__ import annotations
 
+import ipaddress
 from enum import StrEnum
 from typing import Any, Literal
 
@@ -19,6 +20,20 @@ class Graph(StrEnum):
 
 
 GLOBAL_SCOPE = "global"
+
+
+def normalise_host(name: str) -> str:
+    """Canonical host name for coverage comparisons: lowercase, short DNS label (IPs kept)."""
+    value = name.strip().lower()
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        return value.split(".", 1)[0]
+    return value
+
+
+#: upper bound of host names stored per data source (the true count is stored separately)
+MAX_REPORTING_HOSTS = 2000
 
 
 class Props(BaseModel):
@@ -49,6 +64,10 @@ class DataSource(Props):
     community_id_ratio: float = 0.0
     community_id: bool = False
     host_os_types: list[str] = Field(default_factory=list)
+    #: normalised ``host.name`` values seen in the operation window (endpoint family only),
+    #: sorted and capped at MAX_REPORTING_HOSTS; ``reporting_host_count`` is the true count
+    reporting_hosts: list[str] = Field(default_factory=list)
+    reporting_host_count: int = 0
 
     def dedup_key(self) -> str:
         return self.dataset.lower()
@@ -109,6 +128,17 @@ class KeyTerrain(Props):
 
     def dedup_key(self) -> str:
         return self.name.lower()
+
+
+class HostInventory(Props):
+    """Hosts that *should* send endpoint telemetry (imported by the analyst); one per operation."""
+
+    hosts: list[str] = Field(default_factory=list)
+    source: str = ""
+    imported_at: str
+
+    def dedup_key(self) -> str:
+        return "inventory"
 
 
 class Baseline(Props):
@@ -250,6 +280,8 @@ class Hypothesis(Props):
     technique_ids: list[str] = Field(default_factory=list)
     data_sources: list[str] = Field(default_factory=list)
     traffic: Traffic | None = None
+    #: hosts the hypothesis is about (normalised); empty = the whole environment
+    hosts: list[str] = Field(default_factory=list)
     status: HypothesisStatus = "open"
     conclusion_reason: str | None = None
 
@@ -307,7 +339,9 @@ class Lead(Props):
 
 class Gap(Props):
     description: str
-    missing: Literal["data_source", "sensor_visibility", "field", "retention", "other"]
+    missing: Literal[
+        "data_source", "sensor_visibility", "host_coverage", "field", "retention", "other"
+    ]
     technique_ids: list[str] = Field(default_factory=list)
     hypothesis_id: str | None = None
     subject: str | None = None  # data source / sensor the gap is about
@@ -386,6 +420,7 @@ NODE_KINDS: dict[Graph, dict[str, type[Props]]] = {
         "network_segment": NetworkSegment,
         "threat_focus": ThreatFocus,
         "key_terrain": KeyTerrain,
+        "host_inventory": HostInventory,
         "baseline": Baseline,
         "existing_rule": ExistingRule,
     },

@@ -99,6 +99,9 @@ class DatasetInfo(BaseModel):
     observer_vendors: list[str] = Field(default_factory=list)
     observer_names: list[str] = Field(default_factory=list)
     host_os_types: list[str] = Field(default_factory=list)
+    #: raw ``host.name`` values (up to 2000) and the true distinct count
+    host_names: list[str] = Field(default_factory=list)
+    host_count: int = 0
     indices: list[str] = Field(default_factory=list)
     community_id_count: int = 0
     #: top-level vendor namespaces present in the documents (e.g. "zeek", "suricata")

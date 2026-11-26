@@ -8,6 +8,22 @@ Testy: 181 jednostkowych/kontraktowych/architektury + 20 integracyjnych; ruff i 
 Legenda weryfikacji: **LAB** = sprawdzone na labie z prawdziwym modelem i prawdziwymi usługami;
 **TEST** = tylko testy automatyczne (mock LLM / atrapa API).
 
+## Po Etapie 7 — wiarygodność werdyktów (**TEST**)
+
+Weryfikacja na labie zostanie wykonana osobno; na razie wyłącznie testy automatyczne.
+
+- **Widoczność hostów (ADR-011).** `refuted` wymaga widoczności każdej modelowanej rodziny
+  źródeł: sond sieciowych (pominięte `traffic` = `any`, już nie omija sprawdzenia) i agentów
+  endpointowych (`DataSource.reporting_hosts`, węzeł `host_inventory`, `Hypothesis.hosts`,
+  nowy rodzaj luki `host_coverage`). Discovery zapisuje hosty raportujące; `EnvOverview` pokazuje
+  linię `HOST COVERAGE`; `propose_hypothesis` przyjmuje opcjonalne `hosts`.
+- CLI: `ogar inventory import|show` (txt lub CSV z kolumną `host`/`name`; audyt importu).
+- `find_fields` z datasetem liczy dokumenty z wartością per pole i oznacza `EMPTY` pola
+  zmapowane, lecz nigdy niewypełnione; przy odrzuconym zapytaniu wraca do listy bez wypełnienia.
+- Hunty cykliczne zachowują `hosts` hipotezy. Archiwum operacji niesie `host_inventory`.
+- Testy: nowy `tests/unit/test_host_visibility.py`, asercja kontraktowa na `host_names`
+  (pamięć; Elastic/OpenSearch w `-m integration` — nieuruchamiane).
+
 ## Etap 7 — Operacjonalizacja
 
 - **Drugi SIEM: OpenSearch (PPL).** Testy kontraktowe sparametryzowane dialektem przechodzą na
@@ -124,7 +140,8 @@ Jakość na lokalnym modelu — co wyszło w praniu:
   teraz scalane.
 - Ostatni hunt: hipoteza osadzona na telemetrii endpointowej została „odrzucona", choć agenci
   są tylko na części hostów. **Model widoczności obejmuje sondy sieciowe, nie pokrycie hostów
-  agentami** — to luka do zamknięcia (propozycja: inwentarz hostów vs hosty raportujące).
+  agentami** — to luka do zamknięcia (propozycja: inwentarz hostów vs hosty raportujące);
+  zamknięta w sekcji „Po Etapie 7 — wiarygodność werdyktów" (ADR-011, **TEST**).
 - Misja trwa 4–7 minut i 140–330 tys. tokenów; równoległe misje na jednym vLLM wyraźnie się
   spowalniają.
 

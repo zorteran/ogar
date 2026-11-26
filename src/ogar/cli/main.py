@@ -36,6 +36,8 @@ from ogar.dco import archive, phases
 from ogar.dco import reports as dco_reports
 from ogar.dco.baseline import anomaly_mission_input, compute_baseline
 from ogar.dco.baseline import diff as baseline_diff_fn
+from ogar.dco.inventory import InventoryError, import_inventory
+from ogar.dco.inventory import coverage as inventory_coverage
 from ogar.dco.terrain import TerrainError, import_terrain
 from ogar.detection import review as detection_review
 from ogar.detection.engineer import DetectionError, engineer_detection
@@ -78,6 +80,7 @@ report_app = typer.Typer(
     no_args_is_help=True, help="Operation reports (SITREP, final, handover, AAR)"
 )
 terrain_app = typer.Typer(no_args_is_help=True, help="Segments and key terrain")
+inventory_app = typer.Typer(no_args_is_help=True, help="Host inventory (endpoint coverage)")
 emulation_app = typer.Typer(no_args_is_help=True, help="Adversary emulation (lab allowlist only)")
 schedule_app = typer.Typer(no_args_is_help=True, help="Recurring hunts")
 memory_app = typer.Typer(no_args_is_help=True, help="Hunt memory")
@@ -95,6 +98,7 @@ app.add_typer(coverage_app, name="coverage")
 app.add_typer(baseline_app, name="baseline")
 app.add_typer(report_app, name="report")
 app.add_typer(terrain_app, name="terrain")
+app.add_typer(inventory_app, name="inventory")
 app.add_typer(emulation_app, name="emulation")
 app.add_typer(schedule_app, name="schedule")
 app.add_typer(memory_app, name="memory")
@@ -971,6 +975,48 @@ def terrain_import(operation: OperationOpt, csv_path: Path, config: ConfigOpt = 
             except TerrainError as exc:
                 raise _fail(str(exc)) from exc
             typer.echo(f"imported {segments} segment(s), {terrain} key terrain object(s)")
+
+    _run(go)
+
+
+@inventory_app.command("import")
+def inventory_import(operation: OperationOpt, path: Path, config: ConfigOpt = None) -> None:
+    """Import the host inventory (txt: one host per line; CSV: `host` or `name` column)."""
+    settings = load_settings(config)
+
+    async def go() -> None:
+        async with _db(settings) as sessions, sessions() as session, session.begin():
+            op = await operations.get_operation(session, operation)
+            try:
+                count = await import_inventory(session, op, path, actor=_actor())
+            except (InventoryError, OSError) as exc:
+                raise _fail(str(exc)) from exc
+            typer.echo(f"imported {count} host(s)")
+
+    _run(go)
+
+
+@inventory_app.command("show")
+def inventory_show(operation: OperationOpt, config: ConfigOpt = None) -> None:
+    """Endpoint coverage per data source: reporting vs inventoried hosts, and who is missing."""
+    settings = load_settings(config)
+
+    async def go() -> None:
+        async with _db(settings) as sessions, sessions() as session:
+            op = await operations.get_operation(session, operation)
+            rows = await inventory_coverage(session, op)
+            if not rows:
+                typer.echo("no endpoint data sources (run discovery)")
+            for r in rows:
+                if r.inventoried is None:
+                    typer.echo(f"{r.dataset}: {r.reporting} hosts reporting, inventory unknown")
+                    continue
+                typer.echo(
+                    f"{r.dataset}: {r.reporting} reporting, {r.covered}/{r.inventoried} "
+                    f"inventoried hosts covered"
+                )
+                if r.missing:
+                    typer.echo(f"  missing: {', '.join(r.missing)}")
 
     _run(go)
 

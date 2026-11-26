@@ -47,7 +47,13 @@ class ProposeHypothesisArgs(BaseModel):
         default=None, description="Needed telemetry that is not available (when data_sources=[])."
     )
     traffic: TrafficArgs | None = Field(
-        default=None, description="Only for network hypotheses; null for host hypotheses."
+        default=None,
+        description="Only for network hypotheses; omitted or null means any direction, "
+        "no decryption.",
+    )
+    hosts: list[str] = Field(
+        default_factory=list,
+        description="Only if the hypothesis is about specific hosts; empty = whole environment.",
     )
 
 
@@ -86,6 +92,7 @@ async def run_intake(deps: Deps, operation: Operation, mission_id: uuid.UUID) ->
                 technique_ids=args.technique_ids,
                 data_sources=args.data_sources,
                 traffic=Traffic(**args.traffic.model_dump()) if args.traffic else None,
+                hosts=args.hosts,
                 missing_telemetry=args.missing_telemetry,
                 actor=INTAKE,
             )
@@ -175,6 +182,7 @@ def render_state(snapshot: Snapshot, *, limit_chars: int = 9000) -> str:
         lines.append(
             f"  data sources: {', '.join(p['data_sources']) or 'NONE'}"
             + (f" | traffic: {p['traffic']['direction']}" if p.get("traffic") else "")
+            + (f" | hosts: {', '.join(p['hosts'][:5])}" if p.get("hosts") else "")
             + (f" | reason: {p['conclusion_reason']}" if p.get("conclusion_reason") else "")
         )
         for intent in (i for i in intents if i.props["hypothesis_id"] == str(hyp.id)):
