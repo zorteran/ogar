@@ -1,0 +1,149 @@
+/* OGAR design tokens. The ONLY file that may contain colour values (docs/UX.md, section 4). */
+:root {
+  color-scheme: dark;
+
+  /* surfaces */
+  --bg: #05111f;
+  --surface-1: #0a1a2c;
+  --surface-2: #10243a;
+  --surface-3: #17304b;
+  --border: #1f3a57;
+  --border-strong: #2f5278;
+  --overlay: rgb(2 8 16 / 0.72);
+  --shadow: 0 12px 40px rgb(0 0 0 / 0.55);
+
+  /* text */
+  --text: #e6edf5;
+  --text-2: #a9b8c8;
+  --text-3: #8496aa;
+  --link: #7cc4ff;
+
+  /* brand */
+  --accent: #42f175;
+  --accent-text: #42f175;
+  --accent-ink: #05111f;
+  --accent-soft: rgb(66 241 117 / 0.12);
+  --focus: #42f175;
+
+  /* semantic tones: fg + soft background */
+  --red: #ff7a7a;
+  --red-soft: rgb(255 122 122 / 0.13);
+  --green: #5ad19a;
+  --green-soft: rgb(90 209 154 / 0.13);
+  --amber: #f5b942;
+  --amber-soft: rgb(245 185 66 / 0.13);
+  --blue: #6fb3ff;
+  --blue-soft: rgb(111 179 255 / 0.13);
+  --violet: #b794f6;
+  --violet-soft: rgb(183 148 246 / 0.14);
+  --grey: #8496aa;
+  --grey-soft: rgb(132 150 170 / 0.14);
+
+  /* severity */
+  --sev-critical: #ff4d6d;
+  --sev-high: #ff8a4c;
+  --sev-medium: #f5b942;
+  --sev-low: #6fb3ff;
+  --sev-info: #8496aa;
+
+  /* classification strip, by level index (0 = lowest) */
+  --cls-0-bg: #0f3d24;
+  --cls-0-fg: #b9f6cf;
+  --cls-1-bg: #5a3d00;
+  --cls-1-fg: #ffe2a1;
+  --cls-2-bg: #6b1420;
+  --cls-2-fg: #ffd0d6;
+  --cls-3-bg: #8f0f24;
+  --cls-3-fg: #ffffff;
+
+  /* coverage heat (0 = nothing, 2 = full) and graph */
+  --heat-0: #17304b;
+  --heat-1: #5a4a12;
+  --heat-2: #14553a;
+  --edge: #3d5f85;
+  --edge-strong: #9fc3ea;
+
+  /* type */
+  --font-ui: system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", "Liberation Sans", sans-serif;
+  --font-mono: ui-monospace, "SF Mono", "Cascadia Mono", "JetBrains Mono", "DejaVu Sans Mono", Menlo, Consolas, monospace;
+  --fs-11: 11px;
+  --fs-12: 12px;
+  --fs-13: 13px;
+  --fs-15: 15px;
+  --fs-18: 18px;
+  --fs-24: 24px;
+  --lh: 1.45;
+
+  /* space, radius, sizes */
+  --s-1: 4px;
+  --s-2: 8px;
+  --s-3: 12px;
+  --s-4: 16px;
+  --s-6: 24px;
+  --s-8: 32px;
+  --r-1: 4px;
+  --r-2: 6px;
+  --row-h: 30px;
+  --topbar-h: 44px;
+  --rail-w: 200px;
+  --rail-w-min: 56px;
+  --drawer-w: clamp(420px, 38vw, 680px);
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+
+  --bg: #f3f5f8;
+  --surface-1: #ffffff;
+  --surface-2: #eef2f6;
+  --surface-3: #e2e8ef;
+  --border: #d0d8e2;
+  --border-strong: #8d9bab;
+  --overlay: rgb(11 27 43 / 0.45);
+  --shadow: 0 12px 40px rgb(11 27 43 / 0.22);
+
+  --text: #0b1b2b;
+  --text-2: #3f5165;
+  --text-3: #586a7e;
+  --link: #0b5cad;
+
+  --accent: #0e9f4c;
+  --accent-text: #0a6e35;
+  --accent-ink: #ffffff;
+  --accent-soft: rgb(14 159 76 / 0.12);
+  --focus: #0a6e35;
+
+  --red: #c0262d;
+  --red-soft: rgb(192 38 45 / 0.1);
+  --green: #1b7f4d;
+  --green-soft: rgb(27 127 77 / 0.1);
+  --amber: #8a5a00;
+  --amber-soft: rgb(180 120 0 / 0.14);
+  --blue: #1d5fbf;
+  --blue-soft: rgb(29 95 191 / 0.1);
+  --violet: #6b3fc4;
+  --violet-soft: rgb(107 63 196 / 0.1);
+  --grey: #586a7e;
+  --grey-soft: rgb(88 106 126 / 0.12);
+
+  --sev-critical: #b3123a;
+  --sev-high: #b4480a;
+  --sev-medium: #8a5a00;
+  --sev-low: #1d5fbf;
+  --sev-info: #586a7e;
+
+  --cls-0-bg: #d6f3e1;
+  --cls-0-fg: #0b4a26;
+  --cls-1-bg: #ffe7b0;
+  --cls-1-fg: #5a3d00;
+  --cls-2-bg: #ffd3d8;
+  --cls-2-fg: #6b1420;
+  --cls-3-bg: #b3123a;
+  --cls-3-fg: #ffffff;
+
+  --heat-0: #e2e8ef;
+  --heat-1: #f6e2a6;
+  --heat-2: #b5e6c9;
+  --edge: #9aabbd;
+  --edge-strong: #24476e;
+}
