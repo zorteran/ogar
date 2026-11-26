@@ -12,37 +12,47 @@ import logging
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
+from dataclasses import asdict
 from datetime import datetime
+from importlib import metadata
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi import Path as ApiPath
 from fastapi.responses import FileResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 
 from ogar.actuator.service import ActionError
 from ogar.agents import mainagent, roles
 from ogar.agents.deps import Deps
 from ogar.agents.engine import run_mission
 from ogar.agents.reporter import build_report, mission_tokens
+from ogar.backends.base import QueryLanguage, QueryRequest
 from ogar.config import get_settings
 from ogar.coverage import engine as coverage_engine
 from ogar.db.models import (
+    ActionRequestRow,
     AgentStepRow,
     GraphNodeRow,
+    HuntScheduleRow,
     MissionEventRow,
     MissionRow,
     QueryLedgerRow,
+    as_utc,
 )
 from ogar.dco import phases
+from ogar.dco import reports as dco_reports
+from ogar.dco.inventory import coverage as inventory_coverage
 from ogar.detection import review as detection_review
-from ogar.domain.models import Actor, Operation
+from ogar.domain.models import Actor, Operation, TimeRange
 from ogar.export.docx import markdown_to_docx
 from ogar.graphs import store
-from ogar.graphs.kinds import Graph
+from ogar.graphs.kinds import GLOBAL_SCOPE, Graph
+from ogar.hunt import recurring
 from ogar.hunt.service import HuntError, short
 from ogar.knowledge.models import AssetKind, AssetView, FactView
 from ogar.knowledge.service import KnowledgeError
@@ -51,6 +61,10 @@ from ogar.services.runtime import runtime
 
 log = logging.getLogger("ogar.api")
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
+#: where ``ogar eval`` writes its results and baseline (relative to the working directory)
+EVALS_DIR = Path("var/evals")
+EVALS_BASELINE = Path("evals/baseline.json")
+ARTIFACT_MAX_BYTES = 512_000
 
 
 @asynccontextmanager
@@ -71,20 +85,26 @@ def _deps(request: Request) -> Deps:
     return deps
 
 
-async def _authorize(request: Request, needed: str = "viewer") -> Actor:
-    """Who is calling, and may they? With ``api.auth: none`` (trusted localhost) everyone is an
-    admin named by the X-Ogar-User header; otherwise a bearer token with a sufficient role."""
+async def _identity(request: Request) -> tuple[Actor, str]:
+    """Who is calling and with which role. With ``api.auth: none`` (trusted localhost) everyone
+    is an admin named by the X-Ogar-User header; otherwise a bearer token decides."""
     deps = _deps(request)
     if deps.settings.api.auth == "none":
-        return Actor(type="human", id=request.headers.get("x-ogar-user", "ui")[:64] or "ui")
+        actor = Actor(type="human", id=request.headers.get("x-ogar-user", "ui")[:64] or "ui")
+        return actor, "admin"
     header = request.headers.get("authorization", "")
     if not header.lower().startswith("bearer "):
         raise HTTPException(status_code=401, detail="bearer token required")
     async with deps.sessions() as session, session.begin():
         try:
-            actor, role = await auth.authenticate(session, header[7:].strip())
+            return await auth.authenticate(session, header[7:].strip())
         except auth.AuthError as exc:
             raise HTTPException(status_code=401, detail=str(exc)) from exc
+
+
+async def _authorize(request: Request, needed: str = "viewer") -> Actor:
+    """Who is calling, and may they? See :func:`_identity`."""
+    actor, role = await _identity(request)
     if not auth.allows(role, needed):
         raise HTTPException(
             status_code=403, detail=f"role {role!r} may not do this ({needed} needed)"
@@ -180,23 +200,101 @@ async def environment(request: Request, operation_id: uuid.UUID) -> dict[str, An
     }
 
 
+def _safe_link(url: str | None) -> str | None:
+    """A deep link is shown to humans: http(s) only and never with credentials in it."""
+    if not url:
+        return None
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https") or parts.username or parts.password:
+        return None
+    return url
+
+
+def _ledger_row(deps: Deps, op: Operation, row: QueryLedgerRow) -> dict[str, Any]:
+    """A ledger row for the UI: short ref, the source it really went to, Kibana deep link."""
+    primary = deps.query.primary_of(op)
+    link: str | None = None
+    if row.status == "ok" and row.language == "esql" and row.time_from and row.time_to:
+        with suppress(Exception):  # a source that is no longer configured has no link
+            link = deps.query.deep_link_for(
+                QueryRequest(
+                    language=QueryLanguage.ESQL,
+                    text=row.query_text,
+                    time_range=TimeRange(start=as_utc(row.time_from), end=as_utc(row.time_to)),
+                ),
+                row.source or primary,
+            )
+    return _row(row) | {
+        "ref": short(row.id),
+        "source": row.source or primary,
+        "deep_link": _safe_link(link),
+    }
+
+
+LEDGER_REJECTED = (
+    "rejected_denylist",
+    "rejected_scope",
+    "rejected_validation",
+    "rejected_budget",
+)
+
+
 @app.get("/api/operations/{operation_id}/ledger")
 async def operation_ledger(
-    request: Request, operation_id: uuid.UUID, limit: int = 200
+    request: Request,
+    operation_id: uuid.UUID,
+    limit: int = Query(default=200, ge=1, le=1000),
+    status: str | None = Query(default=None, max_length=32),
+    source: str | None = Query(default=None, max_length=32),
+    mission_id: uuid.UUID | None = None,
+    incomplete: bool = False,
+    q: str | None = Query(default=None, max_length=200),
+    before: datetime | None = None,
 ) -> list[dict[str, Any]]:
+    """Newest first. ``status`` is an exact status or the group ``rejected``; ``incomplete``
+    keeps only queries some remote cluster did not fully answer; ``before`` pages back."""
     await _authorize(request)
     deps = _deps(request)
-    await _operation(deps, operation_id)
+    op = await _operation(deps, operation_id)
+    stmt = select(QueryLedgerRow).where(QueryLedgerRow.operation_id == operation_id)
+    if status == "rejected":
+        stmt = stmt.where(QueryLedgerRow.status.in_(LEDGER_REJECTED))
+    elif status:
+        stmt = stmt.where(QueryLedgerRow.status == status)
+    if source:
+        match = QueryLedgerRow.source == source
+        if source == deps.query.primary_of(op):  # rows from before sources existed
+            match = match | QueryLedgerRow.source.is_(None)
+        stmt = stmt.where(match)
+    if mission_id is not None:
+        stmt = stmt.where(QueryLedgerRow.mission_id == mission_id)
+    if q:
+        stmt = stmt.where(QueryLedgerRow.query_text.icontains(q, autoescape=True))
+    if before is not None:
+        stmt = stmt.where(QueryLedgerRow.created_at < before)
+    stmt = stmt.order_by(QueryLedgerRow.created_at.desc())
+    out: list[dict[str, Any]] = []
     async with deps.sessions() as session:
-        rows = (
-            await session.execute(
-                select(QueryLedgerRow)
-                .where(QueryLedgerRow.operation_id == operation_id)
-                .order_by(QueryLedgerRow.created_at.desc())
-                .limit(min(limit, 1000))
-            )
-        ).scalars()
-        return [_row(r) for r in rows]
+        # ``incomplete_clusters`` is JSON: filter in Python so every database dialect agrees
+        for row in (await session.execute(stmt.limit(5000 if incomplete else limit))).scalars():
+            if incomplete and not row.incomplete_clusters:
+                continue
+            out.append(_ledger_row(deps, op, row))
+            if len(out) >= limit:
+                break
+    return out
+
+
+@app.get("/api/ledger/{ledger_id}")
+async def ledger_entry(request: Request, ledger_id: uuid.UUID) -> dict[str, Any]:
+    """One ledger row by id: the target of every observation's link."""
+    await _authorize(request)
+    deps = _deps(request)
+    async with deps.sessions() as session:
+        row = await session.get(QueryLedgerRow, ledger_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="ledger row not found")
+    return _ledger_row(deps, await _operation(deps, row.operation_id), row)
 
 
 # ------------------------------------------------------------------ missions
@@ -293,7 +391,8 @@ async def mission_state(request: Request, mission_id: uuid.UUID) -> dict[str, An
 async def mission_ledger(request: Request, mission_id: uuid.UUID) -> list[dict[str, Any]]:
     await _authorize(request)
     deps = _deps(request)
-    await _mission(deps, mission_id)
+    mission = await _mission(deps, mission_id)
+    op = await _operation(deps, mission.operation_id)
     async with deps.sessions() as session:
         rows = (
             await session.execute(
@@ -302,7 +401,7 @@ async def mission_ledger(request: Request, mission_id: uuid.UUID) -> list[dict[s
                 .order_by(QueryLedgerRow.created_at)
             )
         ).scalars()
-        return [_row(r) | {"ref": short(r.id)} for r in rows]
+        return [_ledger_row(deps, op, r) for r in rows]
 
 
 @app.get("/api/missions/{mission_id}/trace")
@@ -504,14 +603,17 @@ async def operation_status(request: Request, operation_id: uuid.UUID) -> dict[st
 
 @app.get("/api/operations/{operation_id}/coverage")
 async def operation_coverage(
-    request: Request, operation_id: uuid.UUID, all_techniques: bool = False
+    request: Request,
+    operation_id: uuid.UUID,
+    all_techniques: bool = False,
+    limit: int = Query(default=300, ge=1, le=2000),
 ) -> list[dict[str, Any]]:
     await _authorize(request)
     deps = _deps(request)
     op = await _operation(deps, operation_id)
     async with deps.sessions() as session:
         rows = await coverage_engine.compute(session, op, only_focus=not all_techniques)
-    return [r.model_dump() for r in rows[:300]]
+    return [r.model_dump() for r in rows[:limit]]
 
 
 @app.get("/api/operations/{operation_id}/detections")
@@ -605,6 +707,361 @@ async def revoke_fact(
         text = str(exc)
         code = 409 if "already revoked" in text else 404 if "no fact" in text else 422
         raise HTTPException(status_code=code, detail=text) from exc
+
+
+# ------------------------------------------------------------------ read models for the UI
+# Everything below is a GET over state that already exists; nothing here reaches a backend
+# except through the services the CLI uses for the same views.
+
+
+@app.get("/api/session")
+async def session_info(request: Request) -> dict[str, Any]:
+    """Who the UI is talking as, and the instance settings it needs to render correctly."""
+    actor, role = await _identity(request)
+    settings = _deps(request).settings
+    return {
+        "actor": f"{actor.type}:{actor.id}",
+        "role": role,
+        "auth": settings.api.auth,
+        "language": settings.language,
+        "classification": {
+            "levels": list(settings.classification.levels),
+            "default": settings.classification.default,
+        },
+        "version": metadata.version("ogar"),
+    }
+
+
+HUNT_KINDS = (
+    "hypothesis",
+    "intent",
+    "observation",
+    "finding",
+    "lead",
+    "gap",
+    "note",
+    "detection_candidate",
+    "emulation_result",
+    "detection_feedback",
+)
+
+
+@app.get("/api/operations/{operation_id}/summary")
+async def operation_summary(request: Request, operation_id: uuid.UUID) -> dict[str, Any]:
+    """Counts for the dashboard and the mission list, computed from the hunt graph, the ledger
+    and the approval queue. Gaps are counted by what is missing; they are a result."""
+    await _authorize(request)
+    deps = _deps(request)
+    op = await _operation(deps, operation_id)
+    per_mission: dict[str, dict[str, Any]] = {}
+    totals: dict[str, dict[str, int]] = {
+        "hypotheses": {},
+        "findings": {},
+        "gaps": {},
+        "leads": {},
+        "detections": {},
+    }
+
+    def bump(bucket: dict[str, int], key: str) -> None:
+        bucket[key] = bucket.get(key, 0) + 1
+
+    async with deps.sessions() as session:
+        nodes = (
+            await session.execute(
+                select(GraphNodeRow.mission_id, GraphNodeRow.kind, GraphNodeRow.props).where(
+                    GraphNodeRow.graph == Graph.HUNT.value,
+                    GraphNodeRow.mission_id.in_(
+                        select(MissionRow.id).where(MissionRow.operation_id == op.id)
+                    ),
+                    GraphNodeRow.kind.in_(
+                        ("hypothesis", "finding", "gap", "lead", "detection_candidate")
+                    ),
+                )
+            )
+        ).all()
+        ledger = (
+            await session.execute(
+                select(QueryLedgerRow.status, func.count())
+                .where(QueryLedgerRow.operation_id == operation_id)
+                .group_by(QueryLedgerRow.status)
+            )
+        ).all()
+        incomplete = 0
+        for (clusters,) in await session.execute(
+            select(QueryLedgerRow.incomplete_clusters).where(
+                QueryLedgerRow.operation_id == operation_id,
+                QueryLedgerRow.incomplete_clusters.is_not(None),
+            )
+        ):
+            incomplete += 1 if clusters else 0
+        actions = (
+            await session.execute(
+                select(ActionRequestRow.status, func.count())
+                .where(ActionRequestRow.operation_id == operation_id)
+                .group_by(ActionRequestRow.status)
+            )
+        ).all()
+        missions = (
+            await session.execute(
+                select(MissionRow.status, func.count())
+                .where(MissionRow.operation_id == operation_id)
+                .group_by(MissionRow.status)
+            )
+        ).all()
+        tokens = (
+            await session.execute(
+                select(
+                    func.coalesce(func.sum(AgentStepRow.prompt_tokens), 0),
+                    func.coalesce(func.sum(AgentStepRow.completion_tokens), 0),
+                ).where(AgentStepRow.operation_id == operation_id)
+            )
+        ).one()
+    for mission_id, kind, props in nodes:
+        key = {
+            "hypothesis": ("hypotheses", props.get("status", "open")),
+            "finding": ("findings", props.get("severity", "info")),
+            "gap": ("gaps", props.get("missing", "data_source")),
+            "lead": ("leads", props.get("status", "open")),
+            "detection_candidate": ("detections", props.get("stage", "build")),
+        }[kind]
+        bump(totals[key[0]], key[1])
+        if mission_id is not None:
+            mine = per_mission.setdefault(
+                str(mission_id),
+                {"hypotheses": {}, "findings": {}, "gaps": {}, "leads": {}, "detections": {}},
+            )
+            bump(mine[key[0]], key[1])
+    return {
+        "classification": op.classification,
+        "missions": {status: count for status, count in missions},
+        **totals,
+        "ledger": {status: count for status, count in ledger},
+        "ledger_incomplete": incomplete,
+        "actions": {status: count for status, count in actions},
+        "tokens": {"prompt": int(tokens[0]), "completion": int(tokens[1])},
+        "per_mission": per_mission,
+    }
+
+
+@app.get("/api/operations/{operation_id}/hunt-nodes")
+async def operation_hunt_nodes(
+    request: Request,
+    operation_id: uuid.UUID,
+    kind: str = Query(max_length=48),
+    limit: int = Query(default=500, ge=1, le=2000),
+) -> list[dict[str, Any]]:
+    """Hunt-graph nodes of one kind across every mission of the operation (findings, gaps,
+    leads, detection candidates...), newest first, each with its mission."""
+    await _authorize(request)
+    deps = _deps(request)
+    op = await _operation(deps, operation_id)
+    if kind not in HUNT_KINDS:
+        raise HTTPException(status_code=422, detail=f"kind must be one of {', '.join(HUNT_KINDS)}")
+    async with deps.sessions() as session:
+        rows = (
+            await session.execute(
+                select(GraphNodeRow)
+                .where(
+                    GraphNodeRow.graph == Graph.HUNT.value,
+                    GraphNodeRow.mission_id.in_(
+                        select(MissionRow.id).where(MissionRow.operation_id == op.id)
+                    ),
+                    GraphNodeRow.kind == kind,
+                )
+                .order_by(GraphNodeRow.created_at.desc())
+                .limit(limit)
+            )
+        ).scalars()
+        return [
+            _node(r) | {"mission_id": str(r.mission_id) if r.mission_id else None} for r in rows
+        ]
+
+
+@app.get("/api/operations/{operation_id}/inventory")
+async def operation_inventory(request: Request, operation_id: uuid.UUID) -> dict[str, Any]:
+    """Endpoint coverage per data source: who reports, who should, who is missing."""
+    await _authorize(request)
+    deps = _deps(request)
+    op = await _operation(deps, operation_id)
+    async with deps.sessions() as session:
+        rows = await inventory_coverage(session, op)
+        node = await store.find_node(
+            session, graph=Graph.ENV, scope=str(op.id), kind="host_inventory", dedup_key="inventory"
+        )
+    return {
+        "classification": node.classification if node is not None else op.classification,
+        "inventory": None
+        if node is None
+        else {
+            "hosts": len(node.props.get("hosts", [])),
+            "source": node.props.get("source"),
+            "imported_at": node.props.get("imported_at"),
+        },
+        "sources": [asdict(r) for r in rows],
+    }
+
+
+@app.get("/api/operations/{operation_id}/events")
+async def operation_events(
+    request: Request,
+    operation_id: uuid.UUID,
+    after: int = 0,
+    limit: int = Query(default=100, ge=1, le=500),
+) -> list[dict[str, Any]]:
+    """Recent mission events of the whole operation, newest first (``after`` = only newer)."""
+    await _authorize(request)
+    deps = _deps(request)
+    await _operation(deps, operation_id)
+    async with deps.sessions() as session:
+        rows = (
+            await session.execute(
+                select(MissionEventRow)
+                .where(MissionEventRow.operation_id == operation_id, MissionEventRow.id > after)
+                .order_by(MissionEventRow.id.desc())
+                .limit(limit)
+            )
+        ).scalars()
+        return [_row(r) for r in rows]
+
+
+@app.get("/api/operations/{operation_id}/coverage/layers")
+async def operation_coverage_layers(request: Request, operation_id: uuid.UUID) -> dict[str, Any]:
+    """ATT&CK Navigator layers (telemetry, rules, hunts, gaps) for download."""
+    await _authorize(request)
+    deps = _deps(request)
+    op = await _operation(deps, operation_id)
+    async with deps.sessions() as session:
+        rows = await coverage_engine.compute(session, op, only_focus=False)
+    return coverage_engine.navigator_layers(rows, op.name)
+
+
+@app.get("/api/operations/{operation_id}/intel")
+async def operation_intel(request: Request, operation_id: uuid.UUID) -> dict[str, Any]:
+    """Threat focus of the operation, CTI reports and indicators with their lifecycle."""
+    await _authorize(request)
+    deps = _deps(request)
+    op = await _operation(deps, operation_id)
+    async with deps.sessions() as session:
+        focus = await store.find_node(
+            session, graph=Graph.ENV, scope=str(op.id), kind="threat_focus", dedup_key="focus"
+        )
+        reports = await store.nodes(
+            session, graph=Graph.THREAT, scope=GLOBAL_SCOPE, kind="cti_report"
+        )
+        iocs = await store.nodes(session, graph=Graph.THREAT, scope=GLOBAL_SCOPE, kind="ioc")
+    return {
+        "focus": _node(focus) if focus is not None else None,
+        "reports": [_node(n) for n in reports],
+        "iocs": [_node(n) for n in iocs[:2000]],
+        "ioc_total": len(iocs),
+    }
+
+
+@app.get("/api/operations/{operation_id}/schedules")
+async def operation_schedules(request: Request, operation_id: uuid.UUID) -> list[dict[str, Any]]:
+    """Recurring hunts of the operation."""
+    await _authorize(request)
+    deps = _deps(request)
+    op = await _operation(deps, operation_id)
+    async with deps.sessions() as session:
+        rows = (
+            await session.execute(
+                select(HuntScheduleRow)
+                .where(HuntScheduleRow.operation_id == operation_id)
+                .order_by(HuntScheduleRow.created_at)
+            )
+        ).scalars()
+        return [_row(r) | {"classification": op.classification} for r in rows]
+
+
+@app.get("/api/missions/{mission_id}/diff")
+async def mission_diff(
+    request: Request, mission_id: uuid.UUID, against: uuid.UUID | None = None
+) -> dict[str, Any]:
+    """What changed against an earlier run of the same hunt (default: the parent mission).
+    Deterministic; both missions must belong to the same operation."""
+    await _authorize(request)
+    deps = _deps(request)
+    mission = await _mission(deps, mission_id)
+    previous_id = against or mission.parent_mission_id
+    if previous_id is None:
+        raise HTTPException(status_code=404, detail="mission has no earlier run to compare with")
+    previous = await _mission(deps, previous_id)
+    if previous.operation_id != mission.operation_id:
+        raise HTTPException(status_code=404, detail="mission not found")
+    diff = await recurring.diff_missions(deps, previous_id, mission_id)
+    return diff.model_dump() | {
+        "changed": diff.changed,
+        "previous_title": previous.title,
+        "classification": mission.classification,
+    }
+
+
+@app.get("/api/artifacts/{sha256}", response_class=PlainTextResponse)
+async def artifact_text(request: Request, sha256: str) -> str:
+    """Text of a stored artefact (rule, Sigma, triage guide, backtest). Text only, bounded;
+    binary evidence such as PCAP is not served here."""
+    await _authorize(request)
+    try:
+        data = _deps(request).query.load_blob(sha256)
+    except (ValueError, FileNotFoundError) as exc:
+        raise HTTPException(status_code=404, detail="artifact not found") from exc
+    try:
+        return data[:ARTIFACT_MAX_BYTES].decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise HTTPException(status_code=415, detail="artifact is not text") from exc
+
+
+REPORT_KINDS: dict[str, Callable[[Deps, Operation], Awaitable[str]]] = {
+    "sitrep": dco_reports.sitrep,
+    "final": dco_reports.final_report,
+    "aar": dco_reports.aar,
+}
+
+
+@app.get("/api/operations/{operation_id}/reports/{kind}", response_class=PlainTextResponse)
+async def operation_report(request: Request, operation_id: uuid.UUID, kind: str) -> str:
+    """Operation report as Markdown, built on demand the way ``ogar report`` builds it (program
+    composes the content, the reporter model writes one summary paragraph; audited). Needs an
+    analyst because it spends model time."""
+    await _authorize(request, "analyst")
+    deps = _deps(request)
+    op = await _operation(deps, operation_id)
+    build = REPORT_KINDS.get(kind)
+    if build is None:
+        raise HTTPException(status_code=404, detail="unknown report kind")
+    return await build(deps, op)
+
+
+def _read_evals(limit: int, classification: str) -> dict[str, Any]:
+    runs: list[dict[str, Any]] = []
+    for path in sorted(EVALS_DIR.glob("golden-*.json"), reverse=True)[:limit]:
+        with suppress(OSError, ValueError):
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                runs.append(
+                    {
+                        "name": path.stem,
+                        "model": data.get("model"),
+                        "scores": data.get("scores", []),
+                        "aggregates": data.get("aggregates", []),
+                        "classification": classification,
+                    }
+                )
+    baseline: Any = None
+    with suppress(OSError, ValueError):
+        baseline = json.loads(EVALS_BASELINE.read_text(encoding="utf-8"))
+    return {"runs": runs, "baseline": baseline, "classification": classification}
+
+
+@app.get("/api/evals")
+async def eval_results(
+    request: Request, limit: int = Query(default=10, ge=1, le=50)
+) -> dict[str, Any]:
+    """Golden-hunt eval runs written by ``ogar eval`` (newest first) and the saved baseline."""
+    await _authorize(request)
+    classification = _deps(request).settings.classification.default
+    return await asyncio.to_thread(_read_evals, limit, classification)
 
 
 @app.middleware("http")
