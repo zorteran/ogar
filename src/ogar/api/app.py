@@ -12,10 +12,12 @@ import logging
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import Path as ApiPath
 from fastapi.responses import FileResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -42,6 +44,8 @@ from ogar.export.docx import markdown_to_docx
 from ogar.graphs import store
 from ogar.graphs.kinds import Graph
 from ogar.hunt.service import HuntError, short
+from ogar.knowledge.models import AssetKind, AssetView, FactView
+from ogar.knowledge.service import KnowledgeError
 from ogar.services import auth, operations
 from ogar.services.runtime import runtime
 
@@ -508,6 +512,75 @@ async def mission_report_docx(request: Request, mission_id: uuid.UUID) -> Respon
         media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         headers={"Content-Disposition": f'attachment; filename="mission-{mission_id}.docx"'},
     )
+
+
+# ------------------------------------------------------------------ environment knowledge
+
+_ENV_NAME = r"^[A-Za-z0-9_.\-]{1,64}$"
+
+
+class FactBody(BaseModel):
+    subject: str = Field(min_length=1, max_length=255)
+    role: str
+    statement: str = Field(min_length=1, max_length=500)
+    expected_behaviour: str | None = Field(default=None, max_length=300)
+    kind: Literal["host", "ip", "cidr", "account"] | None = None
+    valid_until: datetime | None = None
+
+
+@app.get("/api/environments/{env}/assets")
+async def list_assets(
+    request: Request,
+    env: str = ApiPath(pattern=_ENV_NAME),
+    kind: AssetKind | None = None,
+    contains: str | None = None,
+    limit: int = Query(default=500, ge=1, le=5000),
+) -> list[AssetView]:
+    await _authorize(request)
+    return await _deps(request).knowledge.list_assets(
+        env, kind=kind.value if kind else None, contains=contains, limit=limit
+    )
+
+
+@app.get("/api/environments/{env}/facts")
+async def list_facts(
+    request: Request, env: str = ApiPath(pattern=_ENV_NAME), include_revoked: bool = False
+) -> list[FactView]:
+    await _authorize(request)
+    return await _deps(request).knowledge.list_facts(env, include_revoked=include_revoked)
+
+
+@app.post("/api/environments/{env}/facts", status_code=201)
+async def add_fact(
+    request: Request, body: FactBody, env: str = ApiPath(pattern=_ENV_NAME)
+) -> FactView:
+    actor = await _authorize(request, "analyst")
+    try:
+        return await _deps(request).knowledge.add_fact(
+            env,
+            subject=body.subject,
+            role=body.role,
+            statement=body.statement,
+            actor=actor,
+            kind=body.kind,
+            expected=body.expected_behaviour,
+            valid_until=body.valid_until,
+        )
+    except KnowledgeError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.post("/api/environments/{env}/facts/{fact_id}/revoke")
+async def revoke_fact(
+    request: Request, fact_id: str, env: str = ApiPath(pattern=_ENV_NAME)
+) -> FactView:
+    actor = await _authorize(request, "analyst")
+    try:
+        return await _deps(request).knowledge.revoke_fact(env, fact_id, actor)
+    except KnowledgeError as exc:
+        text = str(exc)
+        code = 409 if "already revoked" in text else 404 if "no fact" in text else 422
+        raise HTTPException(status_code=code, detail=text) from exc
 
 
 @app.middleware("http")

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from ogar.actuator.service import Actuator
@@ -13,6 +13,7 @@ from ogar.config import Settings
 from ogar.db.models import AgentStepRow
 from ogar.db.session import SessionFactory
 from ogar.hunt.service import HuntService
+from ogar.knowledge.service import KnowledgeService
 from ogar.llm.client import LLMClient
 from ogar.services.network import NetworkService
 from ogar.services.query import QueryService
@@ -29,8 +30,14 @@ class Deps:
     query: QueryService
     net: NetworkService | None = None
     actuator: Actuator | None = None
+    #: environment knowledge (assets, analyst facts); built from ``sessions`` when not given
+    knowledge: KnowledgeService = field(default=None)  # type: ignore[assignment]
     #: test hook for the embeddings endpoint
     embedding_transport: Any = None
+
+    def __post_init__(self) -> None:
+        if self.knowledge is None:
+            self.knowledge = KnowledgeService(self.sessions, self.settings.classification.default)
 
     def language_directive(self) -> str:
         """Appended by code to every system prompt (internal prompts stay English)."""

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Container, Iterable
 from enum import StrEnum
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -64,11 +64,40 @@ class Column(BaseModel):
     type: str
 
 
+LOCAL_CLUSTER = "(local)"
+ClusterStatus = Literal["successful", "partial", "skipped", "failed"]
+
+
+class ClusterResult(BaseModel):
+    """How one cluster answered a cross-cluster query (ADR-013)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    alias: str  # LOCAL_CLUSTER for the cluster the query was sent to
+    status: ClusterStatus
+    #: first failure reason reported for the cluster, when there was one
+    reason: str | None = None
+
+
+class RemoteClusterInfo(BaseModel):
+    """A remote cluster as seen by the source (alias, connection state, CCS settings)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    alias: str
+    connected: bool
+    #: None when the source did not say
+    skip_unavailable: bool | None = None
+    mode: str | None = None  # "sniff" | "proxy" | None when not reported
+
+
 class QueryResult(BaseModel):
     columns: list[Column]
     rows: list[list[Any]]
     took_ms: int = 0
     truncated: bool = False
+    #: per-cluster outcome; empty when the query did not touch a remote cluster
+    clusters: list[ClusterResult] = Field(default_factory=list)
 
 
 class ValidationResult(BaseModel):
@@ -181,6 +210,11 @@ class DatasetInfo(BaseModel):
     #: dotted names of fields seen with a value in a sample of the dataset's documents, sorted,
     #: capped at MAX_DATASET_FIELDS; empty = unknown (not sampled)
     fields: list[str] = Field(default_factory=list)
+    #: documents per cluster holding the dataset; key LOCAL_CLUSTER for the local one.
+    #: Empty = not reported. Counts come from a bounded ``_index`` aggregation.
+    clusters: dict[str, int] = Field(default_factory=dict)
+    #: observer.name values seen per cluster (up to a few per cluster)
+    cluster_observers: dict[str, list[str]] = Field(default_factory=dict)
 
 
 class RuleInfo(BaseModel):
@@ -198,6 +232,8 @@ class RuleInfo(BaseModel):
 class DiscoveryReport(BaseModel):
     streams: list[StreamInfo] = Field(default_factory=list)
     datasets: list[DatasetInfo] = Field(default_factory=list)
+    #: how each cluster answered the discovery aggregation (empty = local only / not reported)
+    cluster_results: list[ClusterResult] = Field(default_factory=list)
 
 
 @runtime_checkable
@@ -207,6 +243,10 @@ class SiemBackend(Protocol):
     async def capabilities(self) -> Capabilities: ...
 
     async def discover(self, patterns: list[str], time_range: TimeRange) -> DiscoveryReport: ...
+
+    async def remote_clusters(self) -> list[RemoteClusterInfo]:
+        """Remote clusters the source can search across; empty when it has no such concept."""
+        ...
 
     async def field_caps(self, patterns: list[str]) -> dict[str, FieldInfo]: ...
 
@@ -273,3 +313,9 @@ class NetworkEvidenceBackend(Protocol):
     def deep_link(self, expression: str, time_range: TimeRange) -> str | None: ...
 
     async def aclose(self) -> None: ...
+
+
+def split_cluster(name: str) -> tuple[str, str]:
+    """``alias:index`` -> (alias, index); a name without a cluster part -> (LOCAL_CLUSTER, name)."""
+    cluster, sep, rest = name.partition(":")
+    return (cluster, rest) if sep else (LOCAL_CLUSTER, name)

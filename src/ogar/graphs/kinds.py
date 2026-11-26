@@ -71,9 +71,24 @@ class DataSource(Props):
     reporting_host_count: int = 0
     #: populated field names from the discovery sample (sorted); empty = unknown
     fields: list[str] = Field(default_factory=list)
+    #: documents per cluster holding the dataset ("(local)" for the source's own cluster);
+    #: empty = not reported
+    clusters: dict[str, int] = Field(default_factory=dict)
 
     def dedup_key(self) -> str:
         return self.dataset.lower()
+
+
+class RemoteCluster(Props):
+    """A remote cluster of the source, searched across with ``alias:index`` (ADR-013)."""
+
+    alias: str
+    connected: bool = True
+    skip_unavailable: bool | None = None
+    mode: str | None = None
+
+    def dedup_key(self) -> str:
+        return self.alias.lower()
 
 
 Unknown = Literal["unknown"]
@@ -91,8 +106,12 @@ class Sensor(Props):
     retention_meta_days: int | None = None
     retention_pcap_days: int | None = None
     community_id: bool = False
+    #: remote cluster this sensor's documents live on; None = the source's own cluster
+    cluster: str | None = None
 
     def dedup_key(self) -> str:
+        if self.cluster:
+            return f"{self.sensor_kind}:{self.cluster.lower()}/{self.name.lower()}"
         return f"{self.sensor_kind}:{self.name.lower()}"
 
 
@@ -325,6 +344,8 @@ class Finding(Props):
     observation_ids: list[str]
     hypothesis_id: str | None = None
     entities: list[str] = Field(default_factory=list)
+    #: short ids of analyst-supplied asset facts matching ``entities`` (context, not a verdict)
+    context_facts: list[str] = Field(default_factory=list)
 
     def dedup_key(self) -> str:
         return _digest(self.title)
@@ -437,6 +458,7 @@ NODE_KINDS: dict[Graph, dict[str, type[Props]]] = {
         "data_stream": DataStream,
         "data_source": DataSource,
         "sensor": Sensor,
+        "remote_cluster": RemoteCluster,
         "ecs_field": EcsField,
         "network_segment": NetworkSegment,
         "threat_focus": ThreatFocus,

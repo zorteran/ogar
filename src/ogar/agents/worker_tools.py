@@ -6,6 +6,7 @@ prints the ``ledger_id`` the worker must cite in ``record_observation``.
 
 from __future__ import annotations
 
+import logging
 import re
 import uuid
 from datetime import datetime, timedelta
@@ -20,13 +21,17 @@ from ogar.analytics import primitives
 from ogar.analytics.community_id import community_id_v1
 from ogar.analytics.query_builder import BuildError, Filter, Op, build_events_query
 from ogar.analytics.render import render_cell, render_outcome, short_id, with_hint
-from ogar.backends.base import FieldInfo, NetSession, QueryLanguage
+from ogar.backends.base import LOCAL_CLUSTER, FieldInfo, NetSession, QueryLanguage
 from ogar.db.models import AgentStepRow, GraphNodeRow
 from ogar.domain.models import Actor, Operation, QueryContext, TimeRange
+from ogar.guard.scope import cluster_in_scope
 from ogar.hunt.service import HuntError, short
+from ogar.knowledge.context import with_known_assets
+from ogar.knowledge.models import MatchedFact
 from ogar.services.network import NetOutcome, NetworkService, session_ref
 from ogar.services.query import QueryOutcome
 
+log = logging.getLogger("ogar.worker_tools")
 _NAME = re.compile(r"^[A-Za-z0-9_.\-]+$")
 _FIELD = re.compile(r"^[@A-Za-z_][A-Za-z0-9_.@]*$")
 #: ECS fields shown by the flow pivot, when the environment has them
@@ -135,6 +140,45 @@ class WorkerContext:
             self._populated[key] = next(iter(found.values()), [])
         return self._populated[key]
 
+    async def source_for(self, clusters: list[str]) -> str:
+        """FROM targets of the operation scope, restricted to the named clusters.
+
+        Built from the scope's own patterns, so every target is inside the scope; the model
+        never writes the FROM clause of this tool. Empty list = every pattern of the scope.
+        """
+        patterns = self.operation.scope.index_patterns
+        if not clusters:
+            return self.source
+        known = {
+            LOCAL_CLUSTER,
+            *await self.deps.hunt.remote_cluster_aliases(self.operation),
+            *(c for p in patterns if (c := p.partition(":")[0]) and ":" in p and "*" not in c),
+        }
+        wanted = list(dict.fromkeys(c.strip() for c in clusters if c.strip()))
+        unknown = [c for c in wanted if c not in known]
+        if unknown:
+            raise ToolError(
+                f"unknown cluster(s): {', '.join(unknown)}. Valid: {', '.join(sorted(known))}"
+            )
+        targets: list[str] = []
+        for pattern in patterns:
+            _, sep, index = pattern.partition(":")
+            if not sep:
+                if LOCAL_CLUSTER in wanted:
+                    targets.append(pattern)
+                continue
+            targets += [
+                f"{alias}:{index}"
+                for alias in wanted
+                if alias != LOCAL_CLUSTER and cluster_in_scope(alias, [pattern])
+            ]
+        targets = list(dict.fromkeys(targets))
+        if not targets:
+            raise ToolError(
+                f"the operation scope has no index pattern for cluster(s): {', '.join(wanted)}"
+            )
+        return ", ".join(targets)
+
     async def field_cards(self, datasets: list[str]) -> str:
         fields = await self.fields()
         lines = []
@@ -207,6 +251,12 @@ class EventsArgs(BaseModel):
         default_factory=list, max_length=12, description="Fields to show when listing events."
     )
     rare: bool = Field(default=False, description="With group_by: least frequent first.")
+    clusters: list[str] = Field(
+        default_factory=list,
+        max_length=10,
+        description="Limit to these clusters/sensors (names from the CLUSTERS line; "
+        "'(local)' = the central cluster). Empty = everything in scope.",
+    )
 
 
 class BeaconArgs(BaseModel):
@@ -320,6 +370,10 @@ class FinishArgs(BaseModel):
 # ------------------------------------------------------------------ tool builders
 
 
+#: tools whose result carries no environment data (or is the worker's own bookkeeping)
+NO_KNOWN_ASSETS = frozenset({"finish", "search_worker_traces", "get_worker_trace"})
+
+
 def build_worker_tools(ctx: WorkerContext, profile: str) -> list[Tool]:
     hunt = ctx.deps.hunt
 
@@ -379,9 +433,10 @@ def build_worker_tools(ctx: WorkerContext, profile: str) -> list[Tool]:
                 if name in fields and name != "@timestamp" and (not populated or name in populated)
             ][:10]
         )
+        source = await ctx.source_for(args.clusters)
         try:
             text = build_events_query(
-                source=ctx.source,
+                source=source,
                 dataset=args.dataset,
                 filters=[Filter(field=f.field, op=f.op, values=f.values) for f in args.filters],
                 fields=fields,
@@ -710,6 +765,12 @@ def build_worker_tools(ctx: WorkerContext, profile: str) -> list[Tool]:
         return f"observation recorded, id: {short(node_id)}"
 
     async def record_finding(args: FindingArgs) -> str:
+        # which analyst facts apply to the finding's entities is decided here, by code
+        try:
+            matched = await ctx.deps.knowledge.facts_for(ctx.operation.environment, args.entities)
+        except Exception:
+            log.warning("known-assets lookup failed for a finding", exc_info=True)
+            matched = []
         try:
             node_id = await hunt.record_finding(
                 ctx.mission_id,
@@ -721,6 +782,7 @@ def build_worker_tools(ctx: WorkerContext, profile: str) -> list[Tool]:
                 entities=args.entities,
                 actor=ctx.actor,
                 intent_id=ctx.intent_id,
+                context_facts=[m.fact_id for m in matched],
             )
         except HuntError as exc:
             raise ToolError(str(exc)) from exc
@@ -914,9 +976,20 @@ def build_worker_tools(ctx: WorkerContext, profile: str) -> list[Tool]:
         ),
     ]
     if profile == "network":
-        return [*common_head, *network, pivot, *common_tail]
-    if profile == "pcap":
-        return [common_head[0], *pcap, pivot, *common_tail]
-    if profile == "host":
-        return [*common_head, *host, pivot, *common_tail]
-    return [*common_head, *common_tail]
+        tools = [*common_head, *network, pivot, *common_tail]
+    elif profile == "pcap":
+        tools = [common_head[0], *pcap, pivot, *common_tail]
+    elif profile == "host":
+        tools = [*common_head, *host, pivot, *common_tail]
+    else:
+        tools = [*common_head, *common_tail]
+
+    async def known_assets(text: str) -> list[MatchedFact]:
+        return await ctx.deps.knowledge.facts_in_text(ctx.operation.environment, text)
+
+    return [
+        t
+        if t.name in NO_KNOWN_ASSETS or t.name.startswith("record_")
+        else with_known_assets(t, known_assets)
+        for t in tools
+    ]

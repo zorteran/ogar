@@ -56,4 +56,9 @@ def render_outcome(outcome: QueryOutcome) -> str:
     head = f"ledger_id: {short_id(outcome.ledger_id)} | status: {outcome.status.value}"
     if not outcome.ok or outcome.summary is None:
         return f"{head}\nREJECTED: {outcome.reason}{with_hint(outcome.hint)}"
+    if outcome.incomplete:
+        head += (
+            f"\nINCOMPLETE: no (full) answer from cluster(s): {', '.join(outcome.incomplete)} - "
+            "absence of hits proves nothing for them."
+        )
     return f"{head}\n{render_summary(outcome.summary)}"

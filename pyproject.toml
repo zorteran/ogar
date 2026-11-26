@@ -130,6 +130,7 @@ source_modules = [
     "ogar.graphs",
     "ogar.guard",
     "ogar.hunt",
+    "ogar.knowledge",
     "ogar.llm",
     "ogar.mcpserver",
     "ogar.memory",

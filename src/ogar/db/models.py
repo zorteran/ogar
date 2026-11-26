@@ -146,6 +146,9 @@ class QueryLedgerRow(Base):
     status: Mapped[str] = mapped_column(String(32))
     reject_reason: Mapped[str | None] = mapped_column(Text)
     evidence_ref: Mapped[str | None] = mapped_column(ForeignKey("evidence_object.sha256"))
+    #: aliases of remote clusters that did not answer fully (cross-cluster search, ADR-013);
+    #: NULL = every cluster answered or the query was local-only
+    incomplete_clusters: Mapped[list[str] | None] = mapped_column(JsonType)
     classification: Mapped[str] = mapped_column(String(64))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
@@ -307,3 +310,53 @@ class ApiTokenRow(Base):
     revoked: Mapped[bool] = mapped_column(default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class AssetRow(Base):
+    """An asset of an environment (not of one operation): built by discovery, import or by hand."""
+
+    __tablename__ = "asset"
+    __table_args__ = (
+        UniqueConstraint("environment", "kind", "key", name="uq_asset_key"),
+        Index("ix_asset_env_kind", "environment", "kind"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    environment: Mapped[str] = mapped_column(String(64))
+    kind: Mapped[str] = mapped_column(String(16))  # host | ip | subnet | account | service
+    key: Mapped[str] = mapped_column(String(255))  # normalised by code
+    names: Mapped[list[Any]] = mapped_column(JsonType, default=list)
+    ips: Mapped[list[Any]] = mapped_column(JsonType, default=list)
+    os: Mapped[str | None] = mapped_column(String(128))
+    first_seen: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    last_seen: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    #: small free-form dicts, e.g. {"dataset": "zeek.connection", "cluster": "dmz"}; capped
+    seen_in: Mapped[list[Any]] = mapped_column(JsonType, default=list)
+    origin: Mapped[str] = mapped_column(String(16))  # discovery | import | manual
+    classification: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow
+    )
+
+
+class AssetFactRow(Base):
+    """A human statement about an asset. Never edited or deleted: only revoked."""
+
+    __tablename__ = "asset_fact"
+    __table_args__ = (Index("ix_asset_fact_env", "environment", "subject_kind", "subject"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    environment: Mapped[str] = mapped_column(String(64))
+    subject_kind: Mapped[str] = mapped_column(String(16))  # host | ip | cidr | account
+    subject: Mapped[str] = mapped_column(String(255))  # normalised by code
+    role: Mapped[str] = mapped_column(String(32))  # controlled vocabulary (knowledge.models.Role)
+    statement: Mapped[str] = mapped_column(String(500))
+    expected_behaviour: Mapped[str | None] = mapped_column(String(300))
+    author_type: Mapped[str] = mapped_column(String(16))
+    author_id: Mapped[str] = mapped_column(String(128))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    valid_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    revoked_by: Mapped[str | None] = mapped_column(String(128))
+    classification: Mapped[str] = mapped_column(String(64))

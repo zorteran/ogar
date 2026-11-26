@@ -16,6 +16,7 @@ from ogar.emulation import service as emulation
 from ogar.evidence.store import FilesystemEvidenceStore
 from ogar.hunt.events import EventBus
 from ogar.hunt.service import HuntService
+from ogar.knowledge.service import KnowledgeService
 from ogar.llm.client import LLMClient, OpenAIChatClient
 from ogar.services.network import NetworkService
 from ogar.services.query import QueryService
@@ -46,6 +47,7 @@ async def runtime(settings: Settings, llm: LLMClient | None = None) -> AsyncIter
             query=QueryService(sessions, backend, store, settings.environment),
             net=NetworkService(sessions, network, store) if network is not None else None,
             actuator=actuator,
+            knowledge=KnowledgeService(sessions, settings.classification.default),
         )
     finally:
         if own_llm is not None:

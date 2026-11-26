@@ -12,7 +12,14 @@ from typing import Literal
 from pydantic import BaseModel
 
 from ogar.audit import log as audit
-from ogar.backends.base import BackendError, DatasetInfo, SiemBackend
+from ogar.backends.base import (
+    LOCAL_CLUSTER,
+    BackendError,
+    DatasetInfo,
+    RemoteClusterInfo,
+    SiemBackend,
+    split_cluster,
+)
 from ogar.db.models import QueryLedgerRow
 from ogar.db.session import SessionFactory
 from ogar.domain.models import Actor, Operation, TimeRange
@@ -26,9 +33,11 @@ from ogar.graphs.kinds import (
     ExistingRule,
     Graph,
     Props,
+    RemoteCluster,
     Sensor,
     normalise_host,
 )
+from ogar.guard.scope import cluster_in_scope
 
 Family = Literal["zeek", "suricata", "endpoint", "other"]
 
@@ -42,12 +51,42 @@ class DiscoverySummary(BaseModel):
     data_sources: int = 0
     fields: int = 0
     sensors: int = 0
+    remote_clusters: int = 0
+    disconnected_clusters: list[str] = []
     rules: int = 0
     rule_technique_links: int = 0
     zeek_datasets: list[str] = []
     suricata_datasets: list[str] = []
     community_id_sources: list[str] = []
     warnings: list[str] = []
+
+
+def sensor_names(info: DatasetInfo, family: Family) -> list[tuple[str | None, str]]:
+    """(cluster alias or None for the local cluster, sensor name) pairs for a network dataset.
+
+    Without cross-cluster data this is the plain ``observer.name`` list. When documents come
+    from remote clusters, each cluster contributes its own observers, and a remote whose
+    documents carry no ``observer.name`` is a sensor named after the cluster alias: the remote
+    cluster *is* the probe (ADR-013).
+    """
+    if set(info.clusters) <= {LOCAL_CLUSTER}:
+        return [(None, name) for name in info.observer_names or [f"unnamed-{family}"]]
+    out: list[tuple[str | None, str]] = []
+    for cluster in sorted(info.clusters):
+        names = info.cluster_observers.get(cluster, [])
+        if cluster == LOCAL_CLUSTER:
+            out += [(None, n) for n in names or [f"unnamed-{family}"]]
+        else:
+            out += [(cluster, n) for n in names or [cluster]]
+    return out
+
+
+def _stream_provides(stream_key: str, index: str) -> bool:
+    """Is ``index`` (possibly ``alias:.ds-<stream>-<date>-<gen>``) a backing index of the stream
+    (possibly ``alias:<stream>``)? Both must name the same cluster."""
+    s_cluster, s_name = split_cluster(stream_key)
+    i_cluster, i_name = split_cluster(index.lower())
+    return s_cluster == i_cluster and (i_name == s_name or i_name.startswith(f".ds-{s_name}-"))
 
 
 def classify(info: DatasetInfo) -> Family:
@@ -80,6 +119,29 @@ async def run_discovery(
 
     report = await backend.discover(scope.index_patterns, window)
     fields = await backend.field_caps(scope.index_patterns)
+    remotes: list[RemoteClusterInfo] = []
+    if any(":" in p for p in scope.index_patterns):
+        try:
+            remotes = [
+                r
+                for r in await backend.remote_clusters()
+                if cluster_in_scope(r.alias, scope.index_patterns)
+            ]
+        except BackendError as exc:
+            summary.warnings.append(f"remote clusters not read: {exc}")
+    for remote in remotes:
+        if not remote.connected:
+            summary.disconnected_clusters.append(remote.alias)
+            summary.warnings.append(
+                f"remote cluster {remote.alias} is DISCONNECTED: its data is missing from "
+                "discovery and from every query until it is back"
+            )
+    for result in report.cluster_results:
+        if result.status != "successful" and result.alias not in summary.disconnected_clusters:
+            summary.warnings.append(
+                f"cluster {result.alias} answered discovery {result.status}"
+                + (f" ({result.reason})" if result.reason else "")
+            )
     rules = []
     if caps.rules_read:
         try:
@@ -100,6 +162,18 @@ async def run_discovery(
                 actor=actor,
             )
 
+        await put(
+            "remote_cluster",
+            [
+                RemoteCluster(
+                    alias=r.alias,
+                    connected=r.connected,
+                    skip_unavailable=r.skip_unavailable,
+                    mode=r.mode,
+                )
+                for r in remotes
+            ],
+        )
         stream_ids = await put(
             "data_stream", [DataStream(name=s.name, stream_kind=s.kind) for s in report.streams]
         )
@@ -125,6 +199,7 @@ async def run_discovery(
                 community_id=has_cid,
                 host_os_types=info.host_os_types,
                 fields=info.fields,
+                clusters=info.clusters,
                 reporting_hosts=hosts[:MAX_REPORTING_HOSTS],
                 reporting_host_count=(
                     # the list is complete -> exact count after normalisation
@@ -143,8 +218,10 @@ async def run_discovery(
             if has_cid:
                 summary.community_id_sources.append(info.dataset)
             if family in ("zeek", "suricata"):
-                for name in info.observer_names or [f"unnamed-{family}"]:
-                    sensor = Sensor(name=name, sensor_kind=family, community_id=has_cid)
+                for cluster, name in sensor_names(info, family):
+                    sensor = Sensor(
+                        name=name, sensor_kind=family, community_id=has_cid, cluster=cluster
+                    )
                     prior = sensors.get(sensor.dedup_key())
                     if prior is not None:
                         sensor.community_id = sensor.community_id or prior.community_id
@@ -153,9 +230,7 @@ async def run_discovery(
             for index in info.indices:
                 for stream_key in stream_ids:
                     # backing indices look like .ds-<stream>-<date>-<gen>
-                    if index.lower() == stream_key or index.lower().startswith(
-                        f".ds-{stream_key}-"
-                    ):
+                    if _stream_provides(stream_key, index):
                         provides.append((stream_key, source.dedup_key()))
 
         source_ids = await put("data_source", sources)
@@ -217,6 +292,7 @@ async def run_discovery(
         summary.data_sources = len(source_ids)
         summary.fields = len(fields)
         summary.sensors = len(sensor_ids)
+        summary.remote_clusters = len(remotes)
         summary.rules = len(rule_ids)
         session.add(
             QueryLedgerRow(

@@ -121,6 +121,35 @@ Wynik zapytania to kanoniczny JSON `{columns, rows, truncated}`
 | `hunt_memory` | `id, operation_id, mission_id, kind, text, text_hash, meta, embedding (JSON), embedding_vec (pgvector)` | 7 |
 | `api_token` | `id, name, role, token_sha256, revoked, last_used_at` | 7 |
 | `operation.environment` | środowisko, do którego należy operacja | 7 |
+| `asset` | zasób środowiska (nie operacji): `id, environment, kind (host/ip/subnet/account/service), key (znormalizowany), names, ips, os, first_seen, last_seen, seen_in, origin (discovery/import/manual), classification`; UNIQUE `(environment, kind, key)` | ADR-013 |
+| `asset_fact` | stwierdzenie człowieka o zasobie: `id, environment, subject_kind (host/ip/cidr/account), subject (znormalizowany), role, statement (≤500 zn.), expected_behaviour (≤300 zn.), author_type, author_id, created_at, valid_until, revoked_at, revoked_by, classification` | ADR-013 |
+
+### Wiedza o środowisku (`asset`, `asset_fact`)
+
+Klucz to `Operation.environment` (łańcuch), więc wiedza przeżywa operacje i jest wspólna dla
+wszystkich operacji tego środowiska.
+
+- **`asset`** — budowany przez `ogar discover` (`knowledge/inventory.py::sync_assets_from_env`:
+  hosty z `reporting_hosts` zbiorów endpointowych, sondy, key terrain, inwentarz hostów) i
+  uzupełniany ręcznie. `key` normalizuje kod: host przez `normalise_host` (krótka etykieta DNS,
+  małe litery), IP i podsieć w formie kanonicznej `ipaddress`, konto małymi literami. `seen_in`
+  to krótka lista słowników (`{"dataset": …}`, opcjonalnie `cluster`), ograniczona do 50 wpisów.
+  Ponowne discovery odświeża `last_seen` i dopisuje nazwy/adresy/`seen_in`, niczego nie kasuje.
+- **`asset_fact`** — fakt jest **dopisywany i odwoływany, nigdy edytowany ani kasowany**:
+  usługa ma tylko `add_fact` i `revoke_fact` (kto i kiedy w `revoked_by`/`revoked_at`); trigger
+  bazodanowy nie został dodany, bo trigger z `audit_log` jest związany z tą jedną tabelą.
+  Każde dodanie, odwołanie i import ma wiersz w `audit_log` (`asset_fact.add`,
+  `asset_fact.revoke`, `asset_fact.import`, `asset.upsert`).
+- Słownik ról (`knowledge.models.Role`): `vulnerability_scanner`, `printer`,
+  `domain_controller`, `dns_server`, `proxy`, `mail_server`, `file_server`, `web_server`,
+  `database`, `backup_server`, `monitoring`, `jump_host`, `admin_workstation`,
+  `network_device`, `iot`, `honeypot`, `other`.
+- Dopasowanie (`KnowledgeService.facts_for`) robi program: IP dokładnie albo przez CIDR, host po
+  normalizacji, konto po zapisie małymi literami; wiązanie nazwa ↔ IP przez `asset`; fakty
+  odwołane i wygasłe są pomijane; wynik ma najwyżej 8 pozycji, od najbardziej szczegółowej
+  (dokładny host/IP, potem CIDR od najdłuższego prefiksu, potem najnowsze).
+- Fakt jest kontekstem, nie wyłączeniem: ustalenie zapisuje krótkie id pasujących faktów w
+  `props.context_facts`, raport je pokazuje, a zapytania, wagi i werdykty się nie zmieniają.
 
 `input_kind` misji: `text`, `alert`, `coverage_gap`, `anomaly`, `ioc_sweep`, `mcp`.
 

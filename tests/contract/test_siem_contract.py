@@ -152,3 +152,8 @@ async def test_discover_lists_populated_fields_per_dataset(siem: SiemBackend) ->
 
 async def test_list_rules_returns_a_list(siem: SiemBackend) -> None:
     assert isinstance(await siem.list_rules(), list)
+
+
+async def test_remote_clusters_is_empty_on_a_single_cluster(siem: SiemBackend) -> None:
+    """Cross-cluster state (ADR-013): a source without remotes reports none, and never raises."""
+    assert await siem.remote_clusters() == []

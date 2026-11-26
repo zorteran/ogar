@@ -16,9 +16,12 @@ from typing import Any
 
 from ogar.backends.base import (
     DATASET_SAMPLE_SIZE,
+    LOCAL_CLUSTER,
     MAX_SAMPLED_DATASETS,
     BackendError,
     Capabilities,
+    ClusterResult,
+    ClusterStatus,
     Column,
     DatasetInfo,
     DiscoveryReport,
@@ -26,16 +29,18 @@ from ogar.backends.base import (
     QueryLanguage,
     QueryRequest,
     QueryResult,
+    RemoteClusterInfo,
     RuleInfo,
     StreamInfo,
     ValidationResult,
     flatten_source_paths,
     select_dataset_fields,
+    split_cluster,
 )
 from ogar.domain.models import TimeRange
 from ogar.guard import esql_inspect
 from ogar.guard.esql_inspect import Command, Token
-from ogar.guard.scope import target_allowed
+from ogar.guard.scope import cluster_in_scope, target_allowed
 
 Doc = dict[str, Any]
 
@@ -80,12 +85,22 @@ class MemorySiemBackend:
         self,
         indices: dict[str, list[Doc]] | None = None,
         rules: list[RuleInfo] | None = None,
+        remotes: list[RemoteClusterInfo] | None = None,
     ) -> None:
+        #: remote indices are stored under ``alias:index`` keys (cross-cluster naming)
         self.indices: dict[str, list[Doc]] = indices or {}
         self.rules: list[RuleInfo] = rules or []
+        #: fixture for the cross-cluster concept; a remote with ``connected=False`` answers
+        #: nothing (skipped when ``skip_unavailable`` is not False, a hard error otherwise)
+        self.remotes: list[RemoteClusterInfo] = remotes or []
+        #: tests can force a cluster's reported status (e.g. "partial")
+        self.cluster_status: dict[str, ClusterStatus] = {}
         self.executed: list[QueryRequest] = []
 
     # ------------------------------------------------------------------ helpers
+
+    def _unavailable(self, alias: str) -> bool:
+        return any(r.alias == alias and not r.connected for r in self.remotes)
 
     def _resolve(self, patterns: list[str]) -> list[str]:
         include = [p for p in patterns if not p.startswith("-")]
@@ -93,8 +108,39 @@ class MemorySiemBackend:
         return sorted(
             name
             for name in self.indices
-            if target_allowed(name, include) and not target_allowed(name, exclude)
+            if target_allowed(name, include)
+            and not target_allowed(name, exclude)
+            and not self._unavailable(split_cluster(name)[0])
         )
+
+    def _cluster_results(self, patterns: list[str]) -> list[ClusterResult]:
+        """What Elasticsearch would report in ``_clusters`` for these targets ([] = local only)."""
+        remote_patterns = [p.partition(":")[0] for p in patterns if ":" in p and p[:1] != "-"]
+        if not remote_patterns:
+            return []
+        out: list[ClusterResult] = []
+        if any(":" not in p and p[:1] != "-" for p in patterns):
+            out.append(ClusterResult(alias=LOCAL_CLUSTER, status="successful"))
+        known = {r.alias for r in self.remotes} | {
+            split_cluster(n)[0] for n in self.indices if ":" in n
+        }
+        for alias in sorted(known):
+            if not cluster_in_scope(alias, [f"{p}:*" for p in remote_patterns]):
+                continue
+            if self._unavailable(alias):
+                skip = next(r.skip_unavailable for r in self.remotes if r.alias == alias)
+                if skip is False:
+                    raise BackendError(f"Unable to connect to [{alias}]")
+                out.append(
+                    ClusterResult(
+                        alias=alias, status="skipped", reason=f"Unable to connect to [{alias}]"
+                    )
+                )
+            else:
+                out.append(
+                    ClusterResult(alias=alias, status=self.cluster_status.get(alias, "successful"))
+                )
+        return out
 
     def _docs(self, patterns: list[str], time_range: TimeRange | None) -> list[tuple[str, Doc]]:
         out: list[tuple[str, Doc]] = []
@@ -148,6 +194,13 @@ class MemorySiemBackend:
                 hosts.setdefault(dataset, set()).add(str(doc["host.name"]))
             if index not in info.indices:
                 info.indices.append(index)
+            cluster = split_cluster(index)[0]
+            info.clusters[cluster] = info.clusters.get(cluster, 0) + 1
+            observer = doc.get("observer.name")
+            if observer is not None:
+                names = info.cluster_observers.setdefault(cluster, [])
+                if str(observer) not in names:
+                    names.append(str(observer))
             if doc.get("network.community_id"):
                 info.community_id_count += 1
             for ns in ("zeek", "suricata"):
@@ -164,12 +217,15 @@ class MemorySiemBackend:
             for doc in sample:
                 paths |= flatten_source_paths(doc)
             info.fields = select_dataset_fields(paths, known)
-        for dataset, names in hosts.items():
-            buckets[dataset].host_names = sorted(names)[:2000]
-            buckets[dataset].host_count = len(names)
+        for dataset, host_set in hosts.items():
+            buckets[dataset].host_names = sorted(host_set)[:2000]
+            buckets[dataset].host_count = len(host_set)
         return DiscoveryReport(
             streams=streams, datasets=sorted(buckets.values(), key=lambda d: d.dataset)
         )
+
+    async def remote_clusters(self) -> list[RemoteClusterInfo]:
+        return list(self.remotes)
 
     async def field_caps(self, patterns: list[str]) -> dict[str, FieldInfo]:
         return self._known_fields(patterns)
@@ -246,6 +302,7 @@ class MemorySiemBackend:
             columns=out_cols,
             rows=[[d.get(n) for n in names] for d in rows],
             truncated=truncated,
+            clusters=self._cluster_results(patterns),
         )
 
     @staticmethod

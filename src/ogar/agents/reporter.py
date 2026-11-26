@@ -48,7 +48,12 @@ L = {
         "no_summary": "(podsumowanie LLM niedostępne — poniżej fakty z grafu misji)",
         "ledger": "Rejestr zapytań (query ledger)",
         "classification": "Klauzula",
+        "rows": "wiersze zwrócone przez to zapytanie (liczba zdarzeń/przepływów z tego zapytania; "
+        "liczby w tekście obserwacji mogą pochodzić z innych zapytań)",
+        "sessions": "sesje Arkime",
         "reuse": "Zapytania do ponownego użycia",
+        "analyst_context": "Kontekst od analityka",
+        "revoked": "odwołany",
         "status": {
             "supported": "POTWIERDZONA", "refuted": "ODRZUCONA", "inconclusive": "NIEROZSTRZYGNIĘTA",
             "open": "otwarta", "testing": "w toku",
@@ -80,7 +85,12 @@ L = {
         "no_summary": "(LLM summary unavailable - facts from the mission graph follow)",
         "ledger": "Query ledger",
         "classification": "Classification",
+        "rows": "rows returned by this query (events/flows counted by this query; numbers in the "
+        "observation text may come from other queries)",
+        "sessions": "Arkime sessions",
         "reuse": "Queries worth reusing",
+        "analyst_context": "Analyst context",
+        "revoked": "revoked",
         "status": {
             "supported": "SUPPORTED", "refuted": "REFUTED", "inconclusive": "INCONCLUSIVE",
             "open": "open", "testing": "testing",
@@ -131,6 +141,20 @@ def _facts(snapshot: Snapshot) -> str:
     lines += [f"Gap: {g.props['description'][:300]}" for g in snapshot.of("gap")]
     lines += [f"Lead: {n.props['text'][:200]}" for n in snapshot.of("lead")]
     return "\n".join(lines)
+
+
+def arkime_lines(refs: list[dict[str, Any]], sessions_label: str) -> list[str]:
+    """One line per distinct (deep link, community_id); repeats become a session count."""
+    grouped: dict[tuple[str, Any], int] = {}
+    for ref in refs:
+        if ref.get("deep_link"):
+            key = (ref["deep_link"], ref.get("community_id"))
+            grouped[key] = grouped.get(key, 0) + 1
+    return [
+        f"    - [Arkime]({link}) community_id `{cid}`"
+        + (f" ({count} {sessions_label})" if count > 1 else "")
+        for (link, cid), count in grouped.items()
+    ]
 
 
 async def build_report(deps: Deps, operation: Operation, mission_id: uuid.UUID) -> str:
@@ -227,6 +251,10 @@ async def build_report(deps: Deps, operation: Operation, mission_id: uuid.UUID) 
     findings = snapshot.of("finding")
     if not findings:
         out += [f"_{t['none']}_", ""]
+    context_refs = {r for f in findings for r in f.props.get("context_facts", [])}
+    context_facts = {
+        f.ref: f for f in await deps.knowledge.facts_by_refs(operation.environment, context_refs)
+    }
     for finding in findings:
         p = finding.props
         out += [
@@ -236,8 +264,18 @@ async def build_report(deps: Deps, operation: Operation, mission_id: uuid.UUID) 
             "",
             f"- {t['technique']}: {', '.join(p['technique_ids']) or t['none']}",
             f"- Entities: {', '.join(f'`{e}`' for e in p['entities']) or t['none']}",
-            f"- {t['evidence']}:",
         ]
+        # analyst-supplied facts matching the entities: context only, never a verdict
+        for ref in p.get("context_facts", []):
+            fact = context_facts.get(ref)
+            if fact is not None:
+                revoked = f", {t['revoked']}" if fact.revoked_at else ""
+                out.append(
+                    f"- {t['analyst_context']}: {fact.subject} = {fact.role} - "
+                    f'"{fact.statement}" ({fact.author}, {fact.created_at.date().isoformat()}, '
+                    f"fact {fact.ref}{revoked})"
+                )
+        out.append(f"- {t['evidence']}:")
         for oid in p["observation_ids"]:
             cited_obs = observations.get(oid)
             if cited_obs is None:
@@ -246,6 +284,8 @@ async def build_report(deps: Deps, operation: Operation, mission_id: uuid.UUID) 
             out.append(f"  - `{short(oid)}` {cited_obs.props['text']}")
             if row is not None:
                 out.append(f"    - sha256 `{row.evidence_ref}`")
+                if row.hit_count is not None:
+                    out.append(f"    - {row.hit_count} {t['rows']}")
                 out.append(f"    - `{' '.join(row.query_text.split())}`")
                 if row.language == "esql" and row.time_from and row.time_to:
                     link = deps.query.deep_link_for(
@@ -259,10 +299,7 @@ async def build_report(deps: Deps, operation: Operation, mission_id: uuid.UUID) 
                     )
                     if link:
                         out.append(f"    - [Kibana Discover]({link})")
-            for ref in cited_obs.props.get("net_session_refs", []):
-                if ref.get("deep_link"):
-                    cid = ref.get("community_id")
-                    out.append(f"    - [Arkime]({ref['deep_link']}) community_id `{cid}`")
+            out += arkime_lines(cited_obs.props.get("net_session_refs", []), t["sessions"])
         out.append("")
     for kind, label, key in (("gap", "gaps", "description"), ("lead", "leads", "text")):
         out += [f"### {t[label]}", ""]

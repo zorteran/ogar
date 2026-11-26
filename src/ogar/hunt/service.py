@@ -62,6 +62,8 @@ class VisibilityProblem:
     gap_kind: GapKind
     #: missing host names for ``host_coverage``
     hosts: tuple[str, ...] = ()
+    #: what the gap is about when it is not the hypothesis' data sources (cluster aliases)
+    subject: str | None = None
 
 
 def _names(items: list[str] | tuple[str, ...] | set[str], cap: int = _NAME_LIST_CAP) -> str:
@@ -123,6 +125,24 @@ class EnvOverview:
     sources: list[dict[str, Any]]
     sensors: list[dict[str, Any]]
     inventory: list[str] | None = None
+    #: remote clusters of the source (ADR-013): alias, connected, ...
+    clusters: list[dict[str, Any]] = field(default_factory=list)
+
+    def _clusters_line(self) -> str | None:
+        if not self.clusters:
+            return None
+        parts = [
+            f"{c['alias']} " + ("connected" if c.get("connected", True) else "DISCONNECTED")
+            for c in sorted(self.clusters, key=lambda c: str(c["alias"]))
+        ]
+        down = any(not c.get("connected", True) for c in self.clusters)
+        tail = " - expect gaps: no data comes from a DISCONNECTED cluster" if down else ""
+        return "CLUSTERS: (local), " + ", ".join(parts) + tail
+
+    @staticmethod
+    def _per_cluster(source: dict[str, Any]) -> str:
+        counts = source.get("clusters") or {}
+        return ", ".join(f"{alias}={n}" for alias, n in sorted(counts.items()))
 
     def _coverage_lines(self) -> list[str]:
         lines = []
@@ -148,16 +168,30 @@ class EnvOverview:
         return lines
 
     def render(self) -> str:
-        lines = ["DATA SOURCES (dataset | family | docs | community_id):"]
+        lines = []
+        clusters_line = self._clusters_line()
+        if clusters_line:
+            lines.append(clusters_line)
+        multi = bool(self.clusters) or any(len(s.get("clusters") or {}) > 1 for s in self.sources)
+        lines.append(
+            "DATA SOURCES (dataset | family | docs | community_id"
+            + (" | docs per cluster" if multi else "")
+            + "):"
+        )
         lines += [
             f"- {s['dataset']} | {s['family']} | {s['doc_count']} | "
             f"{'yes' if s['community_id'] else 'no'}"
+            + (f" | {self._per_cluster(s)}" if multi and s.get("clusters") else "")
             for s in self.sources
         ] or ["- (none discovered: run discovery)"]
-        lines.append("SENSORS (name | kind | direction | tls | segment):")
+        lines.append(
+            "SENSORS (name | kind | direction | tls | segment"
+            + (" | cluster" if multi else "")
+            + "):"
+        )
         lines += [
             f"- {s['name']} | {s['sensor_kind']} | {s['direction']} | {s['tls_visibility']} | "
-            f"{s['segment'] or '?'}"
+            f"{s['segment'] or '?'}" + (f" | {s.get('cluster') or '(local)'}" if multi else "")
             for s in self.sensors
         ] or ["- (none)"]
         lines += self._coverage_lines()
@@ -264,6 +298,9 @@ class HuntService:
             sensors = await store.nodes(
                 session, graph=Graph.ENV, scope=str(operation.id), kind="sensor"
             )
+            clusters = await store.nodes(
+                session, graph=Graph.ENV, scope=str(operation.id), kind="remote_cluster"
+            )
             inventory = await store.find_node(
                 session,
                 graph=Graph.ENV,
@@ -274,8 +311,17 @@ class HuntService:
         return EnvOverview(
             sources=[s.props for s in sources if s.props.get("doc_count", 0) > 0],
             sensors=[s.props for s in sensors],
+            clusters=[c.props for c in clusters],
             inventory=None if inventory is None else list(inventory.props.get("hosts", [])),
         )
+
+    async def remote_cluster_aliases(self, operation: Operation) -> list[str]:
+        """Aliases of the remote clusters discovery found for this operation (ADR-013)."""
+        async with self._sessions() as session:
+            nodes = await store.nodes(
+                session, graph=Graph.ENV, scope=str(operation.id), kind="remote_cluster"
+            )
+        return sorted(str(n.props.get("alias", n.dedup_key)) for n in nodes)
 
     async def dataset_fields(
         self, operation: Operation, datasets: list[str]
@@ -436,22 +482,33 @@ class HuntService:
         return node_id, note
 
     async def _visibility_problem(
-        self, session: AsyncSession, mission: MissionRow, hyp: Hypothesis
+        self, session: AsyncSession, mission: MissionRow, hyp: Hypothesis, hyp_id: uuid.UUID
     ) -> VisibilityProblem | None:
         """Why this hypothesis cannot be refuted, or None if it can.
 
         Strict: every modelled family among its data sources (network sensors, endpoint agents)
-        must be visible; family ``other`` is not modelled. ADR-011.
+        must be visible; family ``other`` is not modelled. ADR-011. Plus availability
+        (ADR-013): a query of one of its intents that got no (full) answer from a remote cluster.
         """
         if not hyp.data_sources:
             return VisibilityProblem("no telemetry is available for it", "data_source")
+        problems: list[VisibilityProblem] = []
+        unanswered = await self._unanswered_clusters(session, mission, hyp_id)
+        if unanswered:
+            problems.append(
+                VisibilityProblem(
+                    "some queries got no (full) answer from cluster(s) "
+                    f"{', '.join(unanswered)}, so absence of hits proves nothing for them",
+                    "sensor_visibility",
+                    subject=", ".join(unanswered),
+                )
+            )
         op_scope = str(mission.operation_id)
         sources = {
             n.id: n
             for n in await store.nodes(session, graph=Graph.ENV, scope=op_scope, kind="data_source")
             if n.dedup_key in hyp.data_sources
         }
-        problems: list[VisibilityProblem] = []
         network = {
             i: n for i, n in sources.items() if n.props.get("family") in ("zeek", "suricata")
         }
@@ -468,7 +525,33 @@ class HuntService:
             message="; ".join(p.message for p in problems),
             gap_kind=problems[0].gap_kind,
             hosts=tuple(h for p in problems for h in p.hosts),
+            subject=next((p.subject for p in problems if p.subject), None),
         )
+
+    @staticmethod
+    async def _unanswered_clusters(
+        session: AsyncSession, mission: MissionRow, hyp_id: uuid.UUID
+    ) -> list[str]:
+        """Aliases of clusters that failed to answer fully in any ledger row of the
+        hypothesis' intents. Deliberately strict: a later complete re-query does NOT clear an
+        earlier incomplete one, because the two answers cover different moments and nothing
+        shows that the complete one saw what the incomplete one missed. The analyst re-runs
+        the hunt (new mission) once the cluster is back."""
+        intent_ids = [
+            i.id
+            for i in await store.nodes(
+                session, graph=Graph.HUNT, scope=str(mission.id), kind="intent"
+            )
+            if i.props["hypothesis_id"] == str(hyp_id)
+        ]
+        if not intent_ids:
+            return []
+        rows = await session.scalars(
+            select(QueryLedgerRow.incomplete_clusters).where(
+                QueryLedgerRow.intent_id.in_(intent_ids)
+            )
+        )
+        return sorted({alias for value in rows if value for alias in value})
 
     @staticmethod
     async def _network_problem(
@@ -620,7 +703,7 @@ class HuntService:
                     "cannot conclude supported: no finding and no supporting observation "
                     "with evidence exists for this hypothesis"
                 )
-            problem = await self._visibility_problem(session, mission, hyp)
+            problem = await self._visibility_problem(session, mission, hyp, node.id)
             if verdict == "refuted":
                 if problem:
                     raise HuntError(
@@ -633,8 +716,10 @@ class HuntService:
                         "for this hypothesis, so nothing shows that anyone looked"
                     )
             if verdict == "inconclusive" and problem:
-                if problem.gap_kind == "host_coverage" and problem.hosts:
-                    subject: str | None = _names(problem.hosts)
+                if problem.subject:
+                    subject: str | None = problem.subject
+                elif problem.gap_kind == "host_coverage" and problem.hosts:
+                    subject = _names(problem.hosts)
                 else:
                     subject = ", ".join(hyp.data_sources) or None
                 gap = Gap(
@@ -853,6 +938,7 @@ class HuntService:
         entities: list[str],
         actor: Actor,
         intent_id: uuid.UUID | None = None,
+        context_facts: list[str] | None = None,
     ) -> uuid.UUID:
         if not observation_refs:
             raise HuntError(
@@ -878,6 +964,7 @@ class HuntService:
                 observation_ids=[str(o.id) for o in observations],
                 hypothesis_id=hypothesis_id,
                 entities=[e.strip() for e in entities if e.strip()][:20],
+                context_facts=list(dict.fromkeys(context_facts or []))[:20],
             )
             # Several workers reach the same conclusion in different words. Findings about
             # (mostly) the same entities are one finding: merge instead of duplicating.
@@ -891,6 +978,9 @@ class HuntService:
                     set(merged.observation_ids) | set(finding.observation_ids)
                 )
                 merged.entities = sorted(set(merged.entities) | set(finding.entities))[:20]
+                merged.context_facts = sorted(
+                    set(merged.context_facts) | set(finding.context_facts)
+                )[:20]
                 merged.technique_ids = sorted(set(merged.technique_ids) | set(techniques))
                 order = ["info", "low", "medium", "high", "critical"]
                 merged.severity = max(merged.severity, severity, key=order.index)

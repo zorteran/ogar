@@ -27,6 +27,7 @@ from ogar.backends.base import (
     QueryLanguage,
     QueryRequest,
     QueryResult,
+    RemoteClusterInfo,
     SiemBackend,
 )
 from ogar.db.models import QueryLedgerRow
@@ -37,9 +38,10 @@ from ogar.evidence.summary import ResultSummary, summarize
 from ogar.guard import esql_inspect, ppl_inspect
 from ogar.guard.hints import repair_hint
 from ogar.guard.policy import PolicyViolation, check_esql_policy
-from ogar.guard.scope import ScopeViolation, check_targets, check_time_range
+from ogar.guard.scope import ScopeViolation, check_targets, check_time_range, cluster_in_scope
 
 FIELD_CACHE_TTL_S = 300.0
+REMOTE_CACHE_TTL_S = 60.0
 RESULT_MEDIA_TYPE = "application/vnd.ogar.query-result+json"
 
 
@@ -68,6 +70,9 @@ class QueryOutcome(BaseModel):
     duration_ms: int | None = None
     #: presentation-only repair hint for rejected queries; never stored in the ledger
     hint: str | None = None
+    #: aliases of remote clusters that did not answer fully (status stays ok: data did come
+    #: back, but absence of hits proves nothing for these clusters)
+    incomplete: list[str] = []
 
     @property
     def ok(self) -> bool:
@@ -109,6 +114,7 @@ class QueryService:
         self._backend = backend
         self._store = store
         self._field_cache: dict[tuple[str, ...], tuple[float, dict[str, FieldInfo]]] = {}
+        self._remote_cache: tuple[float, list[RemoteClusterInfo]] | None = None
 
     async def run(
         self,
@@ -126,19 +132,26 @@ class QueryService:
         limits = scope.limits
         window = time_range or TimeRange(start=scope.time_from, end=scope.time_to)
         try:
-            request = await self._admit(ctx, language, text, window, target, max_rows, analytic)
+            request, targets = await self._admit(
+                ctx, language, text, window, target, max_rows, analytic
+            )
         except _Rejected as rej:
-            return await self._finish(ctx, language, text, window, target, rej.status, rej.reason)
+            reason = rej.reason
+            if rej.status is QueryStatus.ERROR:
+                reason += await self._unreachable_note(self._targets_of(language, text, target))
+            return await self._finish(ctx, language, text, window, target, rej.status, reason)
 
         started = time.monotonic()
         try:
             result = await self._backend.execute(request)
         except BackendError as exc:
             took = int((time.monotonic() - started) * 1000)
+            reason = str(exc) + await self._unreachable_note(targets)
             return await self._finish(
-                ctx, language, request.text, window, target, QueryStatus.ERROR, str(exc), took
+                ctx, language, request.text, window, target, QueryStatus.ERROR, reason, took
             )
         took = int((time.monotonic() - started) * 1000)
+        incomplete = await self._incomplete_clusters(result, targets)
         return await self._finish(
             ctx,
             language,
@@ -151,7 +164,63 @@ class QueryService:
             result=result,
             summary=summarize(result, limits.sample_size),
             deep_link=self._backend.deep_link(request),
+            incomplete=incomplete,
         )
+
+    # ------------------------------------------------------------------ cross-cluster state
+
+    async def _remote_state(self) -> list[RemoteClusterInfo]:
+        """Remote clusters of the source, cached for REMOTE_CACHE_TTL_S. Never raises: when the
+        source cannot say, the answer is "unknown" (empty), not a failed query."""
+        now = time.monotonic()
+        if self._remote_cache and now - self._remote_cache[0] < REMOTE_CACHE_TTL_S:
+            return self._remote_cache[1]
+        try:
+            remotes = await self._backend.remote_clusters()
+        except BackendError:
+            return []
+        self._remote_cache = (now, remotes)
+        return remotes
+
+    @staticmethod
+    def _targets_of(language: QueryLanguage, text: str, target: str | None) -> list[str]:
+        """Index targets of a query, best effort (used only for error annotation)."""
+        try:
+            if language is QueryLanguage.ESQL:
+                return esql_inspect.inspect(text).targets
+            if language is QueryLanguage.PPL:
+                return ppl_inspect.inspect(text).targets
+        except (esql_inspect.EsqlSyntaxError, PolicyViolation):
+            return []
+        return [t.strip() for t in (target or "").split(",") if t.strip()]
+
+    async def _incomplete_clusters(self, result: QueryResult, targets: list[str]) -> list[str]:
+        """Clusters that did not answer fully: anything the response reports as not successful,
+        plus targeted remotes that the source reports as disconnected but the response does not
+        mention at all (cross-cluster search drops them silently)."""
+        if not any(":" in t for t in targets):
+            return []
+        reported = {c.alias: c.status for c in result.clusters}
+        out = {alias for alias, status in reported.items() if status != "successful"}
+        for remote in await self._remote_state():
+            if (
+                not remote.connected
+                and remote.alias not in reported
+                and cluster_in_scope(remote.alias, targets)
+            ):
+                out.add(remote.alias)
+        return sorted(out)
+
+    async def _unreachable_note(self, targets: list[str]) -> str:
+        """Suffix naming targeted remote clusters that are disconnected, for error reasons."""
+        if not any(":" in t for t in targets):
+            return ""
+        down = sorted(
+            r.alias
+            for r in await self._remote_state()
+            if not r.connected and cluster_in_scope(r.alias, targets)
+        )
+        return f" [cluster(s) not connected: {', '.join(down)}]" if down else ""
 
     # ------------------------------------------------------------------ admission
 
@@ -164,7 +233,7 @@ class QueryService:
         target: str | None,
         max_rows: int | None,
         analytic: bool = False,
-    ) -> QueryRequest:
+    ) -> tuple[QueryRequest, list[str]]:
         scope = ctx.operation.scope
         limits = scope.limits
         if ctx.operation.environment != self._environment:
@@ -247,7 +316,7 @@ class QueryService:
                 )
         elif unknown:
             raise _Rejected(QueryStatus.REJECTED_VALIDATION, f"unknown fields{hint}")
-        return request
+        return request, targets
 
     async def _fields(self, targets: list[str]) -> dict[str, FieldInfo]:
         key = tuple(sorted(targets))
@@ -306,6 +375,7 @@ class QueryService:
         result: QueryResult | None = None,
         summary: ResultSummary | None = None,
         deep_link: str | None = None,
+        incomplete: list[str] | None = None,
     ) -> QueryOutcome:
         caps = await self._backend.capabilities()
         ledger_id = uuid.uuid4()
@@ -339,6 +409,7 @@ class QueryService:
                     status=status.value,
                     reject_reason=reason,
                     evidence_ref=evidence_ref,
+                    **({"incomplete_clusters": incomplete} if incomplete else {}),
                     classification=classification,
                 )
             )
@@ -349,7 +420,8 @@ class QueryService:
                 outcome=status.value,
                 object_ref=f"query_ledger:{ledger_id}",
                 operation_id=ctx.operation.id,
-                detail={"reason": reason} if reason else {},
+                detail=({"reason": reason} if reason else {})
+                | ({"incomplete_clusters": incomplete} if incomplete else {}),
             )
         return QueryOutcome(
             status=status,
@@ -359,6 +431,7 @@ class QueryService:
             evidence_ref=evidence_ref,
             deep_link=deep_link,
             duration_ms=duration_ms,
+            incomplete=incomplete or [],
             hint=repair_hint(language.value, status.value, reason) if reason else None,
         )
 

@@ -76,6 +76,10 @@ from ogar.graphs import store as graph_store
 from ogar.graphs.kinds import Baseline, Graph, KeyTerrain, Sensor
 from ogar.hunt import alerts, recurring
 from ogar.hunt.service import HuntError
+from ogar.knowledge.importer import import_facts_csv
+from ogar.knowledge.inventory import sync_assets_from_env
+from ogar.knowledge.models import AssetKind, Role
+from ogar.knowledge.service import KnowledgeError, KnowledgeService
 from ogar.memory import store as memory_store
 from ogar.services import auth, operations
 from ogar.services.query import QueryService
@@ -107,6 +111,10 @@ emulation_app = typer.Typer(no_args_is_help=True, help="Adversary emulation (lab
 schedule_app = typer.Typer(no_args_is_help=True, help="Recurring hunts")
 memory_app = typer.Typer(no_args_is_help=True, help="Hunt memory")
 user_app = typer.Typer(no_args_is_help=True, help="API tokens and roles")
+asset_app = typer.Typer(
+    no_args_is_help=True, help="Environment knowledge: assets and analyst facts"
+)
+fact_app = typer.Typer(no_args_is_help=True, help="Analyst facts about assets (revoke, never edit)")
 app.add_typer(db_app, name="db")
 app.add_typer(op_app, name="operation")
 app.add_typer(attack_app, name="attack")
@@ -125,6 +133,8 @@ app.add_typer(emulation_app, name="emulation")
 app.add_typer(schedule_app, name="schedule")
 app.add_typer(memory_app, name="memory")
 app.add_typer(user_app, name="user")
+app.add_typer(asset_app, name="asset")
+asset_app.add_typer(fact_app, name="fact")
 
 ConfigOpt = Annotated[Path | None, typer.Option("--config", help="Path to config.yaml")]
 OperationOpt = Annotated[str, typer.Option("--operation", "-o", help="Operation name or id")]
@@ -289,6 +299,8 @@ def discover(operation: OperationOpt, config: ConfigOpt = None) -> None:
             op = await operations.get_operation(session, operation)
         summary = await run_discovery(sessions, backend, op, actor=_actor())
         _echo_json(summary.model_dump())
+        created, updated = await sync_assets_from_env(sessions, op, actor=_actor())
+        typer.echo(f"assets of environment {op.environment!r}: {created} new, {updated} updated")
         async with sessions() as session:
             for kind in ("data_source", "sensor"):
                 for node in await graph_store.nodes(
@@ -1206,7 +1218,8 @@ def sensor_list(operation: OperationOpt, config: ConfigOpt = None) -> None:
             ):
                 p = node.props
                 typer.echo(
-                    f"{p['name']:20} {p['sensor_kind']:9} segment={p.get('segment') or '?':10} "
+                    f"{p['name']:20} {p['sensor_kind']:9} cluster={p.get('cluster') or '(local)':10} "
+                    f"segment={p.get('segment') or '?':10} "
                     f"direction={p['direction']:12} tls={p['tls_visibility']:9} tap={p['tap_mode']:8} "
                     f"retention meta/pcap={p.get('retention_meta_days') or '?'}/{p.get('retention_pcap_days') or '?'} d "
                     f"community_id={'yes' if p['community_id'] else 'no'}"
@@ -1830,6 +1843,10 @@ def sensor_set(
     tap_mode: Annotated[str | None, typer.Option("--tap-mode")] = None,
     retention_meta_days: Annotated[int | None, typer.Option("--retention-meta-days")] = None,
     retention_pcap_days: Annotated[int | None, typer.Option("--retention-pcap-days")] = None,
+    cluster: Annotated[
+        str | None,
+        typer.Option("--cluster", help="Remote cluster alias, to tell same-named sensors apart"),
+    ] = None,
     config: ConfigOpt = None,
 ) -> None:
     """State what a sensor can see. Until someone does, visibility is `unknown`."""
@@ -1844,6 +1861,7 @@ def sensor_set(
                     session, graph=Graph.ENV, scope=str(op.id), kind="sensor"
                 )
                 if n.props["name"].lower() == name.lower()
+                and (cluster is None or (n.props.get("cluster") or "").lower() == cluster.lower())
             ]
             if not nodes:
                 raise _fail(f"no sensor named {name!r}; run discovery first")
@@ -1875,6 +1893,180 @@ def sensor_set(
         _run(go)
     except ValueError as exc:
         raise _fail(f"invalid value: {exc}") from exc
+
+
+# ------------------------------------------------------------------ environment knowledge
+
+EnvOpt = Annotated[
+    str | None,
+    typer.Option("--env", "-e", help="Environment name (default: environment from the config)"),
+]
+
+
+async def _knowledge[T](settings: Settings, fn: Callable[[KnowledgeService], Awaitable[T]]) -> T:
+    async with _db(settings) as sessions:
+        try:
+            return await fn(KnowledgeService(sessions, settings.classification.default))
+        except KnowledgeError as exc:
+            raise _fail(str(exc)) from exc
+
+
+def _fact_line(fact: Any) -> str:
+    state = "REVOKED" if fact.revoked_at else "active"
+    until = f" until {fact.valid_until.date().isoformat()}" if fact.valid_until else ""
+    expected = f' | expected: "{fact.expected_behaviour}"' if fact.expected_behaviour else ""
+    return (
+        f"{fact.ref}  {state:7} {fact.subject_kind:7} {fact.subject:30} {fact.role}{until}\n"
+        f'          "{fact.statement}"{expected}\n'
+        f"          {fact.author}, {fact.created_at.date().isoformat()}"
+        + (f"; revoked by {fact.revoked_by}" if fact.revoked_at else "")
+    )
+
+
+@fact_app.command("add")
+def fact_add(
+    subject: Annotated[str, typer.Option("--subject", help="Host name, IP, CIDR or account")],
+    role: Annotated[Role, typer.Option("--role", help="What the asset is")],
+    note: Annotated[str, typer.Option("--note", help="What you know, in your own words")],
+    expected: Annotated[
+        str | None, typer.Option("--expected", help="Behaviour that is normal for it")
+    ] = None,
+    until: Annotated[
+        str | None, typer.Option("--until", help="Valid until YYYY-MM-DD (end of that day, UTC)")
+    ] = None,
+    kind: Annotated[
+        str | None, typer.Option("--kind", help="host|ip|cidr|account (default: auto-detect)")
+    ] = None,
+    env: EnvOpt = None,
+    config: ConfigOpt = None,
+) -> None:
+    """Record what a human knows about an asset (e.g. 'host X is a vulnerability scanner')."""
+    settings = load_settings(config)
+    environment = env or settings.environment
+
+    async def go(knowledge: KnowledgeService) -> None:
+        fact = await knowledge.add_fact(
+            environment,
+            subject=subject,
+            role=role.value,
+            statement=note,
+            actor=_actor(),
+            kind=kind,
+            expected=expected,
+            valid_until=until,
+        )
+        typer.echo(f"fact {fact.ref} added to {environment!r}\n{_fact_line(fact)}")
+
+    _run(lambda: _knowledge(settings, go))
+
+
+@fact_app.command("list")
+def fact_list(
+    all_: Annotated[bool, typer.Option("--all", help="Include revoked facts")] = False,
+    env: EnvOpt = None,
+    config: ConfigOpt = None,
+) -> None:
+    """List analyst facts of an environment."""
+    settings = load_settings(config)
+    environment = env or settings.environment
+
+    async def go(knowledge: KnowledgeService) -> None:
+        facts = await knowledge.list_facts(environment, include_revoked=all_)
+        if not facts:
+            typer.echo(f"no facts in environment {environment!r}")
+        for fact in facts:
+            typer.echo(_fact_line(fact))
+
+    _run(lambda: _knowledge(settings, go))
+
+
+@fact_app.command("revoke")
+def fact_revoke(fact_id: str, env: EnvOpt = None, config: ConfigOpt = None) -> None:
+    """Revoke a fact (it stays in the database, with who revoked it and when)."""
+    settings = load_settings(config)
+    environment = env or settings.environment
+
+    async def go(knowledge: KnowledgeService) -> None:
+        fact = await knowledge.revoke_fact(environment, fact_id, _actor())
+        typer.echo(f"fact {fact.ref} revoked")
+
+    _run(lambda: _knowledge(settings, go))
+
+
+@asset_app.command("list")
+def asset_list(
+    kind: Annotated[AssetKind | None, typer.Option("--kind")] = None,
+    contains: Annotated[str | None, typer.Option("--contains", help="Substring of name/IP")] = None,
+    env: EnvOpt = None,
+    config: ConfigOpt = None,
+) -> None:
+    """List assets of an environment (from discovery, import or by hand)."""
+    settings = load_settings(config)
+    environment = env or settings.environment
+
+    async def go(knowledge: KnowledgeService) -> None:
+        assets = await knowledge.list_assets(
+            environment, kind=kind.value if kind else None, contains=contains
+        )
+        if not assets:
+            typer.echo(f"no assets in environment {environment!r} (run `ogar discover`)")
+        for a in assets:
+            seen = ",".join(sorted({str(s.get("dataset", s.get("source", ""))) for s in a.seen_in}))
+            typer.echo(
+                f"{a.kind:8} {a.key:36} last seen {a.last_seen.date().isoformat()}  "
+                f"[{a.origin}] {seen}"
+            )
+
+    _run(lambda: _knowledge(settings, go))
+
+
+@asset_app.command("show")
+def asset_show(ref: str, env: EnvOpt = None, config: ConfigOpt = None) -> None:
+    """An asset (by name or IP) with the facts that apply to it."""
+    settings = load_settings(config)
+    environment = env or settings.environment
+
+    async def go(knowledge: KnowledgeService) -> None:
+        asset = await knowledge.get_asset(environment, ref)
+        facts = await knowledge.facts_for(environment, [ref, *(asset.names if asset else [])])
+        facts += [
+            m
+            for m in await knowledge.facts_for(environment, asset.ips if asset else [])
+            if m.fact_id not in {f.fact_id for f in facts}
+        ]
+        if asset is None and not facts:
+            raise _fail(f"nothing known about {ref!r} in environment {environment!r}")
+        if asset is not None:
+            _echo_json(asset.model_dump())
+        else:
+            typer.echo(f"no asset row for {ref!r} (facts only)")
+        for m in facts:
+            typer.echo(
+                f"fact {m.fact_id}: {m.subject} ({m.subject_kind}) = {m.role} - "
+                f'"{m.statement}" ({m.author}, {m.created_at.date().isoformat()})'
+            )
+
+    _run(lambda: _knowledge(settings, go))
+
+
+@asset_app.command("import")
+def asset_import(csv_path: Path, env: EnvOpt = None, config: ConfigOpt = None) -> None:
+    """Import facts from CSV (columns subject,role,note[,expected,until]); bad rows are reported."""
+    settings = load_settings(config)
+    environment = env or settings.environment
+
+    async def go(knowledge: KnowledgeService) -> None:
+        try:
+            report = await import_facts_csv(knowledge, environment, csv_path, _actor())
+        except OSError as exc:
+            raise _fail(str(exc)) from exc
+        for line, message in report.errors:
+            typer.secho(f"line {line}: {message}", fg=typer.colors.RED, err=True)
+        typer.echo(f"imported {report.imported} fact(s), rejected {len(report.errors)} row(s)")
+        if report.errors:
+            raise typer.Exit(code=1)
+
+    _run(lambda: _knowledge(settings, go))
 
 
 if __name__ == "__main__":

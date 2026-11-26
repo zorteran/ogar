@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Any
+from contextlib import suppress
+from typing import Any, cast
 from urllib.parse import quote
 
 import httpx
 
 from ogar.backends.base import (
     DATASET_SAMPLE_SIZE,
+    LOCAL_CLUSTER,
     MAX_SAMPLED_DATASETS,
     BackendError,
     Capabilities,
+    ClusterResult,
+    ClusterStatus,
     Column,
     DatasetInfo,
     DiscoveryReport,
@@ -20,11 +24,13 @@ from ogar.backends.base import (
     QueryLanguage,
     QueryRequest,
     QueryResult,
+    RemoteClusterInfo,
     RuleInfo,
     StreamInfo,
     ValidationResult,
     flatten_source_paths,
     select_dataset_fields,
+    split_cluster,
 )
 from ogar.backends.elastic.client import (
     ES_ALLOWLIST,
@@ -35,10 +41,40 @@ from ogar.backends.elastic.client import (
 from ogar.backends.http import tls_verify
 from ogar.config import ElasticConfig
 from ogar.domain.models import TimeRange
+from ogar.guard import esql_inspect
 
 _NON_LEAF_TYPES = {"object", "nested"}
 _AGG_SIZE = 500
 _NAMESPACES = ("zeek", "suricata")
+#: ``_index`` buckets read per dataset in discovery (one per backing index and cluster)
+_INDEX_BUCKETS = 200
+_REMOTE_TIMEOUT = "5s"
+_CLUSTER_STATUSES = {"successful", "partial", "skipped", "failed"}
+
+
+def parse_clusters(data: dict[str, Any]) -> list[ClusterResult]:
+    """``_clusters.details`` of a search / ES|QL response -> one result per cluster.
+
+    A response without ``_clusters`` (local-only query) gives an empty list. A status Elasticsearch
+    reports as still ``running`` is treated as ``partial``: the answer is not complete.
+    """
+    details = (data.get("_clusters") or {}).get("details") or {}
+    out = []
+    for alias, info in sorted(details.items()):
+        raw = str(info.get("status", "partial"))
+        failures = info.get("failures") or []
+        reason = None
+        if failures:
+            inner = failures[0].get("reason") or {}
+            reason = str(inner.get("reason") or inner.get("type") or "")[:300] or None
+        out.append(
+            ClusterResult(
+                alias=alias,
+                status=cast(ClusterStatus, raw if raw in _CLUSTER_STATUSES else "partial"),
+                reason=reason,
+            )
+        )
+    return out
 
 
 def _iso(ts: Any) -> str:
@@ -143,16 +179,31 @@ class ElasticBackend:
         return self._caps
 
     async def field_caps(self, patterns: list[str]) -> dict[str, FieldInfo]:
-        data = await self._es_json(
-            "GET",
-            f"/{','.join(patterns)}/_field_caps",
-            params={
-                "fields": "*",
-                "ignore_unavailable": "true",
-                "allow_no_indices": "true",
-                "include_unmapped": "false",
-            },
-        )
+        try:
+            data = await self._field_caps_raw(patterns)
+        except BackendError:
+            # field_caps does not honour skip_unavailable: one unreachable remote fails the
+            # whole call. Ask per cluster instead and keep what answers; fail only if none does.
+            groups: dict[str, list[str]] = {}
+            for pattern in patterns:
+                groups.setdefault(split_cluster(pattern.lstrip("-"))[0], []).append(pattern)
+            if len(groups) < 2 and LOCAL_CLUSTER in groups:
+                raise
+            parts: list[dict[str, Any]] = []
+            first_error: BackendError | None = None
+            for group in groups.values():
+                try:
+                    parts.append(await self._field_caps_raw(group))
+                except BackendError as exc:
+                    first_error = first_error or exc
+            if not parts:
+                assert first_error is not None
+                raise first_error from None
+            merged: dict[str, dict[str, Any]] = {}
+            for part in parts:
+                for name, by_type in part.get("fields", {}).items():
+                    merged.setdefault(name, {}).update(by_type)
+            data = {"fields": merged}
         fields: dict[str, FieldInfo] = {}
         for name, by_type in data.get("fields", {}).items():
             if name.startswith("_"):
@@ -168,11 +219,61 @@ class ElasticBackend:
             )
         return fields
 
+    async def _field_caps_raw(self, patterns: list[str]) -> dict[str, Any]:
+        return await self._es_json(
+            "GET",
+            f"/{','.join(patterns)}/_field_caps",
+            params={
+                "fields": "*",
+                "ignore_unavailable": "true",
+                "allow_no_indices": "true",
+                "include_unmapped": "false",
+            },
+        )
+
+    async def remote_clusters(self) -> list[RemoteClusterInfo]:
+        """Remote clusters of this source. ``_resolve/cluster`` works with a plain read key;
+        ``_remote/info`` (needs ``monitor``) is only used to add the connection mode."""
+        state: dict[str, Any] = {}
+        # older Elasticsearch or no privilege: fall back to _remote/info below
+        with suppress(BackendError):
+            state = await self._es_json(
+                "GET", "/_resolve/cluster", params={"timeout": _REMOTE_TIMEOUT}
+            )
+        modes: dict[str, Any] = {}
+        try:
+            modes = await self._es_json("GET", "/_remote/info")
+        except BackendError:
+            if not state:
+                raise
+        out = []
+        for alias in sorted({*state, *modes} - {LOCAL_CLUSTER}):
+            info, mode_info = state.get(alias, {}), modes.get(alias, {})
+            connected = info.get("connected", mode_info.get("connected", False))
+            skip = info.get("skip_unavailable", mode_info.get("skip_unavailable"))
+            out.append(
+                RemoteClusterInfo(
+                    alias=alias,
+                    connected=bool(connected),
+                    skip_unavailable=None if skip is None else bool(skip),
+                    mode=mode_info.get("mode"),
+                )
+            )
+        return out
+
     def _body(self, request: QueryRequest, *, dry: bool) -> tuple[str, dict[str, Any]]:
         time_filter = self._time_filter(request.time_range)
         if request.language is QueryLanguage.ESQL:
             limit = 0 if dry else request.max_rows + 1
-            return "/_query", {"query": f"{request.text}\n| LIMIT {limit}", "filter": time_filter}
+            body: dict[str, Any] = {
+                "query": f"{request.text}\n| LIMIT {limit}",
+                "filter": time_filter,
+            }
+            if self._targets_remote(request.text):
+                # per-cluster status in the response (`_clusters.details`); only sent when the
+                # query touches a remote cluster, local-only responses carry no `_clusters`
+                body["include_ccs_metadata"] = True
+            return "/_query", body
         if request.language is QueryLanguage.EQL:
             if not request.target:
                 raise BackendError("EQL needs an index target")
@@ -183,6 +284,13 @@ class ElasticBackend:
                 "timestamp_field": self._cfg.timestamp_field,
             }
         raise BackendError(f"language {request.language.value} is not supported")
+
+    @staticmethod
+    def _targets_remote(text: str) -> bool:
+        try:
+            return any(":" in t for t in esql_inspect.inspect(text).targets)
+        except esql_inspect.EsqlSyntaxError:
+            return False
 
     async def validate(self, request: QueryRequest) -> ValidationResult:
         path, body = self._body(request, dry=True)
@@ -203,6 +311,7 @@ class ElasticBackend:
                 rows=rows[: request.max_rows],
                 took_ms=int(data.get("took", 0)),
                 truncated=len(rows) > request.max_rows or bool(data.get("is_partial")),
+                clusters=parse_clusters(data),
             )
         return self._eql_result(data, request.max_rows)
 
@@ -225,6 +334,7 @@ class ElasticBackend:
             rows=[[doc.get(n) for n in names] for doc in flat[:max_rows]],
             took_ms=int(data.get("took", 0)),
             truncated=len(flat) > max_rows or bool(data.get("timed_out")),
+            clusters=parse_clusters(data),
         )
 
     async def discover(self, patterns: list[str], time_range: TimeRange) -> DiscoveryReport:
@@ -261,7 +371,11 @@ class ElasticBackend:
                         "host_os_type": terms("host.os.type"),
                         "host_name": terms("host.name", 2000),
                         "host_count": {"cardinality": {"field": "host.name"}},
-                        "index": terms("_index", 50),
+                        # one bucket per backing index; remote ones are named `alias:index`
+                        "index": {
+                            "terms": {"field": "_index", "size": _INDEX_BUCKETS},
+                            "aggs": {"observer": terms("observer.name", 5)},
+                        },
                         "community_id": {"filter": {"exists": {"field": "network.community_id"}}},
                         **{f"ns_{ns}": {"filter": {"exists": {"field": ns}}} for ns in _NAMESPACES},
                     },
@@ -281,6 +395,18 @@ class ElasticBackend:
         datasets = []
         for bucket in data.get("aggregations", {}).get("datasets", {}).get("buckets", []):
             modules = keys(bucket, "module")
+            clusters: dict[str, int] = {}
+            cluster_observers: dict[str, list[str]] = {}
+            index_buckets = bucket.get("index", {}).get("buckets", [])
+            for ib in index_buckets:
+                cluster = split_cluster(str(ib["key"]))[0]
+                clusters[cluster] = clusters.get(cluster, 0) + int(ib["doc_count"])
+                names = cluster_observers.setdefault(cluster, [])
+                names += [
+                    str(o["key"])
+                    for o in ib.get("observer", {}).get("buckets", [])
+                    if str(o["key"]) not in names
+                ]
             datasets.append(
                 DatasetInfo(
                     dataset=str(bucket["key"]),
@@ -292,7 +418,9 @@ class ElasticBackend:
                     host_os_types=keys(bucket, "host_os_type"),
                     host_names=keys(bucket, "host_name"),
                     host_count=int(bucket.get("host_count", {}).get("value", 0)),
-                    indices=keys(bucket, "index"),
+                    indices=[str(ib["key"]) for ib in index_buckets[:50]],
+                    clusters=clusters,
+                    cluster_observers={k: v for k, v in cluster_observers.items() if v},
                     community_id_count=int(bucket.get("community_id", {}).get("doc_count", 0)),
                     namespaces=[
                         ns for ns in _NAMESPACES if bucket.get(f"ns_{ns}", {}).get("doc_count", 0)
@@ -300,7 +428,9 @@ class ElasticBackend:
                 )
             )
         await self._attach_fields(patterns, time_range, datasets)
-        return DiscoveryReport(streams=streams, datasets=datasets)
+        return DiscoveryReport(
+            streams=streams, datasets=datasets, cluster_results=parse_clusters(data)
+        )
 
     async def _attach_fields(
         self, patterns: list[str], time_range: TimeRange, datasets: list[DatasetInfo]

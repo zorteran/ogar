@@ -24,6 +24,7 @@ from ogar.backends.base import (
     QueryLanguage,
     QueryRequest,
     QueryResult,
+    RemoteClusterInfo,
     RuleInfo,
     StreamInfo,
     ValidationResult,
@@ -78,6 +79,11 @@ class OpenSearchBackend:
             languages=(QueryLanguage.PPL,),
             dry_run=True,
         )
+
+    async def remote_clusters(self) -> list[RemoteClusterInfo]:
+        """Not implemented: OpenSearch cross-cluster search (``cluster:index``) exists, but PPL
+        does not report per-cluster status, so completeness could not be judged. Empty list."""
+        return []
 
     async def field_caps(self, patterns: list[str]) -> dict[str, FieldInfo]:
         data = await self._json(

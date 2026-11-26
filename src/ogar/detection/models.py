@@ -37,6 +37,13 @@ class SuricataRuleSpec(BaseModel):
     name: str
     description: str
     rule: str = Field(description="One complete Suricata rule. Use sid:1; rev:1; (reassigned).")
+    scope: Literal["indicator", "behaviour"] = Field(
+        description=(
+            "indicator: the rule pins a specific IP/domain (an IOC rule). behaviour: the rule keys "
+            "on content/behaviour and its header uses only any/$HOME_NET/$EXTERNAL_NET variables, "
+            "no literal external address."
+        )
+    )
     severity: Severity
     technique_ids: list[str] = Field(default_factory=list)
     false_positives: list[str] = Field(default_factory=list)
@@ -57,6 +64,8 @@ class Backtest(BaseModel):
     proposed_exclusions: list[str] = Field(default_factory=list)
     ledger_id: str | None = None
     note: str | None = None
+    #: matching events the finding's evidence says exist (largest ledger hit count), if known
+    known_events: int | None = None
 
 
 class Validation(BaseModel):
@@ -64,6 +73,8 @@ class Validation(BaseModel):
     checks: list[str] = Field(default_factory=list)
     errors: list[str] = Field(default_factory=list)
     skipped: list[str] = Field(default_factory=list)
+    #: non-blocking observations (e.g. ``low_recall``)
+    notes: list[str] = Field(default_factory=list)
 
 
 class Built(BaseModel):

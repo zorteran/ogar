@@ -23,7 +23,7 @@ from ogar.agents.engine import run_mission
 from ogar.backends.base import WriteBlockedError
 from ogar.backends.elastic.actuator import KibanaRuleWriter
 from ogar.config import Settings
-from ogar.detection import artifacts
+from ogar.detection import artifacts, consistency
 from ogar.detection.backtest import analyse
 from ogar.detection.engineer import DetectionError, engineer_detection
 from ogar.detection.models import ElasticRuleSpec, SigmaSpec, SuricataRuleSpec
@@ -117,7 +117,7 @@ def test_sigma_is_built_and_validated_by_pysigma() -> None:
 
 def test_suricata_rule_is_normalised_to_house_rules() -> None:
     spec = SuricataRuleSpec(
-        name="n", description="d", severity="medium", triage_steps=["a"],
+        name="n", description="d", severity="medium", triage_steps=["a"], scope="behaviour",
         rule='alert http any any -> any any (msg:"OGAR beacon"; http.uri; content:"/api/v1/checkin"; sid:1; rev:7;)',
     )  # fmt: skip
     rule, problems = artifacts.normalise_suricata(spec, 9100042)
@@ -231,6 +231,7 @@ async def test_engineer_validates_suricata_signatures_with_the_engine(
         "description": "d",
         "severity": "medium",
         "triage_steps": ["a", "b", "c"],
+        "scope": "behaviour",
     }
     deps.llm = ScriptedLLM(
         [
@@ -596,3 +597,163 @@ async def test_issue_request_needs_gitlab_and_waits_for_approval(
     )
     assert row.status == "pending" and row.kind == actions.GITLAB_ISSUE
     assert row.params["labels"] == ["DE::Tuning"] and "too noisy" in row.params["description"]
+
+
+# ------------------------------------------------------------------ sigma / rule consistency
+
+ZEEK_QUERY = (
+    'FROM logs-zeek* | WHERE event.dataset == "zeek.http" AND http.request.method == "GET" '
+    'AND url.original LIKE "/api/v1/checkin?id=*" | KEEP @timestamp, source.ip'
+)
+ZEEK_SOURCES = [{"dataset": "zeek.http", "family": "zeek"}]
+BAD_SIGMA = SigmaSpec(
+    product="windows", category="network_connection",
+    selection={"DestinationPort": "80", "Initiated": "true"},
+)  # fmt: skip
+GOOD_SIGMA = SigmaSpec(
+    product="zeek", service="http",
+    selection={"http.request.method": "GET", "url.original|startswith": "/api/v1/checkin?id="},
+)  # fmt: skip
+
+
+def _gate(spec: SigmaSpec, query: str = ZEEK_QUERY, known: set[str] | None = None) -> list[str]:
+    text = artifacts.sigma_yaml(spec, title="t", description="d", technique_ids=[], level="low")
+    ok, converted = artifacts.validate_sigma(text)
+    assert ok  # pySigma is happy with both; that is exactly the problem
+    return consistency.check_sigma(
+        spec, converted=converted, language="esql", query=query,
+        known_fields=known if known is not None else {"http.request.method", "url.original"},
+        sources=ZEEK_SOURCES,
+    )  # fmt: skip
+
+
+def test_sigma_gate_rejects_the_observed_windows_port_80_twin() -> None:
+    problems = _gate(BAD_SIGMA, known={"destination.port", "network.direction"})
+    text = " | ".join(problems)
+    assert "broader than the rule" in text and "/api/v1/checkin?id=*" in text
+    assert "host logsource" in text and "'zeek'" in text
+
+
+def test_sigma_gate_accepts_a_faithful_twin_and_flags_unknown_fields() -> None:
+    assert _gate(GOOD_SIGMA) == []
+    problems = _gate(GOOD_SIGMA, known={"http.request.method"})
+    assert problems and "url.original" in problems[0] and "field caps" in problems[0]
+    # contains-form of the same value is the same condition
+    contains = GOOD_SIGMA.model_copy(
+        update={"selection": {"url.original|contains": "/api/v1/checkin"}}
+    )
+    assert _gate(contains) == []
+
+
+def test_sigma_gate_handles_in_or_and_endpoint_logsources() -> None:
+    query = (
+        'FROM logs-* | WHERE event.dataset == "endpoint.events.process" AND '
+        '(process.name == "powershell.exe" OR process.name == "pwsh.exe")'
+    )
+    sources = [{"dataset": "endpoint.events.process", "family": "endpoint"}]
+    spec = SigmaSpec(
+        product="windows", category="process_creation", selection={"Image|endswith": "\\pwsh.exe"}
+    )
+    assert (
+        consistency.check_sigma(
+            spec,
+            converted="process.executable:*",
+            language="esql",
+            query=query,
+            known_fields={"process.executable"},
+            sources=sources,
+        )
+        == []
+    )
+    sensor = spec.model_copy(update={"product": "zeek", "category": None, "service": "http"})
+    (problem,) = consistency.check_sigma(
+        sensor, converted="process.executable:*", language="esql", query=query,
+        known_fields={"process.executable"}, sources=sources,
+    )  # fmt: skip
+    assert "network sensor" in problem
+
+
+async def test_engineer_gives_sigma_one_retry_then_drops_it_but_keeps_the_rule(
+    deps: Deps, operation: Operation
+) -> None:
+    mission_id, finding = await _finding(deps, operation)
+    wrong = {"category": "network_connection", "selection": {"DestinationPort": "443"}}
+    spec = _spec(sigma=wrong).model_dump()
+    deps.llm = ScriptedLLM(
+        [call("propose_elastic_rule", **spec), call("propose_elastic_rule", **spec)]
+    )
+    _, built = await engineer_detection(deps, operation, mission_id, finding)
+    llm = deps.llm
+    assert isinstance(llm, ScriptedLLM)
+    feedback = [m["content"] for m in llm.calls[-1][1] if m["role"] == "tool"]
+    assert "inconsistent with it" in feedback[0] and "broader than the rule" in feedback[0]
+    assert f"sigma/{built.slug}.yml" not in built.files
+    assert any(
+        s.startswith("sigma: dropped, inconsistent with the rule") for s in built.validation.skipped
+    )
+    assert not any("sigma" in c and "consistent" in c for c in built.validation.checks)
+    assert built.validation.ok
+
+
+# ------------------------------------------------------------------ suricata scope / recall
+
+
+def test_suricata_scope_lint_and_fixed_sentence() -> None:
+    pinned = 'alert tcp $HOME_NET any -> 203.0.113.7 80 (msg:"x"; content:"/checkin"; sid:1;)'
+    wrong = consistency.check_suricata_scope(pinned, "behaviour")
+    assert "203.0.113.7" in wrong.problems[0] and "scope" in wrong.problems[0]
+    ioc = consistency.check_suricata_scope(pinned, "indicator")
+    assert ioc.problems == []
+    assert ioc.sentence == "Scope: indicator — fires only for destination 203.0.113.7"
+    assert consistency.check_suricata_scope(pinned, "indicator", "pl").sentence.startswith(
+        "Zakres: wskaźnik"
+    )
+    wide = 'alert http $HOME_NET any -> $EXTERNAL_NET any (msg:"x"; http.uri; content:"/c"; sid:1;)'
+    ok = consistency.check_suricata_scope(wide, "behaviour")
+    assert ok.problems == [] and ok.sentence == "Scope: behaviour — any destination"
+    (pins_nothing,) = consistency.check_suricata_scope(wide, "indicator").problems
+    assert "pins no address" in pins_nothing
+    named = 'alert http any any -> any any (msg:"x"; http.host; content:"evil.test"; sid:1;)'
+    assert consistency.check_suricata_scope(named, "indicator").sentence.endswith("name evil.test")
+    assert consistency.check_suricata_scope(named, "behaviour").problems
+    negated = 'alert tcp !10.0.0.0/8 any -> any 80 (msg:"x"; sid:1;)'
+    assert consistency.check_suricata_scope(negated, "behaviour").problems == []
+
+
+def test_low_recall_note_threshold() -> None:
+    assert consistency.low_recall_note(2, 180, 2) is not None
+    assert "2 time(s)" in (consistency.low_recall_note(2, 180, 2) or "")
+    assert consistency.low_recall_note(90, 180, 5) is None  # exactly half is fine
+    assert consistency.low_recall_note(3, None, 1) is None
+
+
+async def test_engineer_rejects_scope_mismatch_and_records_low_recall(
+    deps: Deps, operation: Operation
+) -> None:
+    mission_id, finding = await _finding(deps, operation)
+    base = {"name": "Beacon", "description": "Beacon on any host", "severity": "medium",
+            "triage_steps": ["a", "b", "c"]}  # fmt: skip
+    pinned = 'alert tcp $HOME_NET any -> 203.0.113.7 80 (msg:"x"; content:"/checkin"; sid:1;)'
+    deps.llm = ScriptedLLM(
+        [
+            call("propose_suricata_rule", **base, scope="behaviour", rule=pinned),
+            call("propose_suricata_rule", **base, scope="indicator", rule=pinned),
+        ]
+    )
+    _, built = await engineer_detection(deps, operation, mission_id, finding, runner=FakeSuricata())
+    llm = deps.llm
+    assert isinstance(llm, ScriptedLLM)
+    feedback = [m["content"] for m in llm.calls[-1][1] if m["role"] == "tool"]
+    assert "203.0.113.7" in feedback[0] and "behaviour" in feedback[0]
+    text = built.files[f"triage/{built.slug}.md"]
+    assert "Scope: indicator — fires only for destination 203.0.113.7" in text
+    assert "Scope: indicator" in built.files[f"suricata/{built.slug}.rules"]
+
+
+def test_report_lists_each_arkime_link_once() -> None:
+    from ogar.agents.reporter import arkime_lines
+
+    ref = {"deep_link": "http://arkime/x", "community_id": "1:abc"}
+    lines = arkime_lines([ref, dict(ref), dict(ref), {"deep_link": None}], "sessions")
+    assert lines == ["    - [Arkime](http://arkime/x) community_id `1:abc` (3 sessions)"]
+    assert len(arkime_lines([ref, {**ref, "community_id": "1:def"}], "s")) == 2

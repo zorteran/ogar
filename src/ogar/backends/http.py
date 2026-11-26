@@ -49,6 +49,9 @@ ES_ALLOWLIST: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("POST", re.compile(rf"/{_T}/_search")),
     ("GET", re.compile(rf"/{_T}/_field_caps")),
     ("GET", re.compile(rf"/_resolve/index/{_T}")),
+    # remote-cluster state (cross-cluster search): connection status only, nothing that writes
+    ("GET", re.compile(r"/_remote/info")),
+    ("GET", re.compile(rf"/_resolve/cluster(/{_T})?")),
     ("GET", re.compile(rf"/_data_stream(/{_T})?")),
 )
 

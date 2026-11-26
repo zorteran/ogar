@@ -8,6 +8,47 @@ Testy: 277 jednostkowych/kontraktowych/architektury + 22 integracyjne; ruff i my
 Legenda weryfikacji: **LAB** = sprawdzone na labie z prawdziwym modelem i prawdziwymi usługami;
 **TEST** = tylko testy automatyczne (mock LLM / atrapa API).
 
+## Po Etapie 7 — zdalne klastry, wiedza o środowisku, jakość detekcji — 2026-11-26
+
+Projekt: ADR-013. Zrobiony krok (a): zdalne klastry na jednym źródle i wiedza o środowisku.
+Krok (b) — wiele źródeł i środowisk w jednej instancji — jeszcze nie.
+
+- **Zdalne klastry (CCS) jako sondy — LAB.** Lab ma drugi klaster Elasticsearch (`sonda-es`,
+  alias `sonda01`, profil compose `ccs`, `lab/setup_ccs.sh`). Discovery zapisuje zdalne klastry,
+  liczbę dokumentów każdego datasetu per klaster i sondy powiązane z klastrem. Zakres
+  `sonda01:filebeat-*` działa, cel `other:filebeat-*` jest odrzucany.
+- **Niepełny wynik blokuje `refuted` — LAB.** OGAR żąda metadanych CCS i zapisuje w ledgerze
+  (`incomplete_clusters`), które klastry nie odpowiedziały. Przy zatrzymanej sondzie zapytanie
+  ES|QL po centrali i sondzie wraca jako `ok` z `incomplete: ["sonda01"]`. Misja „brute force
+  SSH" przy wyłączonej sondzie: 10 z 15 zapytań oznaczonych jako niepełne, obie hipotezy z
+  automatyczną luką `sensor_visibility: sonda01`, żadna nie została odrzucona.
+- **Licencja:** ES|QL między klastrami wymaga licencji Enterprise (na Basic Elasticsearch
+  odpowiada błędem licencji). W labie włączono 30-dniowy trial. EQL i `_search` między
+  klastrami działają na Basic, ale narzędzia analityczne workera są dziś pisane w ES|QL —
+  wdrożenie bez Enterprise potrzebuje dla celów zdalnych ścieżki bez ES|QL (nie ma jej).
+- **Model zaufania w labie:** certyfikatowy, tryb proxy, `skip_unavailable: true`. W tym modelu
+  klucz API nie daje się ograniczyć do jednego aliasu — robi to zakres operacji.
+- **Wiedza o środowisku — LAB (jedna próba).** Tabele `asset` i `asset_fact` na poziomie
+  środowiska; `ogar asset fact add|list|revoke`, `ogar asset list|show|import`, API. Discovery
+  zasila zasoby. Dopasowanie robi kod (host, IP, CIDR, konto). Fakty trafiają do wyników
+  narzędzi (`KNOWN ASSETS`), do zlecenia misji i do raportu; ustalenie zapisuje identyfikatory
+  pasujących faktów. Fakt jest kontekstem: niczego nie filtruje i nie zmienia werdyktu.
+  Na żywo: fakt „192.0.2.200 = jump_host" pojawił się w 7 krokach misji.
+- **Jakość detekcji (TEST, bez próby na modelu).** Bramka zgodności Sigma z regułą Elastic
+  (pola, najbardziej selektywne warunki, typ źródła logów; po nieudanej poprawce Sigma jest
+  odrzucana, reguła zostaje). Sygnatura Suricaty deklaruje zakres `indicator` / `behaviour`,
+  kod sprawdza nagłówek i sam dopisuje zdanie o zakresie. Notatka `low_recall`, gdy alertów
+  jest wyraźnie mniej niż znanych zdarzeń. „2 alerty zamiast 180" z demo było wadą backtestu:
+  odtwarza PCAP z najwyżej 5 sesji jednego przepływu (pełny PCAP daje 60, po jednym na
+  przepływ). Raport misji scala powtórzone linki Arkime i opisuje liczby przy dowodach.
+
+Ograniczenia: stan połączenia zdalnego klastra w przeglądzie środowiska pochodzi z ostatniego
+discovery (aktualny jest dopiero znacznik przy zapytaniu); discovery nie usuwa węzłów po
+odłączonych klastrach; OpenSearch nie raportuje statusu per klaster; Arkime nadal jeden na
+instancję; `facts_for` czyta wszystkie fakty środowiska przy każdym wywołaniu (bez pomiaru
+przy dużej skali); golden hunty nie były puszczane na zakresie ze zdalnym klastrem; po
+restarcie kontenera sondy połączenie proxy nie wraca samo (skrypt rejestruje je ponownie).
+
 ## Po Etapie 7 — próby na żywo tego, co miało tylko testy — 2026-11-26
 
 Każdy punkt niżej był dotąd **TEST**. Próby na żywo znalazły błędy w czterech z pięciu obszarów.

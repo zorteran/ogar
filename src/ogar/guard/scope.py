@@ -46,6 +46,15 @@ def target_allowed(target: str, allowed_patterns: list[str]) -> bool:
     return False
 
 
+def cluster_in_scope(alias: str, allowed_patterns: list[str]) -> bool:
+    """True when some allowed ``cluster:index`` pattern names a cluster matching ``alias``."""
+    for pattern in allowed_patterns:
+        cluster, _ = _split_cluster(pattern)
+        if cluster is not None and _compile(cluster).match(alias):
+            return True
+    return False
+
+
 def check_targets(targets: list[str], scope: Scope) -> None:
     if not targets:
         raise ScopeViolation("query names no index target")

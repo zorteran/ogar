@@ -17,3 +17,6 @@ ES|QL quick reference (Elasticsearch):
 - Do NOT filter on @timestamp: the time window is applied for you. Do not add a huge LIMIT.
 - Reserved words cannot be aliases: first, last, limit, by, from, where. Use first_seen etc.
 - Not available: ROW, SHOW, ENRICH, subqueries.
+- `alias:index` in FROM is a remote cluster (a sensor): FROM filebeat-*, sonda01:filebeat-*. Use only
+  the targets listed in QUERY TEMPLATE. An INCOMPLETE line means a cluster did not answer: say so,
+  never treat its silence as "nothing happened".

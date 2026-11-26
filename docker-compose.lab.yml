@@ -122,6 +122,31 @@ services:
     ports: ["127.0.0.1:8005:8005"]
     volumes: *arkime_volumes
 
+  # --- remote cluster ("network sensor") for cross-cluster search (profile: ccs) --------------
+  # A second single-node Elasticsearch that plays a sensor with its own Zeek/Suricata data.
+  # lab/setup_ccs.sh starts it, registers it on the main cluster as remote cluster `sonda01`,
+  # copies a slice of the main cluster's filebeat data into it and mints a read-only API key.
+  # Port 9201 is only for lab administration; the main cluster reaches it as sonda-es:9300.
+  sonda-es:
+    image: *es_image
+    profiles: [ccs]
+    hostname: sonda-es
+    environment:
+      discovery.type: single-node
+      ES_JAVA_OPTS: -Xms512m -Xmx512m
+      ELASTIC_PASSWORD: ${LAB_ELASTIC_PASSWORD:-ogar-lab-elastic}
+      cluster.name: sonda-cluster
+      node.name: sonda-es
+      xpack.security.enabled: "true"
+      xpack.security.http.ssl.enabled: "false"
+      xpack.license.self_generated.type: basic
+    ports: ["127.0.0.1:9201:9200"]
+    volumes: [sondadata:/usr/share/elasticsearch/data]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s -u elastic:$$ELASTIC_PASSWORD http://localhost:9200/_cluster/health | grep -qE 'green|yellow'"]
+      interval: 5s
+      retries: 60
+
   # --- adversary emulation range (profile: emulation) -----------------------------------------
   # A closed network in a documentation range: a stand-in "C2" web server, a victim the
   # emulation tests run on (allow-listed in lab/config.lab.yaml), and a capture sidecar that
@@ -160,3 +185,4 @@ networks:
 volumes:
   esdata:
   fbdata:
+  sondadata:

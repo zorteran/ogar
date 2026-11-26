@@ -1,0 +1,119 @@
+"""Vocabularies and value objects of the knowledge package."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from enum import StrEnum
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+
+class Role(StrEnum):
+    """Controlled vocabulary for what an asset is. ``other`` carries the detail in the statement."""
+
+    VULNERABILITY_SCANNER = "vulnerability_scanner"
+    PRINTER = "printer"
+    DOMAIN_CONTROLLER = "domain_controller"
+    DNS_SERVER = "dns_server"
+    PROXY = "proxy"
+    MAIL_SERVER = "mail_server"
+    FILE_SERVER = "file_server"
+    WEB_SERVER = "web_server"
+    DATABASE = "database"
+    BACKUP_SERVER = "backup_server"
+    MONITORING = "monitoring"
+    JUMP_HOST = "jump_host"
+    ADMIN_WORKSTATION = "admin_workstation"
+    NETWORK_DEVICE = "network_device"
+    IOT = "iot"
+    HONEYPOT = "honeypot"
+    OTHER = "other"
+
+
+class SubjectKind(StrEnum):
+    HOST = "host"
+    IP = "ip"
+    CIDR = "cidr"
+    ACCOUNT = "account"
+
+
+class AssetKind(StrEnum):
+    HOST = "host"
+    IP = "ip"
+    SUBNET = "subnet"
+    ACCOUNT = "account"
+    SERVICE = "service"
+
+
+class Origin(StrEnum):
+    DISCOVERY = "discovery"
+    IMPORT = "import"
+    MANUAL = "manual"
+
+
+MAX_STATEMENT = 500
+MAX_EXPECTED = 300
+
+
+class MatchedFact(BaseModel):
+    """A fact that applies to an entity, as found by code (never by the LLM)."""
+
+    entity: str
+    fact_id: str  # 8-hex short id
+    role: str
+    statement: str
+    expected_behaviour: str | None = None
+    author: str  # "human:jkowalski"
+    created_at: datetime
+    subject: str
+    subject_kind: str
+    #: exact | asset (name<->IP link through an asset) | cidr
+    via: str = "exact"
+
+
+class FactView(BaseModel):
+    id: str
+    ref: str
+    environment: str
+    subject_kind: str
+    subject: str
+    role: str
+    statement: str
+    expected_behaviour: str | None
+    author: str
+    created_at: datetime
+    valid_until: datetime | None
+    revoked_at: datetime | None
+    revoked_by: str | None
+    classification: str
+
+    @property
+    def active(self) -> bool:
+        return self.revoked_at is None
+
+
+class AssetView(BaseModel):
+    id: str
+    environment: str
+    kind: str
+    key: str
+    names: list[str]
+    ips: list[str]
+    os: str | None
+    first_seen: datetime
+    last_seen: datetime
+    seen_in: list[dict[str, Any]]
+    origin: str
+    classification: str
+
+
+class AssetInput(BaseModel):
+    """One asset as seen by a source (discovery, import). ``key`` is normalised by the service."""
+
+    kind: AssetKind
+    key: str
+    names: list[str] = Field(default_factory=list)
+    ips: list[str] = Field(default_factory=list)
+    os: str | None = None
+    seen_in: list[dict[str, Any]] = Field(default_factory=list)

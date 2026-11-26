@@ -13,6 +13,15 @@ Rules for a good detection:
 - The query must start from the QUERY TEMPLATE and use only fields you saw in the evidence.
 - List realistic false positives and 3-6 concrete triage steps.
 - technique_ids must be real ATT&CK IDs from the finding.
-- For Windows process rules also give the portable `sigma` form when it is natural.
+- Give the portable `sigma` form only when it is natural. It must be the SAME rule: carry the
+  same literal conditions as the query (the URI, the address, the command-line fragment), use
+  ECS field names for non-Windows data, and a logsource that fits the dataset (`product: zeek`
+  or `suricata` for network-sensor datasets, never `windows`). The program rejects a Sigma that
+  uses unknown fields, is broader than the query or has a mismatching logsource.
+- Every Suricata rule declares `scope`: `indicator` when the rule pins a specific IP or name
+  (header with a literal address, or http.host/dns.query/tls.sni content), `behaviour` when it
+  keys on content or behaviour - then the header uses only `any`, `$HOME_NET`, `$EXTERNAL_NET`
+  (no literal external address). The program checks the header against the declared scope and
+  writes the scope sentence into the description itself; do not describe the scope yourself.
 
 If the tool answers with an ERROR, fix exactly what it says and call the tool again.

@@ -14,7 +14,7 @@ from ogar.agents.loop import Tool, ToolError, run_agent
 from ogar.analytics.render import with_hint
 from ogar.backends.base import QueryLanguage, QueryRequest
 from ogar.db.models import QueryLedgerRow
-from ogar.detection import artifacts
+from ogar.detection import artifacts, consistency
 from ogar.detection.backtest import backtest_query
 from ogar.detection.models import (
     Backtest,
@@ -112,8 +112,18 @@ async def engineer_detection(
         for ref in o.props.get("net_session_refs", [])
         if ref.get("pcap_evidence_ref")
     ]
+    pcap_sessions = sum(
+        1
+        for o in observations
+        for ref in o.props.get("net_session_refs", [])
+        if pcap_refs and ref.get("pcap_evidence_ref") == pcap_refs[0]
+    )
+    finding_ledger = [
+        ledger[o.props["ledger_id"]] for o in observations if o.props["ledger_id"] in ledger
+    ]
     uid = uuid.uuid4().hex
     sid = cfg.suricata_sid_base + int(uid[:6], 16) % 900_000
+    sigma_feedback_given = False  # the model gets ONE retry on an inconsistent Sigma
     built: list[Built] = []
     specs: list[ElasticRuleSpec | SuricataRuleSpec] = []
 
@@ -124,7 +134,20 @@ async def engineer_detection(
         except HuntError as exc:
             raise ToolError(str(exc)) from exc
 
+    async def _sigma_problems(args: ElasticRuleSpec, converted: str) -> list[str]:
+        assert args.sigma is not None
+        try:
+            known: set[str] | None = set(await deps.query.known_fields(scope.index_patterns))
+        except Exception:  # field_caps unavailable: the other checks still run
+            known = None
+        sources = (await deps.hunt.env_overview(operation)).sources
+        return consistency.check_sigma(
+            args.sigma, converted=converted, language=args.language, query=args.query,
+            known_fields=known, sources=sources,
+        )  # fmt: skip
+
     async def propose_elastic(args: ElasticRuleSpec) -> str:
+        nonlocal sigma_feedback_given
         techniques = await check_techniques(args.technique_ids)
         language = QueryLanguage(args.language)
         probe = await deps.query.run(
@@ -149,11 +172,32 @@ async def engineer_detection(
                 technique_ids=techniques, level=args.severity,
             )  # fmt: skip
             ok, detail = artifacts.validate_sigma(sigma_text)
-            if ok:
-                validation.checks.append(f"sigma parsed and converted by pySigma: {detail[:200]}")
-            else:
+            if not ok:
                 validation.skipped.append(f"sigma dropped (invalid: {detail[:200]})")
                 sigma_text = None
+            else:
+                problems = await _sigma_problems(args, detail)
+                if not problems:
+                    validation.checks.append(
+                        f"sigma parsed and converted by pySigma: {detail[:200]}"
+                    )
+                    validation.checks.append(
+                        "sigma consistent with the rule (fields, values, logsource)"
+                    )
+                elif not sigma_feedback_given:
+                    sigma_feedback_given = True
+                    raise ToolError(
+                        "the rule query is valid, but its Sigma twin is inconsistent with it: "
+                        + "; ".join(problems)
+                        + ". Fix the `sigma` block (same literal conditions as the query, "
+                        "logsource matching the dataset, ECS field names) or omit it, and call "
+                        "the tool again."
+                    )
+                else:
+                    validation.skipped.append(
+                        "sigma: dropped, inconsistent with the rule: " + "; ".join(problems)[:400]
+                    )
+                    sigma_text = None
         backtest = await backtest_query(
             deps.query, ctx, language=language, text=args.query, entities=fp["entities"],
             days=cfg.backtest_days,
@@ -205,7 +249,12 @@ async def engineer_detection(
         rule, problems = artifacts.normalise_suricata(args, sid)
         if problems:
             raise ToolError("; ".join(problems))
+        scoped = consistency.check_suricata_scope(rule, args.scope, deps.settings.language)
+        if scoped.problems:
+            raise ToolError("; ".join(scoped.problems))
         validation = Validation(ok=True, checks=["rule structure, action=alert, sid/rev assigned"])
+        validation.checks.append(f"header matches declared scope '{args.scope}'")
+        description = f"{args.description.strip()} {scoped.sentence}.".strip()
         backtest = Backtest(
             window_from=scope.time_from.isoformat(), window_to=scope.time_to.isoformat()
         )
@@ -228,6 +277,12 @@ async def engineer_detection(
                             "Loosen or correct the match and call again."
                         )
                     validation.checks.append(f"replay of attack PCAP: {hits} alert(s)")
+                    known = max((r.hit_count or 0 for r in finding_ledger), default=0) or None
+                    backtest.known_events = known
+                    note = consistency.low_recall_note(hits, known, pcap_sessions)
+                    if note:
+                        validation.notes.append(note)
+                        description += f" {note}"
                 else:
                     validation.skipped.append("no PCAP evidence attached to this finding")
                 if cfg.baseline_pcap and cfg.baseline_pcap.exists():
@@ -241,13 +296,13 @@ async def engineer_detection(
                 validation.skipped.append(f"suricata not available: {exc}")
         slug = artifacts.slugify(args.name)
         guide = artifacts.triage_guide(
-            title=args.name, description=args.description, technique_ids=techniques,
+            title=args.name, description=description, technique_ids=techniques,
             triage_steps=args.triage_steps, false_positives=args.false_positives,
             pivots=[("Arkime", f"tags == ogar-mission-{mission_id.hex[:8]} / sid {sid}")],
             evidence=_evidence_lines(observations, ledger), language=deps.settings.language,
         )  # fmt: skip
         files = {
-            f"suricata/{slug}.rules": f"# {args.description}\n{rule}\n",
+            f"suricata/{slug}.rules": f"# {' '.join(description.split())}\n{rule}\n",
             f"triage/{slug}.md": guide,
             f"tests/{slug}.backtest.json": backtest.model_dump_json(indent=2),
         }
@@ -364,14 +419,16 @@ async def engineer_detection(
 
 
 def _evidence_lines(observations: list[Any], ledger: dict[str, QueryLedgerRow]) -> list[str]:
-    lines = []
+    lines: list[str] = []
+    seen: set[str] = set()
     for obs in observations:
         row = ledger.get(obs.props["ledger_id"])
         lines.append(f"{obs.props['text']} (sha256 `{obs.props['evidence_ref']}`)")
         if row is not None:
             lines.append(f"  `{' '.join(row.query_text.split())}`")
         for ref in obs.props.get("net_session_refs", []):
-            if ref.get("deep_link"):
+            if ref.get("deep_link") and ref["deep_link"] not in seen:
+                seen.add(ref["deep_link"])
                 lines.append(f"  Arkime: {ref['deep_link']}")
     return lines
 

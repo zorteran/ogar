@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import uuid
 from typing import Literal
@@ -17,6 +18,9 @@ from ogar.domain.models import Actor, Operation, TimeRange
 from ogar.graphs.kinds import GLOBAL_SCOPE, Graph, Intent, Traffic
 from ogar.graphs.store import find_node
 from ogar.hunt.service import CLOSED, HuntError, Snapshot, short
+from ogar.knowledge.context import render_known_assets
+
+log = logging.getLogger("ogar.roles")
 
 TECHNIQUE_RE = re.compile(r"\bT\d{4}(?:\.\d{3})?\b", re.IGNORECASE)
 
@@ -109,9 +113,17 @@ async def run_intake(deps: Deps, operation: Operation, mission_id: uuid.UUID) ->
     from ogar.memory import store as memory  # local import: memory depends on agents.deps
 
     past = memory.render(await memory.recall(deps, mission.input_text, k=4))
+    try:
+        known = render_known_assets(
+            await deps.knowledge.facts_in_text(operation.environment, mission.input_text)
+        )
+    except Exception:
+        log.warning("known-assets lookup failed for the mission request", exc_info=True)
+        known = ""
     user = (
         f"MISSION INPUT ({mission.input_kind}):\n{mission.input_text}\n\n"
         + (f"ATT&CK CONTEXT:\n{techniques}\n\n" if techniques else "")
+        + (f"{known}\n\n" if known else "")
         + (f"{past}\n\n" if past else "")
         + env.render()
     )
@@ -319,13 +331,16 @@ async def run_worker(
     hyp = next(h for h in snapshot.of("hypothesis") if str(h.id) == intent.hypothesis_id)
     scope = operation.scope
     cards = await ctx.field_cards(list(hyp.props["data_sources"]))
+    query_from = ", ".join(scope.index_patterns)
     user = (
         f"INTENT: {intent.description}\n"
         f"HYPOTHESIS: {hyp.props['statement']}\n"
         f"DATASETS TO USE: {', '.join(hyp.props['data_sources']) or '(none listed)'}\n"
-        f"QUERY TEMPLATE: FROM {', '.join(scope.index_patterns)} "
+        f"QUERY TEMPLATE: FROM {query_from} "
         f'| WHERE event.dataset == "<dataset>" AND <condition> | ... | LIMIT 20\n'
-        "(FROM takes the index patterns above, never a dataset name)\n"
+        "(FROM takes the index patterns above, never a dataset name"
+        + ("; alias:index entries are remote clusters/sensors" if ":" in query_from else "")
+        + ")\n"
         f"TIME WINDOW (applied automatically): {(window.start if window else scope.time_from).isoformat()} .. "
         f"{(window.end if window else scope.time_to).isoformat()}\n"
         + (f"FIELDS WITH DATA (exact names; name(type) when not text):\n{cards}\n" if cards else "")
