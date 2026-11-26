@@ -6,7 +6,12 @@ import pytest
 from sqlalchemy import func, select
 
 from ogar.attack.stix_loader import TechniqueStatus, load_bundle, validate_technique_id
-from ogar.backends.base import DatasetInfo
+from ogar.backends.base import (
+    MAX_DATASET_FIELDS,
+    DatasetInfo,
+    flatten_source_paths,
+    select_dataset_fields,
+)
 from ogar.backends.memory import MemorySiemBackend
 from ogar.db.models import AuditLogRow, GraphEdgeRow, GraphNodeRow, QueryLedgerRow
 from ogar.db.session import SessionFactory
@@ -188,3 +193,48 @@ async def test_rediscovery_keeps_analyst_supplied_sensor_attributes(
             select(func.count()).select_from(GraphNodeRow).where(GraphNodeRow.kind == "sensor")
         )
         assert total == 2
+
+
+def test_flatten_source_paths_handles_nesting_lists_and_empties() -> None:
+    doc = {
+        "a": {"b": 1, "c": {"d": "x"}, "e": None, "f": ""},
+        "items": [{"name": "n", "extra": None}, {"name": "m", "port": 80}],
+        "tags": [],
+        "empty": {},
+        "flat.dotted": True,
+        "zero": 0,
+        "scalars": ["u", "v"],
+    }
+    assert flatten_source_paths(doc) == {
+        "a.b", "a.c.d", "items.name", "items.port", "flat.dotted", "zero", "scalars",
+    }  # fmt: skip
+
+
+def test_select_dataset_fields_filters_to_known_and_caps_dropping_boilerplate() -> None:
+    known = {"a.b", "geo", "agent.name", "tags", "ecs.version"}
+    assert select_dataset_fields({"a.b", "geo.lat", "nope", "agent.name"}, known) == [
+        "a.b",
+        "agent.name",
+        "geo",
+    ]
+    capped = select_dataset_fields({"a.b", "geo", "agent.name", "tags", "ecs.version"}, known, 2)
+    assert capped == ["a.b", "geo"]
+    assert len(
+        select_dataset_fields({f"f{i}" for i in range(300)}, {f"f{i}" for i in range(300)})
+    ) == (MAX_DATASET_FIELDS)
+
+
+async def test_discovery_copies_populated_fields_into_data_source(
+    sessions: SessionFactory, backend: MemorySiemBackend, operation: Operation
+) -> None:
+    await run_discovery(sessions, backend, operation, actor=SYSTEM)
+    async with sessions() as session:
+        sources = {
+            n.dedup_key: n.props
+            for n in await store.nodes(
+                session, graph=Graph.ENV, scope=str(operation.id), kind="data_source"
+            )
+        }
+    zeek = sources["zeek.connection"]["fields"]
+    assert "destination.port" in zeek and "process.name" not in zeek
+    assert "process.name" in sources["endpoint.events.process"]["fields"]

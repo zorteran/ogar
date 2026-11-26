@@ -6,12 +6,15 @@ things that differ from Elastic are in this package and in ``guard/ppl_inspect.p
 
 from __future__ import annotations
 
+import asyncio
 import re
 from typing import Any
 
 import httpx
 
 from ogar.backends.base import (
+    DATASET_SAMPLE_SIZE,
+    MAX_SAMPLED_DATASETS,
     BackendError,
     Capabilities,
     Column,
@@ -24,6 +27,8 @@ from ogar.backends.base import (
     RuleInfo,
     StreamInfo,
     ValidationResult,
+    flatten_source_paths,
+    select_dataset_fields,
 )
 from ogar.backends.http import ReadOnlyHttp, error_reason
 from ogar.config import ElasticConfig
@@ -213,7 +218,54 @@ class OpenSearchBackend:
                     ],
                 )
             )
+        await self._attach_fields(patterns, time_range, datasets)
         return DiscoveryReport(streams=streams, datasets=datasets)
+
+    async def _attach_fields(
+        self, patterns: list[str], time_range: TimeRange, datasets: list[DatasetInfo]
+    ) -> None:
+        """Fill ``DatasetInfo.fields`` from a sample of newest documents; keeps only names."""
+        largest = sorted(datasets, key=lambda d: -d.doc_count)[:MAX_SAMPLED_DATASETS]
+        if not largest:
+            return
+        try:
+            known = set(await self.field_caps(patterns))
+        except BackendError:
+            return
+        expr = ",".join(patterns)
+        ts = self._cfg.timestamp_field
+        window = {
+            "range": {ts: {"gte": time_range.start.isoformat(), "lt": time_range.end.isoformat()}}
+        }
+        gate = asyncio.Semaphore(4)
+
+        async def sample(info: DatasetInfo) -> None:
+            if info.dataset == "(none)":
+                dataset_filter: dict[str, Any] = {
+                    "bool": {"must_not": [{"exists": {"field": "event.dataset"}}]}
+                }
+            else:
+                dataset_filter = {"term": {"event.dataset": info.dataset}}
+            body = {
+                "size": DATASET_SAMPLE_SIZE,
+                "track_total_hits": False,
+                "query": {"bool": {"filter": [window, dataset_filter]}},
+                "sort": [{ts: {"order": "desc", "unmapped_type": "date"}}],
+                "_source": True,
+            }
+            async with gate:
+                try:
+                    data = await self._json(
+                        "POST", f"/{expr}/_search", params={"ignore_unavailable": "true"}, json=body
+                    )
+                except BackendError:
+                    return
+            paths: set[str] = set()
+            for hit in data.get("hits", {}).get("hits", []):
+                paths |= flatten_source_paths(hit.get("_source", {}))
+            info.fields = select_dataset_fields(paths, known)
+
+        await asyncio.gather(*(sample(info) for info in largest))
 
     async def list_rules(self) -> list[RuleInfo]:
         return []

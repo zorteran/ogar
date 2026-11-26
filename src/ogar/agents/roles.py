@@ -318,6 +318,7 @@ async def run_worker(
     ctx = WorkerContext(deps, operation, mission_id, intent_id, window)
     hyp = next(h for h in snapshot.of("hypothesis") if str(h.id) == intent.hypothesis_id)
     scope = operation.scope
+    cards = await ctx.field_cards(list(hyp.props["data_sources"]))
     user = (
         f"INTENT: {intent.description}\n"
         f"HYPOTHESIS: {hyp.props['statement']}\n"
@@ -326,7 +327,9 @@ async def run_worker(
         f'| WHERE event.dataset == "<dataset>" AND <condition> | ... | LIMIT 20\n'
         "(FROM takes the index patterns above, never a dataset name)\n"
         f"TIME WINDOW (applied automatically): {(window.start if window else scope.time_from).isoformat()} .. "
-        f"{(window.end if window else scope.time_to).isoformat()}\n\n"
+        f"{(window.end if window else scope.time_to).isoformat()}\n"
+        + (f"FIELDS WITH DATA (exact names; name(type) when not text):\n{cards}\n" if cards else "")
+        + "\n"
         + (await deps.hunt.env_overview(operation)).render()
     )
     system = (

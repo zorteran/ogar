@@ -134,5 +134,21 @@ async def test_discover_reports_datasets_sensors_and_community_id(siem: SiemBack
     assert zeek.host_names == [] and zeek.host_count == 0
 
 
+async def test_discover_lists_populated_fields_per_dataset(siem: SiemBackend) -> None:
+    report = await siem.discover(SCOPE, WINDOW)
+    by_name = {d.dataset: d for d in report.datasets}
+    mapped = set(await siem.field_caps(SCOPE))
+    zeek = by_name["zeek.connection"].fields
+    assert zeek == sorted(zeek)
+    assert {"destination.port", "network.community_id", "zeek.connection.state"} <= set(zeek)
+    # mapped for the scope (other datasets populate it) but never populated in zeek documents
+    assert "process.name" in mapped and "process.name" not in zeek
+    assert "host.name" in mapped and "host.name" not in zeek
+    assert set(zeek) <= mapped
+    assert "process.name" in by_name["endpoint.events.process"].fields
+    for info in report.datasets:
+        assert set(info.fields) <= mapped and "employee.salary" not in info.fields
+
+
 async def test_list_rules_returns_a_list(siem: SiemBackend) -> None:
     assert isinstance(await siem.list_rules(), list)

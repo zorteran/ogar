@@ -68,6 +68,8 @@ class DataSource(Props):
     #: sorted and capped at MAX_REPORTING_HOSTS; ``reporting_host_count`` is the true count
     reporting_hosts: list[str] = Field(default_factory=list)
     reporting_host_count: int = 0
+    #: populated field names from the discovery sample (sorted); empty = unknown
+    fields: list[str] = Field(default_factory=list)
 
     def dedup_key(self) -> str:
         return self.dataset.lower()

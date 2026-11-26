@@ -124,6 +124,7 @@ async def run_discovery(
                 community_id_ratio=round(ratio, 4),
                 community_id=has_cid,
                 host_os_types=info.host_os_types,
+                fields=info.fields,
                 reporting_hosts=hosts[:MAX_REPORTING_HOSTS],
                 reporting_host_count=(
                     # the list is complete -> exact count after normalisation

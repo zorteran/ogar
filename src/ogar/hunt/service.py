@@ -277,6 +277,23 @@ class HuntService:
             inventory=None if inventory is None else list(inventory.props.get("hosts", [])),
         )
 
+    async def dataset_fields(
+        self, operation: Operation, datasets: list[str]
+    ) -> dict[str, list[str]]:
+        """Populated field names per requested dataset (only those discovery sampled)."""
+        wanted = {d.lower(): d for d in datasets}
+        async with self._sessions() as session:
+            sources = await store.nodes(
+                session, graph=Graph.ENV, scope=str(operation.id), kind="data_source"
+            )
+        out: dict[str, list[str]] = {}
+        for node in sources:
+            fields = node.props.get("fields") or []
+            name = str(node.props.get("dataset", node.dedup_key))
+            if fields and name.lower() in wanted:
+                out[wanted[name.lower()]] = [str(f) for f in fields]
+        return out
+
     # ------------------------------------------------------------------ mission
 
     async def create_mission(

@@ -18,8 +18,9 @@ from ogar.agents.deps import Deps
 from ogar.agents.loop import Tool, ToolError
 from ogar.analytics import primitives
 from ogar.analytics.community_id import community_id_v1
+from ogar.analytics.query_builder import BuildError, Filter, Op, build_events_query
 from ogar.analytics.render import render_cell, render_outcome, short_id, with_hint
-from ogar.backends.base import NetSession, QueryLanguage
+from ogar.backends.base import FieldInfo, NetSession, QueryLanguage
 from ogar.db.models import AgentStepRow, GraphNodeRow
 from ogar.domain.models import Actor, Operation, QueryContext, TimeRange
 from ogar.hunt.service import HuntError, short
@@ -35,6 +36,51 @@ PIVOT_FIELDS = (
     "dns.question.name", "tls.server.name", "host.name", "process.name", "process.pid",
     "process.entity_id", "process.executable", "user.name",
 )  # fmt: skip
+
+
+#: populated on almost every document and rarely what a hunt filters on: left out of field cards
+_BOILERPLATE = (
+    "agent.", "ecs.", "input.", "log.", "fileset.", "service.", "container.", "cloud.",
+    "elastic_agent.", "data_stream.", "host.os.", "host.architecture", "host.id", "host.mac",
+    "host.containerized", "host.hostname", "event.ingested", "event.created", "event.kind",
+    "event.module", "event.dataset", "event.original", "tags", "@timestamp", "message",
+    "suricata.eve.stats.",
+)  # fmt: skip
+_STRING_TYPES = frozenset({"keyword", "text", "wildcard", "constant_keyword", "match_only_text"})
+MAX_CARD_FIELDS = 60
+MAX_CARD_DATASETS = 4
+
+
+#: the only field types the tools build queries on (geo, flattened, nested... are left out)
+_QUERYABLE = _STRING_TYPES | frozenset({
+    "version", "long", "integer", "short", "byte", "double", "float", "half_float",
+    "scaled_float", "unsigned_long", "ip", "date", "date_nanos", "boolean",
+})  # fmt: skip
+
+
+def queryable(info: FieldInfo) -> bool:
+    return bool(_FIELD.match(info.name)) and bool(info.types) and set(info.types) <= _QUERYABLE
+
+
+def _typed(name: str, fields: dict[str, FieldInfo]) -> str:
+    """``name`` for string fields, ``name(type)`` for the rest: the type decides the literal."""
+    types = fields[name].types if name in fields else ()
+    return name if not types or set(types) <= _STRING_TYPES else f"{name}({'/'.join(types)})"
+
+
+def render_field_card(dataset: str, populated: list[str], fields: dict[str, FieldInfo]) -> str:
+    """One prompt line: the fields of a dataset that actually carry values."""
+    names = [
+        n
+        for n in populated
+        if n in fields and queryable(fields[n]) and not n.startswith(_BOILERPLATE)
+    ]
+    more = (
+        f" (+{len(names) - MAX_CARD_FIELDS} more: find_fields)"
+        if len(names) > MAX_CARD_FIELDS
+        else ""
+    )
+    return f"{dataset}: " + " ".join(_typed(n, fields) for n in names[:MAX_CARD_FIELDS]) + more
 
 
 def _dataset(value: str) -> str:
@@ -75,6 +121,28 @@ class WorkerContext:
         self.source = ", ".join(operation.scope.index_patterns)
         #: ledger id (8 hex) -> network session refs found by that call, attached to observations
         self.net_refs: dict[str, list[dict[str, Any]]] = {}
+        #: dataset (lower case) -> populated field names from discovery; [] = not known
+        self._populated: dict[str, list[str]] = {}
+
+    async def fields(self) -> dict[str, FieldInfo]:
+        return await self.deps.query.known_fields(self.operation.scope.index_patterns)
+
+    async def populated(self, dataset: str) -> list[str]:
+        """Fields discovery saw with a value in this dataset; empty when it never sampled it."""
+        key = dataset.lower()
+        if key not in self._populated:
+            found = await self.deps.hunt.dataset_fields(self.operation, [dataset])
+            self._populated[key] = next(iter(found.values()), [])
+        return self._populated[key]
+
+    async def field_cards(self, datasets: list[str]) -> str:
+        fields = await self.fields()
+        lines = []
+        for dataset in datasets[:MAX_CARD_DATASETS]:
+            names = await self.populated(dataset)
+            if names:
+                lines.append(render_field_card(dataset, names, fields))
+        return "\n".join(lines)
 
     async def esql(
         self, text: str, *, time_range: TimeRange | None = None, analytic: bool = False
@@ -109,11 +177,36 @@ class FindFieldsArgs(BaseModel):
     )
 
 
-class StackArgs(BaseModel):
+class FilterArg(BaseModel):
+    field: str = Field(description="Exact field name, e.g. 'process.name'.")
+    op: Op = Field(
+        default="eq",
+        description="eq / ne; contains, starts_with, ends_with (text, case-insensitive); "
+        "gt, gte, lt, lte (numbers); exists, missing (no values).",
+    )
+    values: list[str] = Field(
+        default_factory=list,
+        max_length=20,
+        description="One or more values, any of them matches. IP fields also take a CIDR "
+        "such as '10.0.0.0/8'. Plain text: no quotes, no wildcards, no escaping.",
+    )
+
+
+class EventsArgs(BaseModel):
     dataset: str = Field(description="event.dataset value, e.g. 'zeek.http'.")
-    field: str = Field(description="Field to stack (count per value).")
-    rare: bool = Field(default=False, description="true = least frequent first (rare values).")
-    where: str | None = Field(default=None, description="Optional extra ES|QL condition.")
+    filters: list[FilterArg] = Field(
+        default_factory=list, max_length=8, description="Conditions; all must hold."
+    )
+    group_by: list[str] = Field(
+        default_factory=list,
+        max_length=3,
+        description="If set: count events per value of these fields (stacking) instead of "
+        "listing events.",
+    )
+    show: list[str] = Field(
+        default_factory=list, max_length=12, description="Fields to show when listing events."
+    )
+    rare: bool = Field(default=False, description="With group_by: least frequent first.")
 
 
 class BeaconArgs(BaseModel):
@@ -234,14 +327,26 @@ def build_worker_tools(ctx: WorkerContext, profile: str) -> list[Tool]:
         return render_outcome(await ctx.esql(args.query))
 
     async def find_fields(args: FindFieldsArgs) -> str:
-        fields = await ctx.deps.query.known_fields(ctx.operation.scope.index_patterns)
+        fields = await ctx.fields()
         needle = args.contains.lower()
-        matches = sorted(n for n in fields if needle in n.lower())[:40]
+        matches = sorted(n for n, info in fields.items() if needle in n.lower() and queryable(info))
         if not matches:
             return f"no field name contains {args.contains!r}"
         if args.dataset is None:
-            return "\n".join(f"{n} ({'/'.join(fields[n].types)})" for n in matches)
-        listing = "\n".join(f"{n} ({'/'.join(fields[n].types)})" for n in matches)
+            return "\n".join(_typed(n, fields) for n in matches[:40])
+        populated = set(await ctx.populated(_dataset(args.dataset)))
+        if populated:  # discovery sampled this dataset: no query needed
+            have = [n for n in matches if n in populated]
+            empty = [n for n in matches if n not in populated]
+            lines = [f"dataset {args.dataset}, fields WITH data matching {args.contains!r}:"]
+            lines += [f"  {_typed(n, fields)}" for n in have[:40]] or ["  (none)"]
+            if empty:
+                lines.append(
+                    f"{len(empty)} more are mapped but EMPTY in this dataset (do not query them)"
+                    + (": " + ", ".join(empty[:8]) if not have else "")
+                )
+            return "\n".join(lines)
+        listing = "\n".join(_typed(n, fields) for n in matches[:40])
         counted = matches[:15]
         stats = ", ".join(f"c{i} = COUNT({f})" for i, f in enumerate(counted))
         outcome = await ctx.esql(
@@ -258,20 +363,46 @@ def build_worker_tools(ctx: WorkerContext, profile: str) -> list[Tool]:
         for i, f in enumerate(counted):
             n = row.get(f"c{i}", 0)
             mark = "  EMPTY (mapped but never populated - do not query it)" if not n else ""
-            lines.append(f"  {f} ({'/'.join(fields[f].types)}): {n}{mark}")
-        lines += [
-            f"  {f} ({'/'.join(fields[f].types)}): population not checked" for f in matches[15:]
-        ]
+            lines.append(f"  {_typed(f, fields)}: {n}{mark}")
+        lines += [f"  {_typed(f, fields)}: population not checked" for f in matches[15:40]]
         return "\n".join(lines)
 
-    async def stack_values(args: StackArgs) -> str:
-        where = f" AND ({args.where})" if args.where else ""
-        order = "ASC" if args.rare else "DESC"
-        outcome = await ctx.esql(
-            f"FROM {ctx.source} | WHERE event.dataset == {_quote(_dataset(args.dataset))}{where} "
-            f"| STATS count = COUNT(*) BY {_field(args.field)} | SORT count {order} | LIMIT 25"
+    async def find_events(args: EventsArgs) -> str:
+        fields = await ctx.fields()
+        populated = await ctx.populated(_dataset(args.dataset))
+        show = (
+            args.show
+            or [
+                # nothing asked for: the filter fields plus the usual pivots this dataset carries
+                name
+                for name in dict.fromkeys([*(f.field for f in args.filters), *PIVOT_FIELDS])
+                if name in fields and name != "@timestamp" and (not populated or name in populated)
+            ][:10]
         )
-        return render_outcome(outcome)
+        try:
+            text = build_events_query(
+                source=ctx.source,
+                dataset=args.dataset,
+                filters=[Filter(field=f.field, op=f.op, values=f.values) for f in args.filters],
+                fields=fields,
+                populated=populated or None,
+                group_by=args.group_by,
+                show=show,
+                rare=args.rare,
+            )
+        except BuildError as exc:
+            raise ToolError(str(exc)) from exc
+        rendered = render_outcome(await ctx.esql(text))
+        used = [f.field for f in args.filters] + list(args.group_by)
+        empty = sorted({n for n in used if populated and n not in populated})
+        if empty:
+            # an empty answer over a field that never carries data proves nothing
+            rendered += (
+                f"\nNOTE: {', '.join(empty)} had no values in the discovery sample of "
+                f"{args.dataset}; if this result is empty it does not show absence - pick a "
+                "field that has data (find_fields) or record a gap."
+            )
+        return rendered
 
     async def beacon_stats(args: BeaconArgs) -> str:
         where = f" AND ({args.where})" if args.where else ""
@@ -685,15 +816,16 @@ def build_worker_tools(ctx: WorkerContext, profile: str) -> list[Tool]:
         ),
         Tool(
             "find_fields",
-            "Find field names; with dataset, shows which are actually populated.",
+            "Find field names; with dataset, shows which ones actually have data there.",
             FindFieldsArgs,
             find_fields,
         ),
         Tool(
-            "stack_values",
-            "Count documents per value of a field in a dataset (frequent or rare values).",
-            StackArgs,
-            stack_values,
+            "find_events",
+            "List events of a dataset matching structured filters, or count them per value "
+            "(group_by). Builds the query for you.",
+            EventsArgs,
+            find_events,
         ),
     ]
     network = [

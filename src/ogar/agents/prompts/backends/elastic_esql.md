@@ -10,6 +10,10 @@ ES|QL quick reference (Elasticsearch):
   len), LOCATE(substr, f), SPLIT(f, "."), MV_COUNT(x), STARTS_WITH(f, "x"), ENDS_WITH(f, "x").
 - Conditional count: SUM(CASE(cond, 1, 0)). There is no COUNT_IF, POSITION, INDEX_OF, REGEXP.
 - A field must exist: use only names you have seen in results or in find_fields output.
+- Keyword fields compare to quoted values, also when they look numeric: event.code == "4624".
+- IP fields: source.ip == "10.1.2.3" or CIDR_MATCH(source.ip, "10.0.0.0/8"). No LIKE,
+  STARTS_WITH or wildcards on an IP; TO_STRING(source.ip) before CONCAT.
+- Never put a backslash in a LIKE pattern: write ? for it, e.g. LIKE "*?Temp?*.exe".
 - Do NOT filter on @timestamp: the time window is applied for you. Do not add a huge LIMIT.
 - Reserved words cannot be aliases: first, last, limit, by, from, where. Use first_seen etc.
 - Not available: ROW, SHOW, ENRICH, subqueries.

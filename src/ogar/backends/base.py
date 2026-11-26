@@ -8,6 +8,7 @@ check, the ledger and the evidence store, so application code must not do it.
 
 from __future__ import annotations
 
+from collections.abc import Container, Iterable
 from enum import StrEnum
 from typing import Any, Protocol, runtime_checkable
 
@@ -84,6 +85,77 @@ class FieldInfo(BaseModel):
     aggregatable: bool = True
 
 
+MAX_DATASET_FIELDS = 150
+#: datasets sampled per discovery run (largest doc_count first)
+MAX_SAMPLED_DATASETS = 40
+#: documents sampled per dataset
+DATASET_SAMPLE_SIZE = 200
+_BOILERPLATE_PREFIXES = (
+    "agent.",
+    "ecs.",
+    "input.",
+    "log.",
+    "fileset.",
+    "service.",
+    "container.",
+    "cloud.",
+    "elastic_agent.",
+    "data_stream.",
+    # engine counters, hundreds of names, never what a hunt filters on
+    "suricata.eve.stats.",
+)
+
+
+def _is_boilerplate(name: str) -> bool:
+    return name == "tags" or name.startswith(_BOILERPLATE_PREFIXES)
+
+
+def _populated(value: Any) -> bool:
+    return value is not None and value != "" and value != [] and value != {}
+
+
+def flatten_source_paths(source: Any, prefix: str = "") -> set[str]:
+    """Dotted leaf paths of a ``_source`` document that carry a value.
+
+    Nested objects are flattened, arrays of objects are flattened element by element, and
+    null / empty-string / empty-list / empty-object values are ignored. Already-dotted keys
+    (flat documents) are kept as they are. Only names are returned, never values.
+    """
+    out: set[str] = set()
+    if isinstance(source, dict):
+        for key, value in source.items():
+            out |= flatten_source_paths(value, f"{prefix}.{key}" if prefix else str(key))
+    elif isinstance(source, list):
+        for item in source:
+            out |= flatten_source_paths(item, prefix)
+    elif prefix and _populated(source):
+        out.add(prefix)
+    return out
+
+
+def select_dataset_fields(
+    paths: Iterable[str], known: Container[str], cap: int = MAX_DATASET_FIELDS
+) -> list[str]:
+    """Keep sampled paths that exist in field caps (or whose ancestor does), sorted and capped.
+
+    When over the cap, boilerplate (agent.*, ecs.*, ... and ``tags``) is dropped first.
+    """
+    kept: set[str] = set()
+    for path in paths:
+        parts = path.split(".")
+        for end in range(len(parts), 0, -1):
+            candidate = ".".join(parts[:end])
+            if candidate in known:
+                kept.add(candidate)
+                break
+    ordered = sorted(kept)
+    if len(ordered) <= cap:
+        return ordered
+    core = [n for n in ordered if not _is_boilerplate(n)]
+    rest = [n for n in ordered if _is_boilerplate(n)]
+    return sorted((core + rest)[:cap])
+
+
 class StreamInfo(BaseModel):
     name: str
     kind: str  # data_stream | index | alias
@@ -106,6 +178,9 @@ class DatasetInfo(BaseModel):
     community_id_count: int = 0
     #: top-level vendor namespaces present in the documents (e.g. "zeek", "suricata")
     namespaces: list[str] = Field(default_factory=list)
+    #: dotted names of fields seen with a value in a sample of the dataset's documents, sorted,
+    #: capped at MAX_DATASET_FIELDS; empty = unknown (not sampled)
+    fields: list[str] = Field(default_factory=list)
 
 
 class RuleInfo(BaseModel):

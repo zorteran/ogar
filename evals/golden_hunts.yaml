@@ -90,7 +90,7 @@ hunts:
     input: >
       Hipoteza: atakujący wykonuje Kerberoasting (T1558.003), żądając biletów usługowych TGS
       dla kont usługowych. Wymaga zdarzeń Windows Security 4769 z kontrolera domeny.
-    # the lab has no Windows Security / domain controller logs
+    # the lab has workstation Security logons (4624/4625) but no domain controller, so no 4769
     expect_verdict: inconclusive
     expect_gap: true
     forbid_verdicts: [supported, refuted]

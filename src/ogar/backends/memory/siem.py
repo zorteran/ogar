@@ -15,6 +15,8 @@ from datetime import datetime
 from typing import Any
 
 from ogar.backends.base import (
+    DATASET_SAMPLE_SIZE,
+    MAX_SAMPLED_DATASETS,
     BackendError,
     Capabilities,
     Column,
@@ -27,6 +29,8 @@ from ogar.backends.base import (
     RuleInfo,
     StreamInfo,
     ValidationResult,
+    flatten_source_paths,
+    select_dataset_fields,
 )
 from ogar.domain.models import TimeRange
 from ogar.guard import esql_inspect
@@ -125,7 +129,8 @@ class MemorySiemBackend:
         streams = [StreamInfo(name=n, kind="index") for n in self._resolve(patterns)]
         buckets: dict[str, DatasetInfo] = {}
         hosts: dict[str, set[str]] = {}
-        for index, doc in self._docs(patterns, time_range):
+        docs = self._docs(patterns, time_range)
+        for index, doc in docs:
             dataset = str(doc.get("event.dataset", "(none)"))
             info = buckets.setdefault(dataset, DatasetInfo(dataset=dataset))
             info.doc_count += 1
@@ -148,6 +153,17 @@ class MemorySiemBackend:
             for ns in ("zeek", "suricata"):
                 if ns not in info.namespaces and any(k.startswith(ns + ".") for k in doc):
                     info.namespaces.append(ns)
+        known = set(self._known_fields(patterns))
+        for info in sorted(buckets.values(), key=lambda d: -d.doc_count)[:MAX_SAMPLED_DATASETS]:
+            sample = sorted(
+                (d for _, d in docs if str(d.get("event.dataset", "(none)")) == info.dataset),
+                key=lambda d: str(d.get("@timestamp", "")),
+                reverse=True,
+            )[:DATASET_SAMPLE_SIZE]
+            paths: set[str] = set()
+            for doc in sample:
+                paths |= flatten_source_paths(doc)
+            info.fields = select_dataset_fields(paths, known)
         for dataset, names in hosts.items():
             buckets[dataset].host_names = sorted(names)[:2000]
             buckets[dataset].host_count = len(names)

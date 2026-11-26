@@ -9,6 +9,13 @@ Baseline process activity on a handful of hosts plus two planted behaviours:
   * T1070.001 - wevtutil.exe clearing the Security and System logs (host srv-02)
 The benign noise contains no scheduled-task activity (schtasks.exe); golden hunts rely on that.
 
+On top of the process noise the hosts also emit ordinary Sysmon 3 (network connection), 11 (file
+create), 13 (registry value set), 22 (DNS query) and Windows Security logons (4624, plus a few
+isolated 4625 typos) in a separate dataset. Constraints for the negative golden hunts: no
+schtasks/at/Task Scheduler artefacts, no 4769, no SMB or admin-share activity (no 5140/5145, no
+445/135 connections, no network logons), no log clearing and no Run/RunOnce writes other than the
+planted ones. The extra events use their own RNG, so the events above are unchanged.
+
 Usage: seed_host_events.py [--es http://127.0.0.1:9200] [--password ...] [--seed N]
 """
 
@@ -27,6 +34,7 @@ import urllib.request
 PROCESS_INDEX = "logs-endpoint.events.process-ogarlab"
 SYSMON_INDEX = "logs-windows.sysmon_operational-ogarlab"
 NETWORK_INDEX = "logs-endpoint.events.network-ogarlab"
+SECURITY_INDEX = "logs-windows.security-ogarlab"
 TEMPLATE = {
     "index_patterns": ["logs-*-ogarlab"],
     "priority": 500,
@@ -62,6 +70,14 @@ USERS = {
     "ws-11": "m.kaczmarek",
     "srv-02": "svc_backup",
 }
+HOST_IP = {
+    "ws-01": "10.10.1.21",
+    "ws-02": "10.10.1.22",
+    "ws-07": "10.10.1.23",
+    "ws-11": "10.10.1.24",
+    "srv-02": "10.10.1.50",
+}
+RESOLVER = "10.10.1.1"
 BENIGN = [
     (
         "explorer.exe",
@@ -176,6 +192,247 @@ def network_event(ts: dt.datetime, sport: int, entity: str) -> dict:
             "community_id": community_id("10.10.1.23", "203.0.113.7", sport, 80),
         },
     }
+
+
+# --- additional benign background telemetry (own RNG, appended after the original events) ---
+
+# (process, executable path template with {u}, destination ports); destinations are 198.51.100.x
+NET_PROCS = [
+    ("chrome.exe", "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", [443, 443, 80]),
+    ("OUTLOOK.EXE", "C:\\Program Files\\Microsoft Office\\root\\Office16\\OUTLOOK.EXE", [443]),
+    ("Teams.exe", "C:\\Users\\{u}\\AppData\\Local\\Microsoft\\Teams\\current\\Teams.exe", [443]),
+    ("MsMpEng.exe", "C:\\ProgramData\\Microsoft\\Windows Defender\\Platform\\MsMpEng.exe", [443]),
+    ("svchost.exe", "C:\\Windows\\System32\\svchost.exe", [443, 80]),
+]
+DNS_PROCS = [
+    ("chrome.exe", "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"),
+    ("OUTLOOK.EXE", "C:\\Program Files\\Microsoft Office\\root\\Office16\\OUTLOOK.EXE"),
+    ("svchost.exe", "C:\\Windows\\System32\\svchost.exe"),
+    ("Teams.exe", "C:\\Users\\{u}\\AppData\\Local\\Microsoft\\Teams\\current\\Teams.exe"),
+]
+DNS_NAMES = [f"www{i}.example.test" for i in range(12)] + [
+    "login.example.test",
+    "outlook.example.test",
+    "ocsp.example.test",
+    "updates.example.test",
+    "teams.example.test",
+    "ntp.example.test",
+]
+FILE_EVENTS = [  # (process, executable, path template) - documents, caches, temp; no executables
+    (
+        "chrome.exe",
+        "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+        "C:\\Users\\{u}\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Cache\\f_{n:06x}",
+    ),
+    (
+        "chrome.exe",
+        "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+        "C:\\Users\\{u}\\Downloads\\report_{n:04x}.pdf",
+    ),
+    (
+        "WINWORD.EXE",
+        "C:\\Program Files\\Microsoft Office\\root\\Office16\\WINWORD.EXE",
+        "C:\\Users\\{u}\\AppData\\Local\\Temp\\~WRD{n:04x}.tmp",
+    ),
+    (
+        "WINWORD.EXE",
+        "C:\\Program Files\\Microsoft Office\\root\\Office16\\WINWORD.EXE",
+        "C:\\Users\\{u}\\Documents\\notatki_{n:03x}.docx",
+    ),
+    (
+        "OUTLOOK.EXE",
+        "C:\\Program Files\\Microsoft Office\\root\\Office16\\OUTLOOK.EXE",
+        "C:\\Users\\{u}\\AppData\\Local\\Microsoft\\Outlook\\Cache_{n:04x}.tmp",
+    ),
+    (
+        "svchost.exe",
+        "C:\\Windows\\System32\\svchost.exe",
+        "C:\\Windows\\Logs\\CBS\\CbsPersist_{n:06x}.log",
+    ),
+    (
+        "MsMpEng.exe",
+        "C:\\ProgramData\\Microsoft\\Windows Defender\\Platform\\MsMpEng.exe",
+        "C:\\ProgramData\\Microsoft\\Windows Defender\\Scans\\History\\Results\\{n:06x}.dat",
+    ),
+]
+# benign registry values (never a Run/RunOnce key): (process, executable, key template, value, data)
+REG_EVENTS = [
+    ("explorer.exe", "C:\\Windows\\explorer.exe",
+     "HKU\\{sid}\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced",
+     "Start_TrackProgs", "DWORD (0x00000001)"),
+    ("explorer.exe", "C:\\Windows\\explorer.exe",
+     "HKU\\{sid}\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\RecentDocs",
+     "MRUListEx", "Binary Data"),
+    ("WINWORD.EXE", "C:\\Program Files\\Microsoft Office\\root\\Office16\\WINWORD.EXE",
+     "HKU\\{sid}\\Software\\Microsoft\\Office\\16.0\\Word\\Options",
+     "LastAccessed", "DWORD (0x00000001)"),
+    ("OUTLOOK.EXE", "C:\\Program Files\\Microsoft Office\\root\\Office16\\OUTLOOK.EXE",
+     "HKU\\{sid}\\Software\\Microsoft\\Office\\16.0\\Outlook\\Preferences",
+     "PreviewPaneLayout", "DWORD (0x00000002)"),
+    ("MsMpEng.exe", "C:\\ProgramData\\Microsoft\\Windows Defender\\Platform\\MsMpEng.exe",
+     "HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\Signature Updates",
+     "SignaturesLastUpdated", "Binary Data"),
+    ("chrome.exe", "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+     "HKU\\{sid}\\Software\\Google\\Chrome\\StabilityMetrics",
+     "user_experience_metrics.stability.exited_cleanly", "DWORD (0x00000001)"),
+]  # fmt: skip
+DOMAIN = "OGARLAB"
+
+
+def sysmon_base(
+    ts: dt.datetime, host: str, code: str, action: str, category: str, etype: str
+) -> dict:
+    return {
+        "@timestamp": iso(ts),
+        "event": {
+            "dataset": "windows.sysmon_operational",
+            "module": "windows",
+            "code": code,
+            "action": action,
+            "category": [category],
+            "type": [etype],
+        },
+        "host": {"name": host, "os": {"type": "windows"}, "ip": [HOST_IP[host]]},
+        "user": {"name": USERS[host]},
+    }
+
+
+def proc_block(host: str, name: str, exe: str, rng: random.Random) -> dict:
+    return {
+        "name": name,
+        "executable": exe.format(u=USERS[host]),
+        "pid": rng.randrange(1000, 30000),
+        "entity_id": f"{host}-{rng.getrandbits(48):012x}",
+    }
+
+
+def security_event(
+    ts: dt.datetime, host: str, code: str, ltype: str, user: str, ok: bool, rng: random.Random
+) -> dict:
+    return {
+        "@timestamp": iso(ts),
+        "event": {
+            "dataset": "windows.security",
+            "module": "windows",
+            "code": code,
+            "action": "logged-in" if ok else "logon-failed",
+            "category": ["authentication"],
+            "type": ["start"] if ok else ["start", "denied"],
+            "outcome": "success" if ok else "failure",
+        },
+        "host": {"name": host, "os": {"type": "windows"}, "ip": [HOST_IP[host]]},
+        "user": {"name": user, "domain": DOMAIN},
+        "source": {"ip": "127.0.0.1"},  # local logons only: nothing crosses the network
+        "winlog": {
+            "channel": "Security",
+            "computer_name": f"{host}.ogar.lab",
+            "event_id": code,
+            "logon": {"type": ltype, "id": f"0x{rng.getrandbits(24):x}"},
+            "event_data": {"LogonProcessName": "User32" if ltype != "Service" else "Advapi"},
+        },
+    }
+
+
+def extra_events(
+    seed: int, noise_start: dt.datetime, span: float, runkey_ts: dt.datetime
+) -> list[tuple[str, dict]]:
+    """Sysmon 3/11/13/22 and Security 4624/4625 background; independent RNG (stable originals)."""
+    rng = random.Random(f"{seed}-extra")
+    docs: list[tuple[str, dict]] = []
+
+    def when() -> dt.datetime:
+        return noise_start + dt.timedelta(seconds=rng.uniform(0, span))
+
+    sids = {h: f"S-1-5-21-1004336348-1177238915-682003330-{1100 + i}" for i, h in enumerate(HOSTS)}
+    for _ in range(350):  # Sysmon 3
+        host = rng.choice(HOSTS)
+        name, exe, ports = rng.choice(NET_PROCS)
+        ev = sysmon_base(when(), host, "3", "Network connection detected", "network", "connection")
+        ev["process"] = proc_block(host, name, exe, rng)
+        dport = rng.choice(ports)
+        ev["source"] = {"ip": HOST_IP[host], "port": rng.randrange(49152, 65535)}
+        ev["destination"] = {"ip": f"198.51.100.{rng.randrange(10, 60)}", "port": dport}
+        ev["network"] = {"transport": "tcp", "direction": "egress"}
+        docs.append((SYSMON_INDEX, ev))
+    for _ in range(300):  # Sysmon 11
+        host = rng.choice(HOSTS)
+        name, exe, tmpl = rng.choice(FILE_EVENTS)
+        path = tmpl.format(u=USERS[host], n=rng.getrandbits(24))
+        ev = sysmon_base(when(), host, "11", "File created", "file", "creation")
+        ev["process"] = proc_block(host, name, exe, rng)
+        ev["file"] = {"path": path, "name": path.rsplit("\\", 1)[-1]}
+        docs.append((SYSMON_INDEX, ev))
+    for _ in range(120):  # Sysmon 13, benign keys
+        host = rng.choice(HOSTS)
+        name, exe, key, value, data = rng.choice(REG_EVENTS)
+        key = key.format(sid=sids[host])
+        ev = sysmon_base(when(), host, "13", "Registry value set", "registry", "change")
+        ev["process"] = proc_block(host, name, exe, rng)
+        ev["registry"] = {
+            "path": f"{key}\\{value}",
+            "key": key,
+            "value": value,
+            "data": {"strings": [data], "type": "REG_DWORD" if "DWORD" in data else "REG_BINARY"},
+        }
+        docs.append((SYSMON_INDEX, ev))
+    for _ in range(300):  # Sysmon 22
+        host = rng.choice(HOSTS)
+        name, exe = rng.choice(DNS_PROCS)
+        qname = rng.choice(DNS_NAMES)
+        ev = sysmon_base(when(), host, "22", "Dns query", "network", "protocol")
+        ev["process"] = proc_block(host, name, exe, rng)
+        ev["dns"] = {
+            "question": {"name": qname, "type": "A"},
+            "resolved_ip": [f"198.51.100.{rng.randrange(10, 60)}"],
+        }
+        ev["destination"] = {"ip": RESOLVER, "port": 53}
+        docs.append((SYSMON_INDEX, ev))
+    # the Sysmon view of the planted reg.exe Run-key command on ws-11 (same key, value and data)
+    key = f"HKU\\{sids['ws-11']}\\Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+    ev = sysmon_base(
+        runkey_ts + dt.timedelta(seconds=2),
+        "ws-11",
+        "13",
+        "Registry value set",
+        "registry",
+        "change",
+    )
+    ev["process"] = proc_block("ws-11", "reg.exe", "C:\\Windows\\System32\\reg.exe", rng)
+    ev["registry"] = {
+        "path": f"{key}\\OneDriveSync",
+        "key": key,
+        "value": "OneDriveSync",
+        "data": {
+            "strings": ["C:\\Users\\m.kaczmarek\\AppData\\Roaming\\sync.exe"],
+            "type": "REG_SZ",
+        },
+    }
+    docs.append((SYSMON_INDEX, ev))
+    for host in HOSTS:  # Security: successful local logons
+        user = USERS[host]
+        for _ in range(8):
+            ltype = rng.choice(["Interactive", "Unlock", "Unlock"])
+            docs.append(
+                (SECURITY_INDEX, security_event(when(), host, "4624", ltype, user, True, rng))
+            )
+    for _ in range(20):  # service-account logons for the backup agent
+        docs.append(
+            (
+                SECURITY_INDEX,
+                security_event(when(), "srv-02", "4624", "Service", "svc_backup", True, rng),
+            )
+        )
+    for host in HOSTS:  # isolated mistyped passwords: one or two per host, in separate halves
+        halves = [(0.0, 0.5), (0.5, 1.0)][: rng.choice([1, 2])]
+        for lo, hi in halves:
+            ts = noise_start + dt.timedelta(seconds=rng.uniform(lo, hi) * span)
+            docs.append(
+                (
+                    SECURITY_INDEX,
+                    security_event(ts, host, "4625", "Interactive", USERS[host], False, rng),
+                )
+            )
+    return docs
 
 
 def build(seed: int, span_hours: float = 2.0) -> list[tuple[str, dict]]:
@@ -327,6 +584,7 @@ def build(seed: int, span_hours: float = 2.0) -> list[tuple[str, dict]]:
                 ),
             )
         )
+    docs.extend(extra_events(seed, noise_start, span, t3))
     return docs
 
 
@@ -350,7 +608,7 @@ def main() -> None:
             return json.loads(resp.read() or b"{}")
 
     call("PUT", "/_index_template/ogar-lab-host", json.dumps(TEMPLATE).encode())
-    for index in (PROCESS_INDEX, SYSMON_INDEX, NETWORK_INDEX):
+    for index in (PROCESS_INDEX, SYSMON_INDEX, NETWORK_INDEX, SECURITY_INDEX):
         try:
             call("DELETE", f"/{index}", b"")
         except urllib.error.HTTPError:

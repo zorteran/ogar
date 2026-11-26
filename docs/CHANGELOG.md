@@ -3,10 +3,57 @@
 Etapy 1–7 zrealizowano 2026-11-25/26 bez zatrzymywania się na akceptację (decyzja właściciela).
 Model do prób: **Qwen 3.5 27B** na vLLM w sieci właściciela (bez „thinking"); pierwsze próby na
 gemma4:26b (Ollama). Lab: Elastic 9.3.0, Zeek LTS, Suricata 8.0.8, Arkime 5.8.2, OpenSearch 2.19.1.
-Testy: 181 jednostkowych/kontraktowych/architektury + 20 integracyjnych; ruff i mypy --strict czyste.
+Testy: 277 jednostkowych/kontraktowych/architektury + 22 integracyjne; ruff i mypy --strict czyste.
 
 Legenda weryfikacji: **LAB** = sprawdzone na labie z prawdziwym modelem i prawdziwymi usługami;
 **TEST** = tylko testy automatyczne (mock LLM / atrapa API).
+
+## Po Etapie 7 — karty pól i zapytania strukturalne — 2026-11-26
+
+**LAB — golden hunty na Qwen 3.5 27B, 11 × 3, operacja `eval-4`** (nowy punkt odniesienia w
+`evals/baseline.json`): **33 z 33 zaliczonych**.
+
+| Miara (33 misje) | Przed (`eval-3`) | Po (`eval-4`) |
+|---|---|---|
+| Zaliczone | 32 | 33 |
+| Zapytania wysłane do backendu | 598 | 472 |
+| Odrzucone przez walidację | 120 (20,1%) | 26 (5,5%) |
+| Błędne wywołania narzędzi (zanim cokolwiek poszło do backendu) | 28 | 44 |
+| Tokeny łącznie | 6,21 mln | 6,40 mln |
+| Czas łącznie | 3508 s | 3487 s |
+
+Porównanie nie jest czyste: między przebiegami zmieniły się jednocześnie narzędzia workera
+**i** dane labu (patrz niżej), więc różnicy nie da się przypisać jednej zmianie.
+
+- **Przyczyny odrzuceń zmierzone w ledgerze** (325 odrzuceń z trzech przebiegów `eval-3`): 58%
+  to zgadnięte nazwy pól, 14% to zapytania budowane przez nasz własny `find_fields` (pola
+  `flattened`), reszta to dialekt ES|QL. Szczegóły i decyzje: ADR-012.
+- **Karta pól datasetu.** Discovery próbkuje do 200 najnowszych dokumentów każdego datasetu i
+  zapisuje w `DataSource.fields` nazwy pól, które faktycznie niosą wartości (same nazwy, bez
+  treści). Worker dostaje je w prompcie jako `FIELDS WITH DATA`. Elastic, OpenSearch i backend
+  pamięciowy; test kontraktowy przechodzi na obu silnikach (job integracyjny).
+- **`find_events` zamiast `stack_values`.** Filtry strukturalne, ES|QL buduje
+  `analytics/query_builder.py` z typów `field_caps`. Sprawdzone osobno: 23 z 23 wygenerowanych
+  zapytań przyjętych przez Elasticsearch labu. W evalu: 143 wywołania, 13 zatrzymanych przez
+  budowniczego (nieznane pole, zła wartość) bez wiersza w ledgerze.
+- **`find_fields`** odpowiada z karty, bez zapytania; 82 wywołania, zero odrzuceń (wcześniej 45).
+- **Pusty wynik na pustym polu** dostaje dopisek, że nie dowodzi braku zdarzeń.
+- Zostało 26 odrzuceń, wszystkie z ręcznie pisanego `esql_query` (288 wywołań — worker nadal
+  sięga po nie dwa razy częściej niż po `find_events`).
+- Tokeny bez poprawy (+3%): karty wydłużają prompt mniej więcej o tyle, ile oszczędzają
+  powtórki. Dwa scenariusze przekroczyły tolerancję tokenów względem starego punktu odniesienia
+  (`no-visibility-smb-lateral` +79%, `neg-net-ssh-bruteforce` +28%) — mają teraz więcej danych
+  do przejrzenia.
+
+**Dane labu (kierunek 5).**
+- PCAP: ruch przychodzący z 192.0.2.0/24 — 8 klientów HTTP/HTTPS do serwera DMZ, 3 zwykłe
+  sesje SSH jednego administratora, 5 prób na zamknięte porty. Dotychczasowe przepływy bez
+  zmian (ten sam zbiór pakietów). Brute force SSH: 3/3 `refuted` (było 2/3).
+- Hosty: Sysmon 3, 11, 13, 22 oraz logowania Security 4624/4625 (nowy dataset
+  `windows.security`); 1665 zdarzeń zamiast 528. Zdarzenie rejestru odpowiadające podłożonemu
+  `reg.exe` na ws-11.
+- Ograniczenia: zdarzenia hostów nie są zsynchronizowane z przepływami w PCAP-ie; ładunki
+  TLS/SSH to losowe bajty; nadal brak kontrolera domeny i prawdziwego agenta.
 
 ## Po Etapie 7 — wiarygodność werdyktów — 2026-11-26
 

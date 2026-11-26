@@ -213,6 +213,16 @@ async def test_discovery_stores_reporting_hosts_for_endpoint_only(
     assert DatasetInfo(dataset="x").host_names == []
 
 
+async def test_dataset_fields_returns_sampled_fields_case_insensitively(
+    deps: Deps, operation: Operation
+) -> None:
+    got = await deps.hunt.dataset_fields(operation, ["ZEEK.Connection", "no.such", ENDPOINT])
+    assert set(got) == {"ZEEK.Connection", ENDPOINT}
+    assert "destination.port" in got["ZEEK.Connection"]
+    assert "process.name" in got[ENDPOINT] and "process.name" not in got["ZEEK.Connection"]
+    assert await deps.hunt.dataset_fields(operation, []) == {}
+
+
 def test_parse_inventory_txt_and_csv() -> None:
     txt = "# fleet\nWS-01.corp.local\nws-02  # lab\n\nWS-01\n10.0.0.9\n"
     assert inventory_mod.parse_hosts(txt) == ["10.0.0.9", "ws-01", "ws-02"]
@@ -283,10 +293,14 @@ async def test_find_fields_reports_population_and_marks_empty(
 ) -> None:
     _, tool = await _find_fields_tool(deps, operation)
     handler = tool.handler  # type: ignore[attr-defined]
+    # discovery sampled the dataset: the answer comes from its field card, without a query
     out = await handler(FindFieldsArgs(contains="host", dataset=ENDPOINT))
-    assert "4 documents" in out and "host.name" in out and "EMPTY" not in out
+    assert "fields WITH data" in out and "host.name" in out and "EMPTY" not in out
     out = await handler(FindFieldsArgs(contains="community", dataset=ENDPOINT))
-    assert "network.community_id" in out and "EMPTY" in out
+    assert "(none)" in out and "EMPTY" in out and "network.community_id" in out
+    # a dataset discovery never saw: population is counted with a query
+    out = await handler(FindFieldsArgs(contains="host", dataset="never.sampled"))
+    assert "0 documents" in out and "EMPTY" in out
     plain = await handler(FindFieldsArgs(contains="community"))
     assert "network.community_id" in plain and "EMPTY" not in plain
 
@@ -304,7 +318,7 @@ async def test_find_fields_falls_back_when_the_query_is_rejected(
         )
 
     monkeypatch.setattr(ctx, "esql", rejected)
-    out = await tool.handler(FindFieldsArgs(contains="host", dataset=ENDPOINT))  # type: ignore[attr-defined]
+    out = await tool.handler(FindFieldsArgs(contains="host", dataset="never.sampled"))  # type: ignore[attr-defined]
     assert "host.name" in out and "population unknown" in out
 
 

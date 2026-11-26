@@ -394,7 +394,7 @@ async def test_worker_out_of_steps_gets_one_wrapup_turn_to_record_its_finding(
                 "record_observation", text="regular", ledger_id=ledger.group(1), stance="supports"
             )
         return call(
-            "stack_values", dataset="zeek.connection", field="destination.ip"
+            "find_events", dataset="zeek.connection", group_by=["destination.ip"]
         )  # keeps digging
 
     deps.llm = ScriptedLLM(script)
