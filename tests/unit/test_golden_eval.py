@@ -205,7 +205,9 @@ def test_golden_yaml_loads() -> None:
 
 
 def test_eval_cli_options() -> None:
-    result = CliRunner().invoke(app, ["eval", "--help"], env={"COLUMNS": "200"})
+    result = CliRunner().invoke(
+        app, ["eval", "--help"], env={"COLUMNS": "200", "NO_COLOR": "1", "TERM": "dumb"}
+    )
     assert result.exit_code == 0
     for opt in ("--repeat", "--tag", "--baseline", "--save-baseline", "--no-compare"):
         assert opt in result.output
