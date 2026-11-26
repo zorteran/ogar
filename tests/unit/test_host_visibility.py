@@ -55,10 +55,11 @@ async def _hypothesis(
     data_sources: list[str],
     hosts: list[str] | None = None,
     traffic: Traffic | None = None,
+    request: str = "Check hosts ws-01 and ws-99 for X.",
 ) -> tuple[uuid.UUID, str]:
     """A hypothesis with one finished intent and one evidence-backed observation."""
     hunt = deps.hunt
-    mission = await hunt.create_mission(operation, title="t", input_text="x", actor=ANALYST)
+    mission = await hunt.create_mission(operation, title="t", input_text=request, actor=ANALYST)
     hyp_id, _ = await hunt.add_hypothesis(
         mission.id, statement="If X then Y", technique_ids=[], data_sources=data_sources,
         hosts=hosts, traffic=traffic, actor=ANALYST,
@@ -309,3 +310,39 @@ async def test_find_fields_falls_back_when_the_query_is_rejected(
 
 def test_propose_hypothesis_accepts_hosts() -> None:
     assert roles.ProposeHypothesisArgs(statement="s", hosts=["a"]).hosts == ["a"]
+
+
+async def test_hosts_not_named_in_the_request_do_not_narrow_the_question(
+    deps: Deps, operation: Operation
+) -> None:
+    """An agent cannot make an environment-wide question refutable by listing covered hosts."""
+    await _set_inventory(deps, operation, ["ws-01", "ws-15"])
+    mission_id, ref = await _hypothesis(
+        deps,
+        operation,
+        data_sources=[ENDPOINT],
+        hosts=["ws-01"],
+        request="Is there lateral movement between workstations? (not about aws-01x)",
+    )
+    with pytest.raises(HuntError, match=r"not named in the mission request.*ws-15"):
+        await deps.hunt.conclude_hypothesis(mission_id, ref, "refuted", "nothing", ANALYST)
+    assert "host_coverage" in await deps.hunt.conclude_hypothesis(
+        mission_id, ref, "inconclusive", "cannot tell", ANALYST
+    )
+
+
+async def test_any_direction_needs_both_directions_covered(
+    deps: Deps, operation: Operation
+) -> None:
+    await _set_sensor(deps, operation, "north-south")
+    mission_id, ref = await _hypothesis(
+        deps, operation, data_sources=[ZEEK], traffic=Traffic(direction="any")
+    )
+    with pytest.raises(HuntError, match="north-south and east-west"):
+        await deps.hunt.conclude_hypothesis(mission_id, ref, "refuted", "nothing", ANALYST)
+    mission_id, ref = await _hypothesis(
+        deps, operation, data_sources=[ZEEK], traffic=Traffic(direction="north-south")
+    )
+    assert "refuted" in await deps.hunt.conclude_hypothesis(
+        mission_id, ref, "refuted", "nothing", ANALYST
+    )

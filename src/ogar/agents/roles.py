@@ -53,7 +53,7 @@ class ProposeHypothesisArgs(BaseModel):
     )
     hosts: list[str] = Field(
         default_factory=list,
-        description="Only if the hypothesis is about specific hosts; empty = whole environment.",
+        description="Only hosts the request itself names; empty = whole environment.",
     )
 
 

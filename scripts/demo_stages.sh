@@ -36,12 +36,12 @@ prepare() {
   [[ -f lab/pcap/baseline.pcap ]] || python3 lab/gen_sample_pcap.py lab/pcap/baseline.pcap --baseline --seed 3
   docker compose -f docker-compose.lab.yml --profile arkime --profile emulation up -d
   lab/replay_pcap.sh lab/pcap/sample.pcap --arkime
-  python3 lab/seed_host_events.py
+  python3 lab/seed_host_events.py --span-hours 40   # continuous telemetry, or "no hits" proves nothing
   python3 lab/gen_cti_pdf.py
   keys
   step "Operation $OP: scope with allowed actions, discovery, sensors, terrain, baseline"
   ogar operation create --name "$OP" -i 'filebeat-*' -i 'logs-*' \
-    --from "$(python3 -c 'import datetime as d; print((d.datetime.now(d.UTC)-d.timedelta(days=1)).isoformat())')" \
+    --from "$(python3 -c 'import datetime as d; print((d.datetime.now(d.UTC)-d.timedelta(hours=40)).isoformat())')" \
     --to "$(python3 -c 'import datetime as d; print((d.datetime.now(d.UTC)+d.timedelta(days=3)).isoformat())')" \
     --allow-action arkime.tag_sessions --allow-action repo.commit --allow-action kibana.rule_create --allow-action emulation.run
   ogar discover -o "$OP" >/dev/null

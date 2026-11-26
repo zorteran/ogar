@@ -66,3 +66,24 @@ przy odrzuceniu zapytania wraca do listy pól z adnotacją „population unknown
   widoczności.
 - Limit 2000 hostów na źródło; powyżej tego sprawdzenie całościowe jest niemożliwe.
 - Inwentarz jest wprowadzany ręcznie; OGAR nie integruje się z CMDB.
+
+## Uzupełnienie po ewaluacji na labie (2026-11-26)
+
+Drugi pełny przebieg golden huntów na Qwen 3.5 27B pokazał dwa obejścia reguły — w obu model
+zakończył hipotezę werdyktem `refuted`, choć widoczności nie było:
+
+1. **Kierunek `any` wystarczał przy sondzie jednokierunkowej.** Hipoteza o Kerberoastingu
+   (ruch do kontrolera domeny, czyli east-west) dostała `traffic.direction = any`, a sonda
+   north-south „widziała" taki ruch. Teraz `any` znaczy „zachowanie może wystąpić w dowolnym
+   kierunku", więc sondy przypięte do źródeł hipotezy muszą razem pokrywać **oba** kierunki
+   (`sensors_see`).
+2. **Zawężenie do hostów, które akurat raportują.** Przy pytaniu o całe środowisko (ruch boczny
+   SMB) model wpisał w `hosts` tylko hosty z agentem i odrzucił hipotezę. Teraz lista `hosts`
+   zawęża pytanie wyłącznie wtedy, gdy każdy z tych hostów jest wymieniony w treści zlecenia
+   misji (`mission.input_text`, dopasowanie całego słowa); w przeciwnym razie hipoteza jest
+   oceniana jak dotycząca całego środowiska (inwentarz).
+
+Konsekwencja: hipoteza dopisana przez plannera dla hosta znalezionego w danych (a nie w zleceniu)
+może skończyć się `supported` albo `inconclusive`, ale `refuted` tylko przy pełnym pokryciu
+inwentarza. To celowo zachowawcze.
+

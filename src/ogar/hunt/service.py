@@ -14,6 +14,7 @@ Agents refer to nodes and ledger rows by the first 8 hex characters of their id.
 
 from __future__ import annotations
 
+import re
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -77,13 +78,33 @@ def short(node_id: uuid.UUID | str) -> str:
     return str(node_id).replace("-", "")[:8]
 
 
+_DIRECTIONS = frozenset({"north-south", "east-west"})
+
+
+def directions_seen(sensor: Sensor, traffic: Traffic) -> frozenset[str]:
+    """Traffic directions this sensor is known to see for this kind of traffic.
+
+    Visibility is a model: ``unknown`` never counts as seeing.
+    """
+    if traffic.needs_decryption and sensor.tls_visibility != "decrypted":
+        return frozenset()
+    if sensor.direction == "both":
+        return _DIRECTIONS
+    return frozenset({sensor.direction}) & _DIRECTIONS
+
+
+def sensors_see(sensors: list[Sensor], traffic: Traffic) -> bool:
+    """Do these sensors together cover the traffic? Direction ``any`` means the behaviour may
+    occur in either direction, so both must be covered - not that any one direction will do."""
+    needed = _DIRECTIONS if traffic.direction == "any" else frozenset({traffic.direction})
+    seen: frozenset[str] = frozenset()
+    for sensor in sensors:
+        seen |= directions_seen(sensor, traffic)
+    return needed <= seen
+
+
 def sensor_sees(sensor: Sensor, traffic: Traffic) -> bool:
-    """Visibility is a model: ``unknown`` never counts as seeing."""
-    if sensor.direction == "unknown":
-        return False
-    if traffic.direction != "any" and sensor.direction not in (traffic.direction, "both"):
-        return False
-    return not (traffic.needs_decryption and sensor.tls_visibility != "decrypted")
+    return sensors_see([sensor], traffic)
 
 
 @dataclass
@@ -421,7 +442,9 @@ class HuntService:
             problems += await self._network_problem(session, op_scope, hyp, network)
         endpoint = [n.props for n in sources.values() if n.props.get("family") == "endpoint"]
         if endpoint:
-            problems += await self._endpoint_problem(session, op_scope, hyp, endpoint)
+            problems += await self._endpoint_problem(
+                session, op_scope, hyp, endpoint, mission.input_text or ""
+            )
         if not problems:
             return None
         return VisibilityProblem(
@@ -447,9 +470,11 @@ class HuntService:
             for src, dst, kind in await store.edges_of(session, network)
             if kind == "observed_on" and src in network and dst in sensors
         ]
-        if any(sensor_sees(s, traffic) for s in linked):
+        if sensors_see(linked, traffic):
             return []
-        wanted = traffic.direction + (" decrypted" if traffic.needs_decryption else "")
+        wanted = (
+            "north-south and east-west" if traffic.direction == "any" else traffic.direction
+        ) + (" decrypted" if traffic.needs_decryption else "")
         return [
             VisibilityProblem(
                 f"no sensor is known to see the traffic it is about ({wanted}); "
@@ -468,6 +493,7 @@ class HuntService:
         op_scope: str,
         hyp: Hypothesis,
         endpoint: list[dict[str, Any]],
+        request: str,
     ) -> list[VisibilityProblem]:
         reporting: set[str] = set()
         incomplete = False
@@ -475,7 +501,19 @@ class HuntService:
             names = props.get("reporting_hosts", [])
             reporting.update(names)
             incomplete |= int(props.get("reporting_host_count", 0)) > len(names)
-        if hyp.hosts:
+        # A host scope only narrows the question if the mission request itself named those
+        # hosts; otherwise an agent could make an environment-wide question refutable by
+        # listing just the hosts that happen to report.
+        text = request.lower()
+        scoped = bool(hyp.hosts) and all(
+            re.search(rf"(?<![\w-]){re.escape(h)}(?![\w-])", text) for h in hyp.hosts
+        )
+        prefix = (
+            "its hosts were not named in the mission request, so it is judged environment-wide; "
+            if hyp.hosts and not scoped
+            else ""
+        )
+        if scoped:
             missing = sorted(set(hyp.hosts) - reporting)
             if not missing:
                 return []
@@ -492,7 +530,8 @@ class HuntService:
         if inv_node is None:
             return [
                 VisibilityProblem(
-                    "host inventory is unknown, so it is not known which hosts lack endpoint "
+                    prefix
+                    + "host inventory is unknown, so it is not known which hosts lack endpoint "
                     "telemetry (import one with `ogar inventory import`)",
                     "host_coverage",
                 )
@@ -500,7 +539,7 @@ class HuntService:
         if incomplete:
             return [
                 VisibilityProblem(
-                    "too many hosts to verify coverage (reporting host list is truncated)",
+                    prefix + "too many hosts to verify coverage (reporting host list is truncated)",
                     "host_coverage",
                 )
             ]
@@ -510,7 +549,7 @@ class HuntService:
             return []
         return [
             VisibilityProblem(
-                f"{len(missing)} of {len(inventory)} inventoried hosts send no endpoint "
+                prefix + f"{len(missing)} of {len(inventory)} inventoried hosts send no endpoint "
                 f"telemetry: {_names(missing)}",
                 "host_coverage",
                 tuple(missing),
