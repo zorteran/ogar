@@ -12,7 +12,7 @@
 body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--bg); color: var(--ink); }
 header { display: flex; align-items: center; gap: 16px; padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--line); }
 .brand { font-weight: 700; letter-spacing: .04em; display: flex; align-items: center; }
-.brand .logo { height: 34px; margin-right: 8px; display: block; background: #05111f; border-radius: 7px; padding: 2px; }
+.brand .logo { height: 34px; margin-right: 8px; display: block; }
 .brand span { font-weight: 400; color: var(--muted); margin-left: 8px; letter-spacing: 0; }
 .spacer { flex: 1; }
 .muted { color: var(--muted); }

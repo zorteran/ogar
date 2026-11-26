@@ -1,4 +1,9 @@
-<p align="center"><img src="docs/assets/logo.svg" alt="OGAR" width="420"></p>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo.svg" width="420">
+    <img src="docs/assets/logo-light.svg" alt="OGAR" width="300">
+  </picture>
+</p>
 
 # OGAR
 
