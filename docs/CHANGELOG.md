@@ -8,9 +8,35 @@ Testy: 181 jednostkowych/kontraktowych/architektury + 20 integracyjnych; ruff i 
 Legenda weryfikacji: **LAB** = sprawdzone na labie z prawdziwym modelem i prawdziwymi usługami;
 **TEST** = tylko testy automatyczne (mock LLM / atrapa API).
 
-## Po Etapie 7 — wiarygodność werdyktów (**TEST**)
+## Po Etapie 7 — wiarygodność werdyktów — 2026-11-26
 
-Weryfikacja na labie zostanie wykonana osobno; na razie wyłącznie testy automatyczne.
+**LAB — golden hunty na Qwen 3.5 27B, 11 scenariuszy × 3 powtórzenia** (trzeci przebieg, po
+poprawkach; punkt odniesienia w `evals/baseline.json`): **32 z 33 zaliczonych**.
+
+| Grupa | Wynik |
+|---|---|
+| 6 pozytywnych (beaconing, DNS, PowerShell, LSASS, klucz Run, czyszczenie dzienników) | 18/18, recall 1.0 |
+| Brak widoczności / telemetrii (SMB east-west, schtasks w całym środowisku, Kerberoasting) | 9/9 `inconclusive` + luka, zero `refuted` |
+| Negatywne z oczekiwanym `refuted` (schtasks na ws-01, brute force SSH) | 5/6 |
+
+Misja trwa średnio 59–187 s i zużywa 100–321 tys. tokenów; walidacja odrzuca 20% zapytań
+(120 z 598).
+
+Co wyszło w praniu:
+- **Dwa obejścia reguły widoczności znalezione przez eval** (drugi przebieg: 19/22) i zamknięte
+  w kodzie — kierunek `any` przy sondzie jednokierunkowej oraz zawężenie hipotezy do hostów,
+  które akurat raportują (opis w ADR-011, „Uzupełnienie").
+- Jedyny niezaliczony przebieg: brute force SSH skończył się `inconclusive`, bo w PCAP-ie labu
+  nie ma ani jednego połączenia przychodzącego, więc model uznał, że sonda może nie widzieć ruchu
+  do wewnątrz. To wada danych labu, nie modelu.
+- Dane hostów obejmowały 2 godziny z 4-dniowego okna i model słusznie odmawiał `refuted`;
+  `lab/seed_host_events.py --span-hours 40` rozkłada szum tła na całe okno.
+- **Podpowiedzi naprawcze nie dały mierzalnego efektu**: odsetek odrzuconych zapytań 21% przed
+  i 20–21% po. Zostają w kodzie, ale koszt odrzuceń trzeba obniżyć inaczej (szablony zapytań).
+- CI na GitHub Actions: ruff, mypy, testy; job integracyjny (Postgres, Elasticsearch,
+  OpenSearch) przechodzi — w tym agregacje hostów z discovery na obu silnikach.
+
+Legenda przy punktach poniżej bez zmian; „**TEST**" oznacza tu brak osobnej próby poza evalem.
 
 - **Podpowiedzi naprawcze dla odrzuconych zapytań (**TEST**).** Nowy `guard/hints.py` (`repair_hint`): tabela regex → jedna krótka wskazówka po angielsku (nieznana funkcja ES|QL → poprawny idiom, agregat poza `STATS`, konflikt typów, nieznana kolumna, grupowanie, dataset użyty jako indeks, rzutowanie typów, `LIKE`, błędy parsera). Wskazówka trafia do agenta jako linia `HINT:` (`QueryOutcome.hint` → `render_outcome`, `rows()` w narzędziach workera, inżynier detekcji, MCP); `reject_reason` w ledgerze i audyt bez zmian, decyzje guarda nietknięte. Punkt odniesienia z laba: 154 z 701 zapytań odrzuconych przez walidację przed tą zmianą; efekt do zmierzenia na labie. Testy: `tests/unit/test_guard_hints.py`.
 - **Widoczność hostów (ADR-011).** `refuted` wymaga widoczności każdej modelowanej rodziny
