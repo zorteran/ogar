@@ -7,6 +7,19 @@ import { $, clear, h, icon } from "./dom.js";
 import { lang, setLang, t, tk } from "./i18n.js";
 import * as router from "./router.js";
 import * as ui from "./ui.js";
+import * as operationsView from "./views/operations.js";
+import * as dashboardView from "./views/dashboard.js";
+import * as missionsView from "./views/missions.js";
+import * as missionView from "./views/mission.js";
+import * as ledgerView from "./views/ledger.js";
+import * as actionsView from "./views/actions.js";
+import * as detectionsView from "./views/detections.js";
+import * as coverageView from "./views/coverage.js";
+import * as environmentView from "./views/environment.js";
+import * as knowledgeView from "./views/knowledge.js";
+import * as intelView from "./views/intel.js";
+import * as reportsView from "./views/reports.js";
+import * as qualityView from "./views/quality.js";
 
 const ROLES = ["viewer", "analyst", "lead", "admin"];
 
@@ -25,20 +38,22 @@ const SCREENS = [
   { id: "quality", icon: "quality", key: "q" },
 ];
 
+// Every screen is loaded up front: once the page is open, losing the server must not take
+// navigation with it (the offline banner covers data, the modules are already here).
 const VIEWS = {
-  operations: () => import("./views/operations.js"),
-  dashboard: () => import("./views/dashboard.js"),
-  missions: () => import("./views/missions.js"),
-  mission: () => import("./views/mission.js"),
-  ledger: () => import("./views/ledger.js"),
-  actions: () => import("./views/actions.js"),
-  detections: () => import("./views/detections.js"),
-  coverage: () => import("./views/coverage.js"),
-  environment: () => import("./views/environment.js"),
-  knowledge: () => import("./views/knowledge.js"),
-  intel: () => import("./views/intel.js"),
-  reports: () => import("./views/reports.js"),
-  quality: () => import("./views/quality.js"),
+  operations: operationsView,
+  dashboard: dashboardView,
+  missions: missionsView,
+  mission: missionView,
+  ledger: ledgerView,
+  actions: actionsView,
+  detections: detectionsView,
+  coverage: coverageView,
+  environment: environmentView,
+  knowledge: knowledgeView,
+  intel: intelView,
+  reports: reportsView,
+  quality: qualityView,
 };
 
 const app = {
@@ -167,7 +182,7 @@ function paintLive() {
   node.title = live ? t("live.on_title") : t("live.off_title");
 }
 
-async function render() {
+function render() {
   const token = ++app.token;
   const route = resolve();
   const pathKey = route.path.join("/");
@@ -195,9 +210,7 @@ async function render() {
     } else if (route.screen !== "operations" && !route.op) {
       node = ui.empty(t("state.no_operation", { name: route.opName }), t("state.no_operation_detail"), { icon: "warning", action: ui.linkButton(t("nav.operations"), "#/") });
     } else {
-      const module = await VIEWS[route.screen]();
-      if (token !== app.token) return;
-      node = module.view(ctx);
+      node = VIEWS[route.screen].view(ctx);
     }
   } catch (error) {
     console.error(error);

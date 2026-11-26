@@ -78,9 +78,9 @@ pasek górny 44 px, szyna 200 px (56 px zwinięta). Promień 4 px (kontrolki) i 
 |---|---|---|
 | `--bg` | `#05111f` | `#f3f5f8` |
 | `--surface-1` / `-2` / `-3` | `#0a1a2c` / `#10243a` / `#17304b` | `#ffffff` / `#eef2f6` / `#e2e8ef` |
-| `--border` / `--border-strong` | `#1f3a57` / `#2f5278` | `#d0d8e2` / `#aab6c4` |
-| `--text` / `--text-2` / `--text-3` | `#e6edf5` / `#a9b8c8` / `#8496aa` | `#0b1b2b` / `#3f5165` / `#586a7e` |
-| `--accent` (marka) | `#42f175` | `#0e9f4c` (wypełnienia), tekst `#0a6e35` |
+| `--border` / `--border-strong` | `#1f3a57` / `#55799f` | `#d0d8e2` / `#72839a` |
+| `--text` / `--text-2` / `--text-3` | `#e6edf5` / `#a9b8c8` / `#8fa1b4` | `#0b1b2b` / `#3f5165` / `#586a7e` |
+| `--accent` (marka) | `#42f175` | `#0e9f4c`; tekst `#0a6e35`, wypełnienie przycisku `#0b7a3b` |
 | `--link` | `#7cc4ff` | `#0b5cad` |
 
 **Kolory semantyczne.** Kolor odpowiada na pytanie „co wymaga uwagi", nie „co się udało".
@@ -88,17 +88,17 @@ Każdy stan ma kolor **i** ikonę **i** etykietę tekstową.
 
 | Znaczenie | Wartości | Ciemny | Jasny | Ikona |
 |---|---|---|---|---|
-| Werdykt | potwierdzona | `#ff7a7a` | `#ad1f26` | ◆ |
-| | odrzucona | `#5ad19a` | `#1b7f4d` | ○ |
-| | nierozstrzygnięta | `#f5b942` | `#8a5a00` | ◐ |
-| | w toku / otwarta | `#6fb3ff` / `--text-3` | `#1d5fbf` / `--text-3` | ◌ |
-| Waga ustalenia | krytyczna · wysoka · średnia · niska · info | `#ff4d6d` · `#ff8a4c` · `#f5b942` · `#6fb3ff` · szary | `#b3123a` · `#b4480a` · `#8a5a00` · `#1d5fbf` · szary | słupki 4…0 |
-| Luka (każdy rodzaj) | sonda · hosty · źródło danych · pole · retencja · inne | `#b794f6` | `#6b3fc4` | przekreślone oko + ikona rodzaju |
-| Status zapytania | ok | `#5ad19a` | `#1b7f4d` | ✓ |
-| | odrzucone (zakres, polityka, walidacja, budżet) | `#f5b942` | `#8a5a00` | ⊘ |
-| | błąd | `#ff7a7a` | `#c0262d` | ✕ |
-| | niepełne klastry | `#b794f6` | `#6b3fc4` | przekreślone oko |
-| Akcja | oczekuje · zatwierdzona · wykonana · odrzucona · błąd | bursztyn · niebieski · zielony · szary · czerwony | jw. | zegar · ✓ · ✓✓ · ⊘ · ✕ |
+| Werdykt | potwierdzona | `#ff7a7a` | `#ad1f26` | romb |
+| | odrzucona | `#5ad19a` | `#156c3d` | okrąg |
+| | nierozstrzygnięta | `#f5b942` | `#7a5000` | okrąg z połową |
+| | w toku / otwarta | `#6fb3ff` / szary | `#1a55ab` / szary | okrąg z kropkami |
+| Waga ustalenia | krytyczna · wysoka · średnia · niska · info | `#ff6482` · `#ff8a4c` · `#f5b942` · `#6fb3ff` · `#8fa1b4` | `#b3123a` · `#a03d06` · `#7a5000` · `#1a55ab` · `#586a7e` | słupki 4…0 |
+| Luka (każdy rodzaj) | sonda · hosty · źródło danych · pole · retencja · inne | `#b794f6` | `#6b3fc4` | ikona rodzaju luki |
+| Status zapytania | ok | zielony | zielony | ptaszek |
+| | odrzucone (zakres, polityka, walidacja, budżet) | bursztyn | bursztyn | znak zakazu |
+| | błąd | czerwony | czerwony | krzyżyk |
+| | niepełne klastry | fiolet | fiolet | przekreślone oko |
+| Akcja | oczekuje · zatwierdzona · wykonana · odrzucona · błąd | bursztyn · niebieski · zielony · szary · czerwony | jw. | zegar · ptaszek · dwa ptaszki · zakaz · krzyżyk |
 
 Fiolet jest zarezerwowany dla **braku widoczności** (luki, niepełne klastry, atrybut sondy
 `unknown`) — w całym UI oznacza to samo: „tego nie widzieliśmy", nie „tego nie było".
@@ -170,7 +170,78 @@ adres z danymi logowania nigdy nie jest pokazywany (odcina go API).
 
 ## 7. Weryfikacja
 
-Sekcja uzupełniana po zbudowaniu — patrz niżej „Zrzuty ekranu" i „Co sprawdzono".
+### Zrzuty ekranu
+
+Dane: lab (operacje `demo-e2e`, `lab-dco`, `eval-4`, `verify-ccs`), okno 1600 × 1000, PL.
+Każdy ekran ma wersję ciemną i jasną: `docs/assets/ui/<ekran>-dark.png` i `-light.png`.
+
+| Ekran | Ciemny | Jasny |
+|---|---|---|
+| Operacje | [operations-dark](assets/ui/operations-dark.png) | [operations-light](assets/ui/operations-light.png) |
+| Pulpit operacji | [dashboard-dark](assets/ui/dashboard-dark.png) | [dashboard-light](assets/ui/dashboard-light.png) |
+| Misje | [missions-dark](assets/ui/missions-dark.png) | [missions-light](assets/ui/missions-light.png) |
+| Misja — Hunt | [mission-hunt-dark](assets/ui/mission-hunt-dark.png) | [mission-hunt-light](assets/ui/mission-hunt-light.png) |
+| Misja — obserwacja, zapytanie, dowód, link do Kibany | [mission-evidence-dark](assets/ui/mission-evidence-dark.png) | [mission-evidence-light](assets/ui/mission-evidence-light.png) |
+| Misja — Graf | [mission-graph-full-dark](assets/ui/mission-graph-full-dark.png) | [mission-graph-full-light](assets/ui/mission-graph-full-light.png) |
+| Misja — Graf, zaznaczone ustalenie i jego ścieżka | [mission-graph-dark](assets/ui/mission-graph-dark.png) | [mission-graph-light](assets/ui/mission-graph-light.png) |
+| Misja — Ledger (odrzucone z powodami) | [mission-ledger-dark](assets/ui/mission-ledger-dark.png) | [mission-ledger-light](assets/ui/mission-ledger-light.png) |
+| Misja — Ślad agentów | [mission-trace-dark](assets/ui/mission-trace-dark.png) | [mission-trace-light](assets/ui/mission-trace-light.png) |
+| Misja — Raport | [mission-report-dark](assets/ui/mission-report-dark.png) | [mission-report-light](assets/ui/mission-report-light.png) |
+| Misja — Czat | [mission-chat-dark](assets/ui/mission-chat-dark.png) | [mission-chat-light](assets/ui/mission-chat-light.png) |
+| Ledger (niepełne klastry) | [ledger-dark](assets/ui/ledger-dark.png) | [ledger-light](assets/ui/ledger-light.png) |
+| Akcje (oczekująca, pełne parametry) | [actions-dark](assets/ui/actions-dark.png) | [actions-light](assets/ui/actions-light.png) |
+| Detekcje | [detections-dark](assets/ui/detections-dark.png) | [detections-light](assets/ui/detections-light.png) |
+| Pokrycie ATT&CK | [coverage-dark](assets/ui/coverage-dark.png) | [coverage-light](assets/ui/coverage-light.png) |
+| Środowisko (zdalny klaster, sondy) | [environment-dark](assets/ui/environment-dark.png) | [environment-light](assets/ui/environment-light.png) |
+| Środowisko (pokrycie hostów) | [environment-hosts-dark](assets/ui/environment-hosts-dark.png) | [environment-hosts-light](assets/ui/environment-hosts-light.png) |
+| Wiedza | [knowledge-dark](assets/ui/knowledge-dark.png) | [knowledge-light](assets/ui/knowledge-light.png) |
+| Wywiad | [intel-dark](assets/ui/intel-dark.png) | [intel-light](assets/ui/intel-light.png) |
+| Raporty | [reports-dark](assets/ui/reports-dark.png) | [reports-light](assets/ui/reports-light.png) |
+| Jakość | [quality-dark](assets/ui/quality-dark.png) | [quality-light](assets/ui/quality-light.png) |
+
+Stany i układy: [pusta lista misji](assets/ui/empty-missions-dark.png),
+[API niedostępne](assets/ui/api-offline-dark.jpg), [okno 1280 px z szufladą](assets/ui/narrow-1280-dark.png),
+[tablet 820 px](assets/ui/tablet-820-dark.png), [pulpit po angielsku](assets/ui/dashboard-en-dark.png).
+
+![Misja: od werdyktu do dowodu](assets/ui/mission-evidence-dark.png)
+
+### Co sprawdzono (lab, tylko odczyt)
+
+- **Każdy ekran w obu motywach** na danych labu; obchód 32 adresów (w tym nieistniejąca
+  operacja, ekran i misja) bez błędu w konsoli i bez panelu błędu.
+- **Żądania sieciowe:** wyłącznie do własnego hosta (lista zasobów przeglądarki: 0 obcych);
+  `tests/unit/test_web_static.py` pilnuje, żeby w źródłach UI nie było żadnego obcego adresu.
+- **Klawiatura, zadanie 1 i 2** (triage i droga do dowodu): `g m` → `j` → `Enter` (misja) →
+  `j`… → `Enter` (szuflada obserwacji: zapytanie, okno czasu, podgląd dowodu, „Otwórz w
+  Kibanie") → `j` (szuflada pokazuje kolejny węzeł) → `Esc` (fokus zostaje na węźle).
+- **Klawiatura, zadanie 3** (akcja): `g a` → `j` → `Enter` (szuflada akcji oczekującej z pełnymi
+  parametrami) → `→` (fokus do szuflady) → `Tab` do „Zatwierdź i wykonaj" → `Enter` otwiera
+  potwierdzenie z fokusem na „Anuluj" → `Enter` anuluje. Żądanie decyzji nie zostało wysłane.
+- **Paleta i filtry:** `Ctrl+K` → „wiedza" → `Enter`; `/` ustawia fokus na filtrze; okno
+  „Dodaj fakt" otwiera się z fokusem w pierwszym polu i zamyka `Esc`.
+- **Stany:** operacja bez misji (`verify-esql-probe`) na każdym ekranie pokazuje, dlaczego jest
+  pusto i co to zmienia; po zatrzymaniu serwera pojawia się baner, filtry z cache'u zostają,
+  panel danych ma „Ponów"; po starcie serwera ekran wraca sam.
+- **Na żywo:** misja w stanie `open` (`eval-4`) — strumień SSE podłączony, wskaźnik „na żywo",
+  zdarzenie na osi, jedno odświeżenie po serii zdarzeń (bez pętli żądań).
+- **Wąskie okna:** 1280 px z otwartą szufladą (drzewo huntu w jednej kolumnie, kolumny
+  drugorzędne tabel schowane) i 820 px (szyna zwinięta do ikon, szuflada jako nakładka).
+- **Kontrast:** policzony dla tokenów w obu motywach: tekst i kolory semantyczne na każdej
+  powierzchni oraz na własnym „miękkim" tle ≥ 4,5:1; obramowania kontrolek ≥ 3:1.
+
+### Czego nie sprawdzono na labie
+
+- **Zapisów z UI** — decyzji o akcji, dodania i odwołania faktu, notatki, tropu, nowej misji,
+  czatu (reguła zlecenia: nic nie zapisywać w labie). Endpointy są pokryte testami API; kod UI
+  tych ścieżek przeszedł tylko przegląd i próbę do okna potwierdzenia.
+- **Generowania SITREP / raportu końcowego / AAR** z UI (woła model) — endpoint ma test na
+  `ScriptedLLM`.
+- **Misji faktycznie biegnącej** z napływem nowych węzłów — w labie nie było takiej misji;
+  sprawdzony jest strumień i odświeżanie na misji `open` bez nowych zdarzeń.
+- **Trybu `api.auth: token`** w przeglądarce (lab działa z `auth: none`); okno tokenu i role
+  w testach API, w UI bez próby na żywo.
+- **Czytnika ekranu** — semantyka i fokus są zaimplementowane, ale nie było przejścia z
+  VoiceOver/NVDA.
 
 ## 8. Decyzje do potwierdzenia
 

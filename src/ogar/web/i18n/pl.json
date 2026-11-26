@@ -917,7 +917,7 @@
   "quality.sched.on": "włączony",
   "quality.sched.window": "Okno",
   "quality.sched_cli": "Harmonogramy są zarządzane z CLI (ogar schedule add, ogar schedule run-due); ten ekran tylko je pokazuje.",
-  "quality.sched_empty": "Ta operacja nie ma hunta cyklicznego",
+  "quality.sched_empty": "Ta operacja nie ma huntu cyklicznego",
   "quality.sched_empty_detail": "Hunt cykliczny powtarza misję co N godzin i porównuje wynik z poprzednim. Dodaj go z CLI; zaległe uruchamia ogar schedule run-due.",
   "quality.schedules": "Hunty cykliczne",
   "quality.scores_of": "Przebiegi huntu w",

@@ -9,8 +9,8 @@ import { t, tk } from "./i18n.js";
 import { nodeIcon, nodeText } from "./parts.js";
 import * as ui from "./ui.js";
 
-const W = 248;
-const H = 58;
+const W = 272;
+const H = 62;
 const GAP_X = 84;
 const GAP_Y = 12;
 const PAD = 24;
@@ -161,7 +161,7 @@ export function huntGraph(snapshot, options = {}) {
   const fit = () => {
     const box = viewport.getBoundingClientRect();
     if (!box.width) return;
-    state.k = Math.max(0.62, Math.min(1, box.width / width)); // never shrink text below legibility; pan instead
+    state.k = Math.max(0.8, Math.min(1, box.width / width)); // never shrink text below legibility; pan instead
     state.x = Math.max(0, (box.width - width * state.k) / 2);
     state.y = 0;
     apply();
@@ -215,7 +215,17 @@ export function huntGraph(snapshot, options = {}) {
     if (r.right > box.right) state.x -= r.right - box.right + 16;
     apply();
   });
-  requestAnimationFrame(() => { if (!state.fitted) { state.fitted = true; fit(); } else apply(); });
+  // bring the selected node into view (the drawer has just taken part of the width)
+  const reveal = () => {
+    const q = selected ? pos.get(selected.id) : null;
+    const box = viewport.getBoundingClientRect();
+    if (!q || !box.width) return;
+    const left = q.x * state.k + state.x, top = q.y * state.k + state.y;
+    if (left < 16 || left + W * state.k > box.width - 16) state.x = box.width / 2 - (q.x + W / 2) * state.k;
+    if (top < 16 || top + H * state.k > box.height - 16) state.y = box.height / 2 - (q.y + H / 2) * state.k;
+    apply();
+  };
+  requestAnimationFrame(() => { if (!state.fitted) { state.fitted = true; fit(); } else apply(); reveal(); });
 
   const legend = h("div", { class: "row wrapping graph-legend" },
     ["hypothesis", "intent", "observation", "finding", "gap", "lead"].map((kind) => h("span", { class: `row gleg gnode-${kind}` }, icon(nodeIcon(kind)), tk("kind", kind))),
