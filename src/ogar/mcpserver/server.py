@@ -136,7 +136,9 @@ async def tool_run_query(deps: Deps, operation: str, esql: str) -> str:
 
 
 def build_server(settings: Settings) -> MCPServer:
-    server = MCPServer("ogar", instructions="OGAR threat hunting: read-only, scope-enforced.")
+    server = MCPServer(
+        "ogar", instructions="OGAR threat hunting: read-only, scope-enforced.", log_level="WARNING"
+    )
 
     @server.tool()
     async def list_operations() -> list[dict[str, Any]]:

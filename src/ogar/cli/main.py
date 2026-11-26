@@ -579,6 +579,10 @@ def detection_create(
     operation: OperationOpt,
     mission: MissionOpt,
     finding: Annotated[str, typer.Option("--finding", help="Finding id (8 hex)")],
+    kind: Annotated[str, typer.Option("--kind", help="auto | elastic | suricata")] = "auto",
+    hint: Annotated[
+        str | None, typer.Option("--hint", help="Analyst guidance for the rule")
+    ] = None,
     config: ConfigOpt = None,
 ) -> None:
     """Run the detection engineer on one finding: rule + validation + backtest + triage guide."""
@@ -589,7 +593,9 @@ def detection_create(
             async with deps.sessions() as session:
                 op = await operations.get_operation(session, operation)
             try:
-                node_id, built = await engineer_detection(deps, op, uuid.UUID(mission), finding)
+                node_id, built = await engineer_detection(
+                    deps, op, uuid.UUID(mission), finding, kind=kind, hint=hint
+                )
             except DetectionError as exc:
                 raise _fail(str(exc)) from exc
             typer.echo(f"detection candidate {node_id.hex[:8]} ({built.kind}): {built.slug}")

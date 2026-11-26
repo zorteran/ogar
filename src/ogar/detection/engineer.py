@@ -72,6 +72,8 @@ async def engineer_detection(
     finding_ref: str,
     *,
     runner: SuricataRunner | None = None,
+    kind: str = "auto",
+    hint: str | None = None,
 ) -> tuple[uuid.UUID, Built]:
     """Run the detection engineer on one finding; store the candidate and return it."""
     cfg = deps.settings.detection
@@ -269,6 +271,7 @@ async def engineer_detection(
             ],
             f"PCAP evidence available: {'yes' if pcap_refs else 'no'}",
             f"QUERY TEMPLATE: {template}",
+            *([f"ANALYST HINT: {hint}"] if hint else []),
             (await deps.hunt.env_overview(operation)).render(),
         ]
     )
@@ -278,28 +281,29 @@ async def engineer_detection(
         )
         + deps.language_directive()
     )
+    all_tools = [
+        Tool(
+            "propose_elastic_rule",
+            "Propose an Elastic detection rule.",
+            ElasticRuleSpec,
+            propose_elastic,
+            terminal=True,
+        ),
+        Tool(
+            "propose_suricata_rule",
+            "Propose a Suricata signature.",
+            SuricataRuleSpec,
+            propose_suricata,
+            terminal=True,
+        ),
+    ]
     result = await run_agent(
         deps.llm,
         model=deps.settings.llm.model_for("detection_engineer"),
         llm_params=deps.settings.llm.params_for("detection_engineer"),
         system=system,
         user=user,
-        tools=[
-            Tool(
-                "propose_elastic_rule",
-                "Propose an Elastic detection rule.",
-                ElasticRuleSpec,
-                propose_elastic,
-                terminal=True,
-            ),
-            Tool(
-                "propose_suricata_rule",
-                "Propose a Suricata signature.",
-                SuricataRuleSpec,
-                propose_suricata,
-                terminal=True,
-            ),
-        ],
+        tools=[t for t in all_tools if kind == "auto" or kind in t.name],
         max_steps=8,
         context_budget=deps.settings.llm.context_budget,
         recorder=deps.recorder(

@@ -8,6 +8,7 @@ from typing import Any
 from ogar.actuator import detections as actions
 from ogar.agents.deps import Deps
 from ogar.db.models import ActionRequestRow, GraphNodeRow
+from ogar.detection.artifacts import slugify
 from ogar.domain.models import Actor, Operation
 from ogar.hunt.service import short
 
@@ -76,12 +77,11 @@ async def request_publication(
     params: dict[str, Any] = {
         "candidate": str(candidate.id),
         "files": files,
-        "branch": f"ogar/{short(candidate.id)}-{p['title'].lower()[:40]}".replace(" ", "-"),
+        "branch": f"ogar/{short(candidate.id)}-{slugify(p['title'])[:40]}",
         "title": f"feat(detection): {p['title']}",
         "description": describe(candidate, mission_id),
         "labels": [labels_cfg["build"]],
     }
-    params["branch"] = "".join(c if c.isalnum() or c in "/-._" else "-" for c in params["branch"])
     kind = actions.GITLAB_MR if deps.settings.detection.gitlab.url else actions.REPO_COMMIT
     rows = [
         await deps.actuator.request(

@@ -5,6 +5,7 @@ Kibana rule payload and the triage guide. The LLM supplies intent; the program w
 from __future__ import annotations
 
 import re
+import unicodedata
 import uuid
 from datetime import UTC, datetime
 from typing import Any
@@ -22,7 +23,10 @@ ATTACK_URL = "https://attack.mitre.org"
 
 
 def slugify(name: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")[:60] or "rule"
+    """ASCII file-name slug; diacritics are transliterated (ł -> l, ą -> a ...), not dropped."""
+    text = name.lower().replace("ł", "l")
+    text = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode()
+    return re.sub(r"[^a-z0-9]+", "_", text).strip("_")[:60] or "rule"
 
 
 def threat_block(

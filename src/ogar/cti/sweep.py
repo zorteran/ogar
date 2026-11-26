@@ -35,7 +35,8 @@ FIELDS: dict[str, tuple[str, ...]] = {
     "md5": ("file.hash.md5", "process.hash.md5"),
     "email": ("email.from.address", "email.to.address", "user.email"),
 }
-ARKIME_FIELD = {"ipv4": "ip", "domain": "host"}
+#: indicator type -> (Arkime expression field, fields whose values are counted)
+ARKIME_FIELD = {"ipv4": ("ip", ("ip.dst", "ip.src")), "domain": ("host", ("host.http", "host.dns"))}
 
 
 class Sighting(BaseModel):
@@ -110,6 +111,8 @@ async def sweep(deps: Deps, operation: Operation, *, create_leads: bool = True) 
                     continue
                 columns, rows = deps.query.load_rows(outcome.evidence_ref)
                 idx = {name: i for i, name in enumerate(columns)}
+                # one sighting per indicator and field: sub-domain matches are summed up
+                merged: dict[str, Sighting] = {}
                 for row in rows:
                     seen = str(row[idx[field]])
                     match = next(
@@ -123,41 +126,49 @@ async def sweep(deps: Deps, operation: Operation, *, create_leads: bool = True) 
                     )
                     if match is None:
                         continue
-                    result.sightings.append(
-                        Sighting(
+                    first, last = str(row[idx["first_seen"]]), str(row[idx["last_seen"]])
+                    hit = merged.get(match.value)
+                    if hit is None:
+                        merged[match.value] = Sighting(
                             ioc_type=ioc_type,
                             value=match.value,
                             count=int(row[idx["count"]]),
-                            where=f"siem:{field}"
-                            + (f" ({seen})" if seen.lower() != match.value.lower() else ""),
-                            first_seen=str(row[idx["first_seen"]]),
-                            last_seen=str(row[idx["last_seen"]]),
+                            where=f"siem:{field}",
+                            first_seen=first,
+                            last_seen=last,
                             ledger_id=short(outcome.ledger_id),
                         )
-                    )
-        arkime_field = ARKIME_FIELD.get(ioc_type)
-        if deps.net is not None and arkime_field:
+                    else:
+                        hit.count += int(row[idx["count"]])
+                        hit.first_seen = min(hit.first_seen or first, first)
+                        hit.last_seen = max(hit.last_seen or last, last)
+                result.sightings.extend(merged.values())
+        arkime = ARKIME_FIELD.get(ioc_type)
+        if deps.net is not None and arkime:
+            expression_field, count_fields = arkime
+            known_net = await deps.net.backend.fields()
             for start in range(0, len(iocs), 50):
                 batch = iocs[start : start + 50]
-                expression = f"{arkime_field} == [{','.join(i.value for i in batch)}]"
-                found = await deps.net.unique(ctx, arkime_field, expression, limit=200)
-                result.queries += 1
-                if not found.ok:
-                    result.notes.append(f"arkime {arkime_field}: {found.reason}")
-                    continue
+                expression = f"{expression_field} == [{','.join(i.value for i in batch)}]"
                 wanted = {i.value.lower(): i for i in batch}
-                for value in found.unique:
-                    match = wanted.get(value.value.lower())
-                    if match is not None:
-                        result.sightings.append(
-                            Sighting(
-                                ioc_type=ioc_type,
-                                value=match.value,
-                                count=value.count,
-                                where="arkime",
-                                ledger_id=short(found.ledger_id),
+                for count_field in (f for f in count_fields if f in known_net):
+                    found = await deps.net.unique(ctx, count_field, expression, limit=200)
+                    result.queries += 1
+                    if not found.ok:
+                        result.notes.append(f"arkime {count_field}: {found.reason}")
+                        continue
+                    for value in found.unique:
+                        match = wanted.get(value.value.lower())
+                        if match is not None:
+                            result.sightings.append(
+                                Sighting(
+                                    ioc_type=ioc_type,
+                                    value=match.value,
+                                    count=value.count,
+                                    where=f"arkime:{count_field}",
+                                    ledger_id=short(found.ledger_id),
+                                )
                             )
-                        )
 
     await _write_back(deps, operation, result, create_leads)
     return result

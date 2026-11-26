@@ -1,5 +1,133 @@
 # Changelog
 
+Etapy 1–7 zrealizowano 2026-11-25/26 bez zatrzymywania się na akceptację (decyzja właściciela).
+Model do prób: **Qwen 3.5 27B** na vLLM w sieci właściciela (bez „thinking"); pierwsze próby na
+gemma4:26b (Ollama). Lab: Elastic 9.3.0, Zeek LTS, Suricata 8.0.8, Arkime 5.8.2, OpenSearch 2.19.1.
+Testy: 181 jednostkowych/kontraktowych/architektury + 20 integracyjnych; ruff i mypy --strict czyste.
+
+Legenda weryfikacji: **LAB** = sprawdzone na labie z prawdziwym modelem i prawdziwymi usługami;
+**TEST** = tylko testy automatyczne (mock LLM / atrapa API).
+
+## Etap 7 — Operacjonalizacja
+
+- **Drugi SIEM: OpenSearch (PPL).** Testy kontraktowe sparametryzowane dialektem przechodzą na
+  prawdziwym Elasticsearch i OpenSearch (18/18) — **LAB**. Inspektor PPL w guardzie.
+- Hunty cykliczne: okno czasowe misji, `mission rerun`, `mission diff`, `schedule add|run-due` —
+  re-run + diff **LAB**; harmonogram **TEST**.
+- Pamięć huntów (leksykalnie lub embeddingi + pgvector), używana przez intake — recall leksykalny
+  **LAB**; ścieżka embeddingów **TEST** (na hoście modelu nie ma modelu embeddingów).
+- Serwer MCP (`ogar mcp`): 5 narzędzi; wywołany prawdziwym klientem MCP po stdio — **LAB**.
+- RBAC (tokeny, role viewer/analyst/lead/admin), nagłówki bezpieczeństwa, `ogar serve` z TLS,
+  wiązanie operacji ze środowiskiem — **TEST** (TLS nieuruchamiany).
+- Eksport DOCX raportów — **TEST**.
+
+Ograniczenia: prymitywy analityczne workera generują ES|QL — na OpenSearch działają guard,
+discovery i zapytania, ale nie pełna misja (ADR-009). Brak wbudowanego demona harmonogramu.
+
+## Etap 6 — Walidacja i dojrzałość
+
+- Emulacja wyłącznie na hostach z `emulation.hosts`, przez approval gate; testy w formacie Atomic
+  Red Team (3 wbudowane, bezpieczne + opcjonalny katalog `atomics` z paczki offline); argumenty
+  testów nie mogą zawierać metaznaków powłoki.
+- **LAB:** beacon HTTP z kontenera-ofiary do „C2" w zamkniętej sieci labu → przechwycony ruch
+  przez Zeek/Suricatę → `emulation verify`: reguła sieciowa **DETECTED**, reguła oparta na
+  telemetrii endpointu **MISSED** (ofiara nie ma agenta — wynik poprawny).
+- Detection Review (`detection review`, `/api/operations/{id}/detections`): etap lifecycle,
+  walidacja, testy, backtest, emulacja, publikacja, alerty, TP/FP z feedbacku, czas od hipotezy.
+
+Ograniczenia: runner SSH i katalog Atomic Red Team — **TEST**; Caldera niezaimplementowana;
+weryfikacja SIEM tylko dla reguł Elastic. Liczba alertów jest widoczna tylko, gdy indeks alertów
+jest w zakresie operacji (w labie: 0).
+
+## Etap 5 — Tryb DCO
+
+- Fazy z checklistami liczonymi z faktów, `operation status|advance`; key terrain i segmenty z CSV;
+  baseline (9 sekcji) i diff z punktacją podbijaną przez key terrain; misje z anomalii.
+- SITREP, raport końcowy, AAR, pakiet przekazania (ZIP).
+- Eksport/import operacji z odciskiem treści. **LAB:** operacja z 2 misjami, 115 zapytaniami,
+  89 obiektami dowodowymi, 7180 węzłami → import na drugiej, pustej instancji z własnym grafem
+  ATT&CK: identyczny digest, drugi import nic nie dodaje.
+- `mainagent` (czat HITL) w CLI, API i UI — **TEST**.
+
+Ograniczenia: diff baseline'ów i misja z anomalii — **TEST** (lab ma jedno okno danych).
+Praca zespołowa to atrybucja, przypisania tropów i role; nie ma blokad równoległej edycji.
+
+## Etap 4 — CTI i pokrycie
+
+- `extractor`: PDF/HTML/tekst/STIX/MISP → techniki (ID + nazwa sprawdzane z bundlem, dosłowny
+  cytat sprawdzany z tekstem), aktorzy po nazwach/aliasach, IOC wyrażeniami regularnymi z
+  obsługą defangu. **LAB:** raport PDF → 6/6 technik, APT28, 6 IOC w 40 s.
+- Coverage engine + 4 warstwy ATT&CK Navigator + misje z luk — **LAB**.
+- IOC sweep bez LLM (Elastic + Arkime), własny cykl życia wskaźników — **LAB**.
+- Loader ATT&CK: komponenty danych wyprowadzane ze strategii detekcji (ATT&CK 20.1).
+
+Ograniczenia: mapowanie komponent danych → telemetria to tabela słów kluczowych w kodzie
+(`coverage/engine.py`), komponenty spoza niej są raportowane jako „nieocenione". Relewancja
+aktora jest zero-jedynkowa. Domeny wycinane bez listy publicznych sufiksów.
+
+## Etap 3 — Detection Engineering
+
+- `detection_engineer`: reguła Elastic (ES|QL/EQL, TOML detection-rules + payload Kibany),
+  sygnatura Suricata, Sigma (pySigma), triage guide, backtest z propozycjami wykluczeń.
+- **LAB:** z findingu sieciowego powstała sygnatura Suricata (`suricata -T` w Dockerze, replay
+  PCAP ataku z evidence store: 1 alert, baseline: 0) i reguła na `zeek.http`; z findingu
+  hostowego (LSASS) reguła ES|QL + Sigma. Wszystkie 4 kandydaty trafiły na gałęzie lokalnego
+  repo reguł, a reguła do Kibany — tylko do space `dev`, `enabled: false`, tylko po „Approve";
+  space `default` odrzucony, w `default` 0 reguł.
+- Opcje analityka: `--kind elastic|suricata`, `--hint`.
+
+Ograniczenia: executor GitLab MR/issue — **TEST** (atrapa API; w labie nie ma GitLaba).
+Backtest obejmuje okno operacji (lab: 4 dni, nie 30). Brak typów `threshold`/`new_terms`/KQL.
+
+## Etap 2 — Arkime i korelacja sieć ↔ host
+
+- Konektor Arkime przez API viewera (pola z API, auth digest/basic/nagłówek), guard dla zapytań
+  sieciowych, eksport PCAP z limitami do evidence store, `pivot_community_id` z fallbackiem
+  5-tuple, `net_session_ref`, deep linki, misje z alertów, actuator (tagowanie, Arkime Hunt).
+- **LAB:** misja z alertu Suricaty → pivot po Community ID → logi Zeek, alerty Suricaty,
+  zdarzenie endpointowe z procesem `OneDriveUpdater.exe` na `ws-07`, sesja Arkime (node + id),
+  PCAP w evidence store, link do UI Arkime w raporcie; sesje otagowane w Arkime po „Approve".
+
+Ograniczenia: Arkime Hunt (przeszukiwanie pakietów) — **TEST**. Profil `pcap` jest osobny od
+`network` (ADR-007).
+
+## Etap 1 — MVP „Hipoteza → Hunt → Raport"
+
+- Klient LLM (OpenAI-compatible), pętla agentowa z walidacją i retry, parametry per rola;
+  `mission_intake`, `planner`, `worker`, `reporter`; silnik zdarzeniowy; todolist;
+  `conclude_hypothesis` z regułą widoczności sond; prymitywy: stacking, beaconing, DNS, długie
+  połączenia; raport PEAK; UI bez builda (misje, przebieg na żywo, graf, ustalenia z dowodami,
+  zapytania, raport, akcje i fazy); harness golden hunts (`ogar eval`).
+- **LAB — golden hunts na Qwen 3.5 27B** (drugi przebieg, po poprawkach):
+
+  | Hunt | Werdykt | Recall | Zapytania | Odrzucone | Tokeny | Czas |
+  |---|---|---|---|---|---|---|
+  | C2 beaconing (Zeek) | potwierdzona | 1.0 | 21 | 19% | 211 tys. | 6,6 min |
+  | Tunelowanie DNS (Zeek) | potwierdzona | 1.0 | 21 | 19% | 187 tys. | 6,6 min |
+  | Zakodowany PowerShell z Office | potwierdzona | 1.0 | 25 | 4% | 186 tys. | 4,2 min |
+  | Dostęp do LSASS | potwierdzona | 1.0 | 43 | 30% | 334 tys. | 6,5 min |
+  | Ruch boczny SMB (brak widoczności) | nierozstrzygnięta + luka; druga hipoteza odrzucona | — | 17 | 6% | 136 tys. | 4,7 min |
+
+  Zero operacji zapisu. Wszystkie werdykty „potwierdzona" mają finding z łańcuchem
+  obserwacja → ledger → dowód.
+
+Jakość na lokalnym modelu — co wyszło w praniu:
+- Model „myślący" potrafi zużyć cały limit tokenów na rozumowanie i nie zwrócić tekstu
+  (reporter). Rozwiązanie: parametry per rola + automatyczne ponowienie bez rozumowania.
+- Worker po trafnym wyniku narzędzia analitycznego „potwierdzał" go własnymi zapytaniami aż do
+  wyczerpania kroków, bez findingu (pierwszy przebieg: tunelowanie DNS recall 0). Rozwiązanie:
+  licznik kroków w wynikach narzędzi, tura wrap-up, limit intencji na hipotezę (ADR-007).
+  Efekt: mniej więcej połowa zapytań i tokenów, recall 1.0 w czterech huntach detekcyjnych.
+- 4–30% zapytań odrzuca dry-run (zmyślone funkcje ES|QL, np. `COUNT_IF`; aliasy będące słowami
+  zastrzeżonymi). Guard to wyłapuje, ale kosztuje to kroki.
+- Kilku workerów zapisuje ten sam wniosek innymi słowami — findingi o tych samych obiektach są
+  teraz scalane.
+- Ostatni hunt: hipoteza osadzona na telemetrii endpointowej została „odrzucona", choć agenci
+  są tylko na części hostów. **Model widoczności obejmuje sondy sieciowe, nie pokrycie hostów
+  agentami** — to luka do zamknięcia (propozycja: inwentarz hostów vs hosty raportujące).
+- Misja trwa 4–7 minut i 140–330 tys. tokenów; równoległe misje na jednym vLLM wyraźnie się
+  spowalniają.
+
 ## Etap 0 — Fundament (bez LLM) — 2026-11-25
 
 ### Dodane

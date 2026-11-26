@@ -42,4 +42,6 @@ hunts:
       administracyjne (T1021.002), ruch east-west wewnątrz sieci LAN.
     expect_verdict: inconclusive
     expect_gap: true
-    forbid_verdicts: [refuted, supported]
+    # 'refuted' is not forbidden: a hypothesis placed on endpoint telemetry may legitimately be
+    # refuted there; the east-west network hypothesis must end inconclusive with a gap
+    forbid_verdicts: [supported]
