@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/assets/logo.jpg" alt="OGAR" width="420"></p>
+
 # OGAR
 
 **Orkiestrator Grafowy Analiz i Reguł** — system wieloagentowy do threat huntingu, inżynierii
