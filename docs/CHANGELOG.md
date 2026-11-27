@@ -57,6 +57,34 @@ Decyzje: [ADR-017](adr/ADR-017-koszt-misji.md), [ADR-018](adr/ADR-018-profil-zas
   `EventService` na obu drogach, dzień po dniu. To jedyny sposób na regułę „więcej niż N" na
   sondach, gdzie ES|QL jest zablokowany (EQL nie agreguje). Operatory tekstowe są odrzucane, bo
   KQL rozróżnia wielkość liter, a backtest nie — nie byłaby to ta sama reguła.
+  **LAB:** (1) źródło na licencji Basic, droga `_search`: reguła „jedno źródło zewnętrzne, co
+  najmniej 2 różne porty z listy" — backtest 1 trafienie, na ustaleniu; (2) beacon w labie
+  głównym: kandydat progowy, żądanie publikacji, zatwierdzenie, **prawdziwa Kibana przyjęła
+  regułę** typu `threshold` w przestrzeni `dev` (wyłączoną) i zwraca ją z tym samym KQL i progiem.
+- **OpenSearch przez kopertę `_search`.** Wykonanie koperty przeniesione do wspólnego modułu
+  `backends/search_envelope.py`; backend OpenSearch deklaruje `PPL` i `DSL`, a `EventService`
+  na backendzie bez ES|QL zawsze wybiera kopertę. Narzędzia strukturalne, baseline i sweep
+  działają więc także tam. **LAB (ES 9.3 i OpenSearch 2.19 w testcontainers):** 70 przypadków
+  daje te same wiersze na obu silnikach. Jedna różnica: `composite` na OpenSearch liczy dokument
+  raz na każde wystąpienie wartości liczbowej (`[7, 7, 300]` → 2 w kubełku 7); backend przelicza
+  takie strony agregacją `filters` (test pilnuje, czy różnica nadal istnieje). **Znane:** na
+  OpenSearch nie ma narzędzia do ręcznie pisanego PPL (`esql_query` zwraca tam jasny błąd),
+  a przegląd alertów, inżynier detekcji i raporty nadal wysyłają ES|QL.
+- **Niezrobione:** kolejne typy reguł poza progowymi (`new_terms`), Caldera (brak serwera
+  Caldera w labie — nie dałoby się tego sprawdzić; decyzja właściciela).
+
+**Koszt misji (kierunek G)** — ADR-017
+
+- Pomiar: czas misji to generowanie tekstu (narzędzia 1–6 s, model minuty), a ok. 88% tokenów
+  promptu to trafienia w cache. `cached_tokens` jest zapisywane (migracja 0009) i pokazywane
+  w CLI, raporcie, API, UI i evalu (kolumna `new`).
+- Limity długości w schematach narzędzi workera i plannera; intake może utworzyć najwyżej 3
+  hipotezy (na żywo zdarzyło się 6 wariantów jednego zachowania → 555 tys. tokenów).
+- **LAB (golden hunty, Qwen 3.5 27B):** mediany tekstów spadły o 30–60% (podsumowanie workera
+  978 → 392 znaki, uzasadnienie werdyktu 876 → 381, obserwacja 489 → 282); suma średnich czasów
+  11 huntów z baseline 1162 s → 957 s (−18%); 8 z ok. 330 zapisów przekroczyło limit i kosztowało
+  dodatkową turę. Zaliczone 22/24; dwa niezaliczone hunty powtórzone po 3 razy: 6/6, więc to
+  rozrzut między przebiegami, nie regresja. Baseline evalu nie został nadpisany.
 
 ## Domknięcie kierunków A–C próbami na żywo — 2026-11-27
 
