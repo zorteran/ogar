@@ -291,7 +291,7 @@ SIEM-ie, kolejka ma budżet na przebieg i na dobę.
   po innych zadaniach). Ocena prosi o potwierdzenie, bo uruchamia misje z modelem (około dwóch
   minut każda) i zużywa budżet dzienny; odświeżenie nie pyta.
 - **Filtry** (w adresie): stan (wszystkie / nowa / w trakcie / oceniona / błąd), werdykt
-  (prawdziwy / fałszywy / do sprawdzenia), rodzaj grupy i tekst po sygnaturze, hoście i refie.
+  (prawdziwy / wyjaśniony / fałszywy / do sprawdzenia), rodzaj grupy i tekst po sygnaturze, hoście i refie.
   Domyślnie widać reguły SIEM i sensory; **reguły z logów** (nazwa reguły w zwykłych logach,
   np. znaczniki Sysmon, ich bywa dużo) są za osobnym chipem z licznikiem i z uwagą, że kolejka
   zostawia je człowiekowi. Liczniki chipów uwzględniają pozostałe filtry.
@@ -319,6 +319,44 @@ SIEM-ie, kolejka ma budżet na przebieg i na dobę.
 - **Uwaga do API:** `ledger_id` grupy to tylko pierwsze 8 znaków identyfikatora, a
   `GET /api/ledger/{id}` wymaga pełnego UUID; ekran Ledger znajduje wiersz po prefiksie wśród
   1000 najnowszych, więc bardzo stare zapytanie synchronizacji może się nie znaleźć.
+
+### 5e. Werdykt na dwóch osiach i fakty, które wyjaśniają (ADR-023)
+
+Werdykt hipotezy nadal znaczy „aktywność wystąpiła”. Obok niego UI pokazuje **ocenę**, liczoną
+przez kod (nie model) z ocen analityków i zatwierdzonych faktów; API daje ją przy odczycie
+(`assessment`, `explained_by`), UI niczego sam nie liczy.
+
+- **Misja:** przy potwierdzonej hipotezie drugi znacznik: „złośliwa” (czerwony, romb),
+  „wyjaśniona” (niebieski, ptaszek), „nieoceniona” (szary, pół). Podpowiedź: werdykt mówi, że
+  aktywność wystąpiła; ocenę liczy kod z ocen i faktów. Dla „wyjaśnionej” karta i szuflada
+  hipotezy wymieniają fakty wyjaśniające jako linki do ekranu Wiedza (`?fact=<ref>`).
+  Znacznik „znany kontekst” zostaje (to inna informacja: fakt dotyka obiektu). Ustalenie z
+  niepustym `explained_by` ma w karcie znacznik „wyjaśnione faktem <ref>”, a w szufladzie notkę
+  z linkami do faktów. Hipoteza nie-potwierdzona nie ma znacznika oceny (serwer wysyła `null`).
+- **Alerty:** czwarty werdykt grupy „wyjaśniony” (niebieski, ptaszek: aktywność prawdziwa, ale
+  oczekiwana) w tabeli, szufladzie (z notką, że w SIEM nic się nie zamyka), chipach filtra z
+  licznikami (`?v=explained`) i w zadaniu `alert_triage`. „Prawdziwy” nadal znaczy „do
+  przejrzenia”; pulpit dopisuje „Wyjaśnionych: K” do notki o alertach. Licznik w szynie bez zmian
+  (liczy grupy „nowa”).
+- **Panel zadań:** wynik `alert_triage` z niepustym `proposed_facts` pokazuje notkę
+  „Zaproponowano fakty: N” z linkiem do propozycji w Wiedzy (`knowledge?state=proposed`).
+- **Wiedza:** kolumna „Wyjaśnia” w tabelach faktów i propozycji (chipy technik przedrostkiem
+  „wyjaśnia”; pusta lista to szary napis „tylko kontekst”), ten sam wiersz w szufladzie z notką,
+  co fakt zmienia. Formularz „Dodaj fakt” ma opcjonalne pole „Wyjaśnia techniki” (identyfikatory
+  po przecinku, wysyłane jako lista; błąd 422 serwera, np. nieznana technika, pokazuje się w
+  dialogu). Propozycja z technikami ma w szufladzie, w oknie akceptacji i nad tabelą propozycji
+  wyraźne ostrzeżenie: akceptacja znaczy, że ustalenia tylko z tymi technikami na tym obiekcie
+  dostaną ocenę „wyjaśnione”, a kolejka alertów przestanie je pokazywać jako prawdziwe; do tego
+  przypomnienie, że powtarzalność nie jest dowodem niewinności.
+- **Pulpit:** pod „Hipotezy wg werdyktu” cienki pasek „Potwierdzone hipotezy wg oceny”
+  (złośliwa / wyjaśniona / nieoceniona), gdy `summary.assessments` ma jakąkolwiek wartość.
+- **Sprawdzono** w przeglądarce na serwerze z danymi z testów (pamięć, bez LLM): karta i szuflada
+  hipotezy z oceną „wyjaśniona” i linkiem do faktu, znacznik i notka przy ustaleniu, tabela faktów
+  z kolumną „Wyjaśnia”, propozycja i okno akceptacji z ostrzeżeniem, formularz z nieznaną
+  techniką (komunikat 422 w dialogu), pasek ocen na pulpicie. Ekran Alerty — z podstawioną
+  odpowiedzią `fetch` (brak grup alertów w tych danych): szuflada „wyjaśnionego”, chipy filtra.
+  Tylko statycznie: panel zadań z `proposed_facts`, motyw jasny, język polski w tych widokach
+  (parytet kluczy sprawdza test).
 
 ## 6. Dostępność
 

@@ -428,6 +428,9 @@ function alertTriageResult(job) {
     r.triaged.length
       ? ui.table(done, r.triaged, { key: (x) => x.group, label: t("jobs.alerts.triaged") })
       : ui.note(t("jobs.alerts.none_triaged"), "", "info"),
+    (r.proposed_facts || []).length
+      ? ui.note([t("jobs.alerts.proposed_facts", { n: fmt.num(r.proposed_facts.length) }), " ", link(opHref("knowledge", { state: "proposed" }), t("jobs.alerts.proposed_open"))], "amber", "knowledge")
+      : null,
     failed.length ? h("ul", { class: "list" }, failed.map((x) => h("li", {}, h("span", { class: "fg-red" }, icon("cross")), h("div", { class: "grow wrap" }, h("strong", {}, x.signature), h("div", { class: "mono muted wrap" }, x.error))))) : null,
     skipped.length ? h("div", {}, h("h3", { class: "title", style: { "margin-bottom": "4px" } }, t("jobs.alerts.skipped", { n: r.skipped.length })),
       h("ul", { class: "list" }, skipped.map(([reason, rows]) => h("li", { class: "top" },

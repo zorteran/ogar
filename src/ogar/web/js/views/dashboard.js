@@ -30,6 +30,18 @@ function phasePanel(ctx, base) {
   }, { lines: 3 });
 }
 
+const ASSESSMENT_TONE = { malicious: "red", explained: "blue", unassessed: "grey" };
+const ASSESSMENT_ICON = { malicious: "diamond", explained: "check", unassessed: "half" };
+
+/** ADR-023: how the supported hypotheses split by assessment; nothing when the API sends none. */
+function assessmentSplit(s) {
+  const a = s.assessments;
+  if (!a || !Object.values(a).some((n) => n)) return null;
+  return h("div", { style: { "margin-top": "8px" }, title: t("assessment.tooltip") },
+    h("div", { class: "faint", style: { "margin-bottom": "4px" } }, t("dash.assessments")),
+    ui.stackbar(["malicious", "explained", "unassessed"].map((v) => ({ label: tk("assessment", v), value: a[v] || 0, tone: ASSESSMENT_TONE[v], icon: ASSESSMENT_ICON[v] })), ""));
+}
+
 function resultsPanel(ctx, s) {
   const gapParts = Object.entries(s.gaps).sort((a, b) => b[1] - a[1]).map(([kind, value]) => ({ label: tk("gap", kind), value, tone: "violet", icon: ui.gapIcon(kind) }));
   return ui.panel(t("dash.results"), [
@@ -41,7 +53,8 @@ function resultsPanel(ctx, s) {
       ui.stat(t("dash.leads_open"), fmt.num(s.leads.open || 0)),
       ui.stat(t("dash.detections"), fmt.num(sum(s.detections)), { href: ctx.href("detections") })),
     h("div", { class: "grid" },
-      h("div", { class: "span-4" }, h("h3", { class: "title", style: { "margin-bottom": "6px" } }, t("dash.by_verdict")), ui.stackbar(ui.VERDICT_ORDER.map((v) => ({ label: tk("verdict", v), value: s.hypotheses[v] || 0, tone: VERDICT_TONE[v], icon: VERDICT_ICON[v] })), t("dash.no_hypotheses"))),
+      h("div", { class: "span-4" }, h("h3", { class: "title", style: { "margin-bottom": "6px" } }, t("dash.by_verdict")), ui.stackbar(ui.VERDICT_ORDER.map((v) => ({ label: tk("verdict", v), value: s.hypotheses[v] || 0, tone: VERDICT_TONE[v], icon: VERDICT_ICON[v] })), t("dash.no_hypotheses")),
+        assessmentSplit(s)),
       h("div", { class: "span-4" }, h("h3", { class: "title", style: { "margin-bottom": "6px" } }, t("dash.by_severity")), ui.stackbar(ui.SEVERITY_ORDER.map((v) => ({ label: tk("severity", v), value: s.findings[v] || 0, tone: SEV_TONE[v], icon: "finding" })), t("dash.no_findings"))),
       h("div", { class: "span-4" }, h("h3", { class: "title", style: { "margin-bottom": "6px" } }, t("dash.by_gap")), ui.stackbar(gapParts, t("dash.no_gaps")))),
   ]);
@@ -54,7 +67,8 @@ function alertsStrip(ctx, base) {
     if (!queue.length) return null;
     const fresh = queue.filter((g) => g.state === "new").length;
     const real = queue.filter((g) => g.verdict === "true_positive").length;
-    return ui.note([t("dash.alerts", { new: fmt.num(fresh), real: fmt.num(real) }), " ", h("a", { href: ctx.href("alerts", real && !fresh ? { v: "true_positive" } : fresh ? { st: "new" } : {}) }, t("dash.alerts_open"))], fresh || real ? "amber" : "", "alerts");
+    const explained = queue.filter((g) => g.verdict === "explained").length;
+    return ui.note([t("dash.alerts", { new: fmt.num(fresh), real: fmt.num(real) }), explained ? ` ${t("dash.alerts_explained", { n: fmt.num(explained) })}` : "", " ", h("a", { href: ctx.href("alerts", real && !fresh ? { v: "true_positive" } : fresh ? { st: "new" } : {}) }, t("dash.alerts_open"))], fresh || real ? "amber" : "", "alerts");
   }, { lines: 1 });
 }
 

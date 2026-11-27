@@ -41,6 +41,7 @@ function drawerFor(ctx, g, close) {
     h("div", { class: "row wrapping" }, ui.severity(g.severity), stateTag(g.state), verdictBadge(g.verdict, g.verdict_reason), h("span", { class: "chip" }, kindLabel(g.kind)), ui.classification(g.classification)),
     g.kind === "log_rule" ? ui.note(t("alerts.log_rule_hint"), "violet", "eyeoff") : null,
     g.state === "failed" ? ui.note([h("strong", {}, t("alerts.failed")), h("div", { class: "prose mono wrap", style: { "margin-top": "4px" } }, g.error || "–")], "red", "cross") : null,
+    g.verdict === "explained" ? ui.note(t("alerts.explained_note"), "blue", "check") : null,
     g.verdict_reason ? ui.panel(t("alerts.reason"), h("div", { class: "prose wrap" }, g.verdict_reason)) : null,
     ui.kv([
       [t("alerts.col.signature"), h("span", { class: "wrap" }, g.signature)],

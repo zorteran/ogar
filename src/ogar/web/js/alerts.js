@@ -7,13 +7,13 @@ import * as ui from "./ui.js";
 
 export const ALERTS_LIMIT = 1000; // the API maximum: more would be silently cut, so say so
 export const STATES = ["new", "triaging", "triaged", "failed"];
-export const VERDICTS = ["true_positive", "false_positive", "needs_review"];
+export const VERDICTS = ["true_positive", "explained", "false_positive", "needs_review"];
 /** Kinds the queue works on by itself; ``log_rule`` groups are listed but left to a human. */
 export const QUEUE_KINDS = ["detection_engine", "sensor"];
 export const SEVERITY_RANK = ["critical", "high", "medium", "low", "info", "unknown"];
 
 const STATE_LOOK = { new: ["blue", "dots"], triaging: ["accent", "play"], triaged: ["green", "check"], failed: ["red", "cross"] };
-const VERDICT_LOOK = { true_positive: ["red", "diamond"], false_positive: ["green", "circle"], needs_review: ["amber", "half"] };
+const VERDICT_LOOK = { true_positive: ["red", "diamond"], explained: ["blue", "check"], false_positive: ["green", "circle"], needs_review: ["amber", "half"] };
 
 export const inQueue = (group) => QUEUE_KINDS.includes(group.kind);
 
