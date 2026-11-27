@@ -345,7 +345,7 @@ async def _read_groups(
                     first_seen=first,
                     last_seen=last,
                     techniques=set(),
-                    ledger_id=str(outcome.ledger_id)[:8],
+                    ledger_id=str(outcome.ledger_id),
                     parts={},
                 )
             assert group.parts is not None and group.techniques is not None
