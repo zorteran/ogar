@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, Field, SecretStr, model_validator
+from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -235,6 +235,21 @@ class ClassificationConfig(BaseModel):
         return value
 
 
+def check_directory_transport(
+    label: str, url: str, *, start_tls: bool, allow_insecure: bool
+) -> None:
+    """The TLS rules every directory connection of OGAR follows: ldaps://, or ldap:// with
+    StartTLS; plain ldap:// only through the explicit lab switch."""
+    scheme = url.split("://", 1)[0].lower()
+    if scheme not in ("ldap", "ldaps"):
+        raise ValueError(f"{label}.url must start with ldaps:// or ldap://")
+    if scheme == "ldap" and not start_tls and not allow_insecure:
+        raise ValueError(
+            f"{label}: ldap:// without start_tls sends passwords in clear text; use ldaps://, "
+            "set start_tls: true, or (lab only) allow_insecure: true"
+        )
+
+
 class LdapConfig(BaseModel):
     """Sign-in against an LDAP directory or Active Directory (ADR-019). Roles come from group
     membership; a user in none of the mapped groups cannot sign in."""
@@ -270,14 +285,9 @@ class LdapConfig(BaseModel):
 
     @model_validator(mode="after")
     def _check(self) -> LdapConfig:
-        scheme = self.url.split("://", 1)[0].lower()
-        if scheme not in ("ldap", "ldaps"):
-            raise ValueError("api.ldap.url must start with ldaps:// or ldap://")
-        if scheme == "ldap" and not self.start_tls and not self.allow_insecure:
-            raise ValueError(
-                "api.ldap: ldap:// without start_tls sends passwords in clear text; use ldaps://, "
-                "set start_tls: true, or (lab only) allow_insecure: true"
-            )
+        check_directory_transport(
+            "api.ldap", self.url, start_tls=self.start_tls, allow_insecure=self.allow_insecure
+        )
         direct = self.user_dn_template is not None
         search = self.user_search_base is not None
         if direct == search:
@@ -291,6 +301,76 @@ class LdapConfig(BaseModel):
             raise ValueError("api.ldap.user_filter must contain {username}")
         if not any(self.role_groups.values()):
             raise ValueError("api.ldap.role_groups maps no group to any role: nobody could sign in")
+        return self
+
+
+DIRECTORY_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+_ENV_DIRECTORY_KEYS = {"bind_password"}
+
+
+class DirectoryInventoryConfig(BaseModel):
+    """One Active Directory / LDAP domain whose computer objects feed the host inventory
+    (ADR-011). Read-only: the service account needs read access to computer objects and nothing
+    else. One entry per domain of a forest, each pointing at a controller of THAT domain."""
+
+    #: label of this directory in the inventory (origin of each host) and for ``--directory``
+    name: str
+    url: str
+    start_tls: bool = False
+    #: CA bundle that signed the directory's certificate; None = the system trust store
+    ca_file: Path | None = None
+    #: lab only: allow ``ldap://`` without StartTLS (the service password crosses in clear text)
+    allow_insecure: bool = False
+    timeout_s: float = Field(default=10.0, gt=0, le=300)
+    bind_dn: str
+    #: also from ``OGAR_INVENTORY__DIRECTORIES__<index>__BIND_PASSWORD``
+    bind_password: SecretStr
+    #: where the computer objects are searched, e.g. ``dc=corp,dc=example,dc=internal``
+    base_dn: str
+    #: computers whose lastLogonTimestamp is older are stale: reported, not expected hosts
+    stale_days: int = Field(default=90, ge=1, le=3650)
+
+    @model_validator(mode="after")
+    def _check(self) -> DirectoryInventoryConfig:
+        label = f"inventory.directories[{self.name}]"
+        if not DIRECTORY_NAME.fullmatch(self.name):
+            raise ValueError(f"{label}: name must match {DIRECTORY_NAME.pattern}")
+        check_directory_transport(
+            label, self.url, start_tls=self.start_tls, allow_insecure=self.allow_insecure
+        )
+        if not self.bind_dn.strip() or not self.base_dn.strip():
+            raise ValueError(f"{label}: bind_dn and base_dn are required")
+        if not self.bind_password.get_secret_value():
+            raise ValueError(
+                f"{label}: bind_password is empty (an empty password would be an anonymous bind); "
+                "set it in the file or in OGAR_INVENTORY__DIRECTORIES__<index>__BIND_PASSWORD"
+            )
+        return self
+
+
+class InventoryConfig(BaseModel):
+    directories: list[DirectoryInventoryConfig] = Field(default_factory=list)
+
+    @field_validator("directories", mode="before")
+    @classmethod
+    def _env_view(cls, value: Any) -> Any:
+        """``OGAR_INVENTORY__DIRECTORIES__0__BIND_PASSWORD`` reaches the environment-only view of
+        the settings as ``{"0": {"bind_password": ...}}``: ``load_settings`` applies it to the
+        file's list by index, so here it is only recognised and set aside."""
+        if isinstance(value, dict):
+            if all(
+                str(k).isdigit() and isinstance(v, dict) and set(v) <= _ENV_DIRECTORY_KEYS
+                for k, v in value.items()
+            ):
+                return []
+            raise ValueError("inventory.directories must be a list")
+        return value
+
+    @model_validator(mode="after")
+    def _unique(self) -> InventoryConfig:
+        names = [d.name.lower() for d in self.directories]
+        if len(set(names)) != len(names):
+            raise ValueError("inventory.directories: names must be unique")
         return self
 
 
@@ -368,6 +448,7 @@ class Settings(BaseSettings):
     emulation: EmulationConfig = Field(default_factory=EmulationConfig)
     classification: ClassificationConfig = Field(default_factory=ClassificationConfig)
     knowledge: KnowledgeConfig = Field(default_factory=KnowledgeConfig)
+    inventory: InventoryConfig = Field(default_factory=InventoryConfig)
 
     @model_validator(mode="after")
     def _sources_and_environments(self) -> Settings:
@@ -460,8 +541,42 @@ def load_settings(path: Path | None = None) -> Settings:
                 f"environment variables set secrets for unknown source(s): {', '.join(phantom)}"
             )
     _reject_phantom_sensors(data, overlay)
+    if isinstance(overlay.get("inventory"), dict):
+        overlay["inventory"].pop("directories", None)  # the file's list; passwords come below
     merged = _deep_merge(data, overlay)
+    _apply_directory_env(merged)
     return Settings.model_validate(merged)
+
+
+_DIRECTORY_PASSWORD_ENV = re.compile(
+    r"^OGAR_INVENTORY__DIRECTORIES__(\d+)__BIND_PASSWORD$", re.IGNORECASE
+)
+
+
+def _apply_directory_env(merged: dict[str, Any]) -> None:
+    """``OGAR_INVENTORY__DIRECTORIES__<index>__BIND_PASSWORD`` sets the service password of the
+    index-th directory of ``inventory.directories`` (the environment wins over the file)."""
+    found = {
+        int(m.group(1)): value
+        for key, value in os.environ.items()
+        if (m := _DIRECTORY_PASSWORD_ENV.match(key))
+    }
+    if not found:
+        return
+    section = merged.get("inventory")
+    entries = section.get("directories") if isinstance(section, dict) else None
+    if not isinstance(entries, list):
+        raise ValueError(
+            "OGAR_INVENTORY__DIRECTORIES__<n>__BIND_PASSWORD is set but the config file has no "
+            "inventory.directories list"
+        )
+    for index, password in sorted(found.items()):
+        if index >= len(entries) or not isinstance(entries[index], dict):
+            raise ValueError(
+                f"OGAR_INVENTORY__DIRECTORIES__{index}__BIND_PASSWORD names directory #{index} "
+                f"but the config file lists {len(entries)}"
+            )
+        entries[index] = {**entries[index], "bind_password": password}
 
 
 def _reject_phantom_sensors(data: dict[str, Any], overlay: dict[str, Any]) -> None:

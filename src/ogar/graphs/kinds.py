@@ -187,6 +187,13 @@ class HostInventory(Props):
     hosts: list[str] = Field(default_factory=list)
     source: str = ""
     imported_at: str
+    #: host -> directories it came from (``inventory sync``); a host without an entry was
+    #: imported from a file. Nodes stored before directory sync existed load with the defaults.
+    origins: dict[str, list[str]] = Field(default_factory=dict)
+    #: host -> operating system, as the directory reports it
+    os: dict[str, str] = Field(default_factory=dict)
+    #: hosts the directory marks as domain controllers
+    domain_controllers: list[str] = Field(default_factory=list)
 
     def dedup_key(self) -> str:
         return "inventory"

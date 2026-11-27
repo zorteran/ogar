@@ -48,6 +48,7 @@ from ogar.dco.asset_profile import (
 from ogar.dco.baseline import anomaly_mission_input, compute_baseline
 from ogar.dco.baseline import diff as baseline_diff_fn
 from ogar.dco.baseline import diff_notes as baseline_diff_notes
+from ogar.dco.directory_sync import SyncContext, sync_inventory_from_directory
 from ogar.dco.inventory import InventoryError, import_inventory
 from ogar.dco.inventory import coverage as inventory_coverage
 from ogar.dco.terrain import TerrainError, import_terrain
@@ -88,6 +89,7 @@ from ogar.graphs.kinds import (
     AssetProfile,
     Baseline,
     Graph,
+    HostInventory,
     KeyTerrain,
     Sensor,
     SourceBaseline,
@@ -1363,6 +1365,57 @@ def inventory_import(operation: OperationOpt, path: Path, config: ConfigOpt = No
     _run(go)
 
 
+@inventory_app.command("sync")
+def inventory_sync(
+    operation: OperationOpt,
+    directory: Annotated[
+        list[str] | None,
+        typer.Option("--directory", help="Only this configured directory (repeatable)"),
+    ] = None,
+    config: ConfigOpt = None,
+) -> None:
+    """Host inventory from Active Directory / LDAP computer objects (read-only)."""
+    settings = load_settings(config)
+
+    async def go() -> None:
+        async with _db(settings) as sessions:
+            async with sessions() as session:
+                op = await operations.get_operation(session, operation)
+            knowledge = KnowledgeService(sessions, settings.classification.default)
+            ctx = SyncContext(settings=settings, sessions=sessions, knowledge=knowledge)
+            try:
+                res = await sync_inventory_from_directory(ctx, op, _actor(), directory or None)
+            except InventoryError as exc:
+                raise _fail(str(exc)) from exc
+            for d in res.directories:
+                if not d.ok:
+                    typer.echo(f"{d.name}: FAILED - {d.error}")
+                    continue
+                typer.echo(
+                    f"{d.name}: {d.computers} computers, {d.enabled} enabled, {d.stale} stale, "
+                    f"{d.disabled} disabled, {d.domain_controllers} domain controllers"
+                    + (" (TRUNCATED at the cap)" if d.truncated else "")
+                )
+            typer.echo(
+                f"expected hosts: {res.total_expected} ({len(res.new_hosts)} new, "
+                f"{len(res.disappeared_hosts)} gone"
+                + (f", {res.retained_hosts} kept from earlier syncs" if res.retained_hosts else "")
+                + f"); domain controller proposals: {res.dc_facts_proposed}"
+            )
+            if res.first_inventory:
+                typer.echo("  (first inventory of this operation)")
+            elif res.new_hosts:
+                typer.echo(f"  new: {', '.join(res.new_hosts)}")
+            if res.disappeared_hosts:
+                typer.echo(f"  gone: {', '.join(res.disappeared_hosts)}")
+            for ex in res.excluded:
+                typer.echo(f"  left out: {ex.host} [{ex.directory}] {'+'.join(ex.reasons)}")
+            for note in res.notes:
+                typer.echo(f"  note: {note}")
+
+    _run(go)
+
+
 @inventory_app.command("show")
 def inventory_show(operation: OperationOpt, config: ConfigOpt = None) -> None:
     """Endpoint coverage per data source: reporting vs inventoried hosts, and who is missing."""
@@ -1372,6 +1425,33 @@ def inventory_show(operation: OperationOpt, config: ConfigOpt = None) -> None:
         async with _db(settings) as sessions, sessions() as session:
             op = await operations.get_operation(session, operation)
             rows = await inventory_coverage(session, op)
+            node = await graph_store.find_node(
+                session,
+                graph=Graph.ENV,
+                scope=str(op.id),
+                kind="host_inventory",
+                dedup_key="inventory",
+            )
+            inv = None if node is None else HostInventory.model_validate(node.props)
+            if inv is not None and inv.origins:
+                counts: dict[str, int] = {}
+                for origins in inv.origins.values():
+                    for name in origins:
+                        counts[name] = counts.get(name, 0) + 1
+                manual = len(inv.hosts) - len(inv.origins)
+                parts = [f"{n}={c}" for n, c in sorted(counts.items())]
+                if manual:
+                    parts.append(f"file={manual}")
+                typer.echo(f"inventory: {len(inv.hosts)} hosts ({', '.join(parts)})")
+                if inv.domain_controllers:
+                    typer.echo(f"  domain controllers: {', '.join(inv.domain_controllers)}")
+
+            def label(host: str) -> str:
+                if inv is None or host not in inv.origins:
+                    return host
+                tags = list(inv.origins[host]) + (["DC"] if host in inv.domain_controllers else [])
+                return f"{host} [{', '.join(tags)}]"
+
             if not rows:
                 typer.echo("no endpoint data sources (run discovery)")
             for r in rows:
@@ -1383,7 +1463,7 @@ def inventory_show(operation: OperationOpt, config: ConfigOpt = None) -> None:
                     f"inventoried hosts covered"
                 )
                 if r.missing:
-                    typer.echo(f"  missing: {', '.join(r.missing)}")
+                    typer.echo(f"  missing: {', '.join(label(h) for h in r.missing)}")
 
     _run(go)
 

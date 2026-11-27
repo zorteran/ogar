@@ -186,6 +186,14 @@ Reguły egzekwowane w `hunt/service.py`, niezależnie od tego, co „wymyśli" m
   `hypothesis.hosts`, ADR-011) — zostaje `inconclusive` + `gap`;
 - limit intencji na hipotezę i budżet zapytań per intent/misja.
 
+Inwentarz hostów (węzeł `host_inventory`) powstaje z pliku (`ogar inventory import`) albo z
+obiektów `computer` Active Directory / LDAP (`ogar inventory sync`, `dco/directory_sync.py`; odczyt
+tylko do odczytu w `backends/directory/computers.py`, stronicowany, z limitem). Synchronizacja
+odrzuca konta wyłączone i nieaktywne (`stale_days`), scala domeny po nazwie hosta, zapamiętuje
+pochodzenie, system i flagę kontrolera domeny, a niedostępny katalog nigdy nie zmniejsza
+inwentarza po cichu. Kontrolery domeny trafiają do wiedzy o środowisku wyłącznie jako propozycje
+faktów (ADR-016). Konfiguracja: `inventory.directories` (docs/DEPLOYMENT.md).
+
 Reguły progowe (`propose_threshold_rule`): tam, gdzie ES|QL jest zablokowany (zdalne klastry bez
 licencji), a EQL nie umie liczyć, inżynier detekcji dostarcza wyłącznie strukturę — `dataset`, filtry
 (`eq/ne/gt/gte/lt/lte/exists/missing`, bez `contains`: wildcardy KQL rozróżniają wielkość liter, a

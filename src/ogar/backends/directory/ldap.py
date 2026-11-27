@@ -21,6 +21,7 @@ import re
 import ssl
 from collections.abc import Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from ldap3 import BASE, SUBTREE, Connection, Server, Tls
@@ -72,6 +73,49 @@ def sid_text(raw: bytes) -> str:
     return "-".join(["S", str(raw[0]), str(authority), *map(str, subs)])
 
 
+def make_server(url: str, *, start_tls: bool, ca_file: Path | None, timeout: int) -> Server:
+    """An ldap3 server object; certificate validation is always on when TLS is."""
+    secure = url.lower().startswith("ldaps://") or start_tls
+    tls = None
+    if secure:
+        tls = Tls(
+            validate=ssl.CERT_REQUIRED,
+            ca_certs_file=str(ca_file) if ca_file else None,
+            version=ssl.PROTOCOL_TLS_CLIENT,
+        )
+    return Server(url, tls=tls, connect_timeout=timeout, get_info="NO_INFO")
+
+
+def bind_connection(
+    server: Server, user: str, password: str, *, start_tls: bool, timeout: int
+) -> Connection:
+    """A bound read-only connection, or LDAPBindError when the server refuses the credentials.
+    Every other failure (network, TLS, protocol) propagates as it is."""
+    conn = Connection(
+        server,
+        user=user,
+        password=password,
+        receive_timeout=timeout,
+        raise_exceptions=True,
+        read_only=True,
+        auto_bind="NONE",
+        # never follow a referral: ldap3 would re-send the credentials to whatever host the
+        # server names
+        auto_referrals=False,
+    )
+    conn.open()
+    if start_tls:
+        conn.start_tls()
+    try:
+        bound = conn.bind()
+    except LDAPInvalidCredentialsResult as exc:
+        # how the server says "wrong password" (also: unknown, locked or disabled user)
+        raise LDAPBindError("invalid credentials") from exc
+    if not bound:
+        raise LDAPBindError("bind refused")
+    return conn
+
+
 class LdapDirectory:
     def __init__(self, config: LdapConfig) -> None:
         self._cfg = config
@@ -83,42 +127,20 @@ class LdapDirectory:
 
     def _server(self) -> Server:
         cfg = self._cfg
-        secure = cfg.url.lower().startswith("ldaps://") or cfg.start_tls
-        tls = None
-        if secure:
-            tls = Tls(
-                validate=ssl.CERT_REQUIRED,
-                ca_certs_file=str(cfg.ca_file) if cfg.ca_file else None,
-                version=ssl.PROTOCOL_TLS_CLIENT,
-            )
-        return Server(cfg.url, tls=tls, connect_timeout=self._timeout, get_info="NO_INFO")
+        return make_server(
+            cfg.url, start_tls=cfg.start_tls, ca_file=cfg.ca_file, timeout=self._timeout
+        )
 
     def _connect(self, user: str, password: str) -> Connection:
         """A bound connection, or LDAPBindError when the server refuses the credentials.
         Every other failure (network, TLS, protocol) propagates as it is."""
-        conn = Connection(
+        return bind_connection(
             self._server(),
-            user=user,
-            password=password,
-            receive_timeout=self._timeout,
-            raise_exceptions=True,
-            read_only=True,
-            auto_bind="NONE",
-            # never follow a referral: ldap3 would re-send the user's credentials to whatever
-            # host the server names
-            auto_referrals=False,
+            user,
+            password,
+            start_tls=self._cfg.start_tls,
+            timeout=self._timeout,
         )
-        conn.open()
-        if self._cfg.start_tls:
-            conn.start_tls()
-        try:
-            bound = conn.bind()
-        except LDAPInvalidCredentialsResult as exc:
-            # how the server says "wrong password" (also: unknown, locked or disabled user)
-            raise LDAPBindError("invalid credentials") from exc
-        if not bound:
-            raise LDAPBindError("bind refused")
-        return conn
 
     def _entry(self, conn: Connection, base: str, scope: Any, flt: str) -> tuple[str, list[str]]:
         attr = self._cfg.group_attribute

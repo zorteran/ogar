@@ -6,7 +6,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from collections.abc import AsyncIterator
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -293,3 +293,65 @@ async def test_metrics_exposition(client: httpx.AsyncClient, operation: Operatio
     assert operation.name not in text
     for line in text.splitlines():
         assert line.startswith("#") or line.rsplit(" ", 1)[1].replace(".", "", 1).isdigit(), line
+
+
+async def test_inventory_sync_job_runs_for_lead_only(
+    client: httpx.AsyncClient,
+    deps: Deps,
+    operation: Operation,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ogar.backends.directory import ComputerListing, DirectoryComputer
+    from ogar.config import DirectoryInventoryConfig, InventoryConfig
+    from ogar.dco import directory_sync
+
+    def fake_reader(cfg: DirectoryInventoryConfig) -> ComputerListing:
+        now = datetime.now(UTC)
+        return ComputerListing(
+            [
+                DirectoryComputer("dc01", "dc01.x", "Windows Server 2022", True, True, now),
+                DirectoryComputer("ws-01", None, None, True, False, now),
+                DirectoryComputer("old-1", None, None, True, False, now - timedelta(days=400)),
+            ]
+        )
+
+    monkeypatch.setattr(directory_sync, "default_reader", fake_reader)
+    deps.settings.inventory = InventoryConfig(
+        directories=[
+            DirectoryInventoryConfig(
+                name="corp",
+                url="ldaps://dc01.example.internal",
+                bind_dn="CN=svc,DC=example,DC=internal",
+                bind_password="x",  # type: ignore[arg-type]
+                base_dn="DC=example,DC=internal",
+            )
+        ]
+    )
+    deps.settings.api.auth = "token"
+    try:
+        async with deps.sessions() as session, session.begin():
+            analyst = await auth.create_token(session, name="a", role="analyst", actor=ANALYST)
+            lead = await auth.create_token(session, name="l", role="lead", actor=ANALYST)
+        a = {"Authorization": f"Bearer {analyst}"}
+        lead_h = {"Authorization": f"Bearer {lead}"}
+        body = {"kind": "inventory_sync"}
+        assert (await _start(client, operation, body, headers=a)).status_code == 403
+        assert (
+            await _start(client, operation, {**body, "x": 1}, headers=lead_h)
+        ).status_code == 422
+
+        created = await _start(client, operation, body, headers=lead_h)
+        assert created.status_code == 201
+        job = await _wait(client, created.json()["id"], lead_h)
+        assert job["status"] == "done", job
+        result = job["result"]
+        assert result["expected_hosts"] == ["dc01", "ws-01"]
+        assert result["directories"][0]["stale"] == 1 and result["dc_facts_proposed"] == 1
+        assert [e["host"] for e in result["excluded"]] == ["old-1"]
+        assert len(await _audit(deps, "inventory.sync")) == 1
+
+        bad = await _start(client, operation, {**body, "directories": ["nope"]}, headers=lead_h)
+        failed = await _wait(client, bad.json()["id"], lead_h)
+        assert failed["status"] == "failed" and "unknown directory: nope" in failed["error"]
+    finally:
+        deps.settings.api.auth = "none"

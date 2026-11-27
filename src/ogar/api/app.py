@@ -1388,7 +1388,9 @@ async def start_job(
 ) -> dict[str, Any]:
     """Start an IOC sweep, a baseline computation or detection engineering as a background
     job (the work the CLI does). Poll ``GET /api/jobs/{id}`` or the operation's job list."""
-    actor = await _authorize(request, "analyst")
+    actor = await _authorize(
+        request, "lead" if isinstance(body, jobs.InventorySyncJob) else "analyst"
+    )
     deps = _deps(request)
     op = await _operation(deps, operation_id)
     if isinstance(body, jobs.DetectionJob):

@@ -23,6 +23,8 @@ from ogar.audit import log as audit
 from ogar.backends.base import BackendError
 from ogar.cti.sweep import sweep as ioc_sweep
 from ogar.dco.baseline import compute_baseline
+from ogar.dco.directory_sync import sync_inventory_from_directory
+from ogar.dco.inventory import InventoryError
 from ogar.detection.engineer import DetectionError, engineer_detection
 from ogar.domain.models import Actor, Operation, TimeRange
 from ogar.hunt import events
@@ -35,7 +37,7 @@ KEEP_PER_OPERATION = 50
 MAX_ERROR_CHARS = 500
 
 #: errors whose message is meant for the analyst and is stored verbatim
-DOMAIN_ERRORS = (SourceError, DetectionError, BackendError)
+DOMAIN_ERRORS = (SourceError, DetectionError, BackendError, InventoryError)
 
 _Source = Annotated[str, Field(min_length=1, max_length=128)]
 
@@ -81,7 +83,16 @@ class DetectionJob(_Body):
     source: _Source | None = None
 
 
-JobRequest = Annotated[IocSweepJob | BaselineJob | DetectionJob, Field(discriminator="kind")]
+class InventorySyncJob(_Body):
+    """Host inventory from the configured directories (Active Directory / LDAP); lead role."""
+
+    kind: Literal["inventory_sync"]
+    directories: list[_Source] | None = Field(default=None, max_length=20)
+
+
+JobRequest = Annotated[
+    IocSweepJob | BaselineJob | DetectionJob | InventorySyncJob, Field(discriminator="kind")
+]
 
 
 # ------------------------------------------------------------------ registry
@@ -234,6 +245,13 @@ async def _run_detection(
     }
 
 
+async def _run_inventory_sync(
+    deps: Deps, op: Operation, body: InventorySyncJob, actor: Actor
+) -> dict[str, Any]:
+    result = await sync_inventory_from_directory(deps, op, actor, body.directories)
+    return result.model_dump(mode="json")
+
+
 def _utc(ts: datetime) -> datetime:
     return ts if ts.tzinfo else ts.replace(tzinfo=UTC)
 
@@ -242,6 +260,7 @@ RUNNERS: dict[str, Callable[[Deps, Operation, Any, Actor], Awaitable[dict[str, A
     "ioc_sweep": _run_sweep,
     "baseline": _run_baseline,
     "detection": _run_detection,
+    "inventory_sync": _run_inventory_sync,
 }
 
 

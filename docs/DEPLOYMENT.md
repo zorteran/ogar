@@ -298,6 +298,59 @@ Albo wyszukanie kontem serwisowym tylko do odczytu (hasło z `OGAR_API__LDAP__BI
 - Lab: `docker compose -f docker-compose.lab.yml --profile ldap up -d ldap` stawia OpenLDAP na
   `ldap://127.0.0.1:1389` z użytkownikami z `lab/ldap/seed.ldif` (wymaga `allow_insecure: true`).
 
+## Inwentarz hostów z Active Directory (ADR-011)
+
+Reguła „nie można uznać hipotezy za obaloną” (`refuted`) porównuje hosty, które **powinny** wysyłać
+telemetrię endpointową (inwentarz), z tymi, które faktycznie ją wysyłają. W domenie Windows listę
+maszyn trzyma Active Directory, więc OGAR potrafi zbudować inwentarz z obiektów `computer` zamiast z
+ręcznego pliku.
+
+```yaml
+inventory:
+  directories:                      # jeden wpis = jedna domena lasu
+    - name: corp                    # etykieta: pochodzenie hosta w inwentarzu, --directory
+      url: ldaps://dc01.corp.example.internal:636
+      # ldap:// wymaga start_tls: true (albo, tylko w labie, allow_insecure: true)
+      ca_file: /etc/ogar/ca-corp.pem
+      timeout_s: 10
+      bind_dn: "CN=svc-ogar-inventory,OU=Service,DC=corp,DC=example,DC=internal"
+      base_dn: "DC=corp,DC=example,DC=internal"
+      stale_days: 90                # starsze lastLogonTimestamp = „stale”, poza inwentarzem
+    - name: north
+      url: ldaps://dc02.north.example.internal:636
+      bind_dn: "CN=svc-ogar-inventory,OU=Service,DC=north,DC=example,DC=internal"
+      base_dn: "DC=north,DC=example,DC=internal"
+```
+
+- **Hasło** konta usługowego nie leży w pliku: `OGAR_INVENTORY__DIRECTORIES__0__BIND_PASSWORD`
+  (numer = pozycja wpisu na liście, od 0; zmienna ma pierwszeństwo przed plikiem). Puste hasło jest
+  odrzucane (anonimowy bind).
+- **Uprawnienia konta:** wyłącznie odczyt obiektów `computer` pod `base_dn` (domyślnie może to każdy
+  uwierzytelniony użytkownik domeny); żadnych praw zapisu ani grup uprzywilejowanych. OGAR niczego
+  nie zapisuje w katalogu. Atrybuty: `name`, `dNSHostName`, `operatingSystem`,
+  `userAccountControl`, `lastLogonTimestamp`, `primaryGroupID`, `whenCreated`. Wyszukiwanie jest
+  stronicowane (500), z twardym limitem 20 000 komputerów na katalog (przy przekroczeniu wynik jest
+  oznaczony `truncated`).
+- **Uruchomienie:** `ogar inventory sync -o <operacja> [--directory corp ...]`, albo job
+  `{"kind":"inventory_sync","directories":["corp"]}` (rola `lead`) z API / panelu zadań.
+  `ogar inventory show` pokazuje potem pochodzenie hostów i kontrolery domeny.
+- **Co trafia do inwentarza:** komputery włączone (bit 0x2 w `userAccountControl` wyzerowany) i
+  aktywne (`lastLogonTimestamp` nie starszy niż `stale_days`; brak znacznika liczy się jako stale
+  tylko dla konta wyłączonego). Wyłączone i stale są wypisane w wyniku, ale nie są hostami
+  oczekiwanymi. Hosty z kilku katalogów scalane są po nazwie krótkiej (małe litery).
+- **Awaria nie kurczy inwentarza:** katalog, którego nie dało się odczytać (lub którego lista
+  została ucięta limitem), jest zgłaszany w wyniku, a jego hosty z poprzednich synchronizacji
+  zostają. Hosty z ręcznego importu pliku (`ogar inventory import`) też zostają; synchronizacja
+  zarządza tylko hostami o pochodzeniu katalogowym.
+- **Efekty uboczne:** hosty trafiają też do zasobów (assets) środowiska z systemem operacyjnym, a
+  dla kontrolerów domeny (bit 0x2000 albo `primaryGroupID` 516/521) powstaje *propozycja* faktu
+  (`domain_controller`, status `proposed`) — nie jest kontekstem dla agentów, dopóki człowiek jej nie
+  zaakceptuje (ADR-016). Propozycja nie powstaje, jeśli dla hosta jest już fakt tej roli (aktywny,
+  zaproponowany, odrzucony lub unieważniony). Każda synchronizacja zostawia wiersz `inventory.sync`
+  w `audit_log` (same liczby).
+- **Lab / test przez tunel SSH:** `url: ldap://127.0.0.1:<port>` + `allow_insecure: true` (hasło
+  konta usługowego przechodzi wtedy jawnym tekstem — tylko przez tunel lub w labie).
+
 ## Kopia zapasowa i odtwarzanie
 
 Stan instancji to dwie rzeczy: baza PostgreSQL i katalog dowodów (`evidence.root`). Konfiguracja
