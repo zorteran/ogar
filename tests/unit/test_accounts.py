@@ -42,7 +42,10 @@ class FakeDirectory:
         if known is None or known[0] != password:
             return None
         return DirectoryUser(
-            name=username, dn=f"uid={username},ou=people,dc=lab,dc=test", groups=known[1]
+            name=username,
+            dn=f"uid={username},ou=people,dc=lab,dc=test",
+            groups=known[1],
+            role=role_for(known[1], GROUPS),
         )
 
 
@@ -254,3 +257,110 @@ async def test_api_login_logout(client: httpx.AsyncClient, deps: Deps) -> None:
         await client.post("/api/login", json={"username": "anna", "password": "wrong password 123"})
     locked = await client.post("/api/login", json={"username": "anna", "password": PW})
     assert locked.status_code == 429
+
+
+def test_sid_text_decodes_binary_sids_and_rejects_garbage() -> None:
+    from ogar.backends.directory.ldap import sid_text
+
+    raw = bytes([1, 5, 0, 0, 0, 0, 0, 5]) + b"".join(
+        n.to_bytes(4, "little") for n in (21, 1489895043, 873739770, 2627968538, 513)
+    )
+    assert sid_text(raw) == "S-1-5-21-1489895043-873739770-2627968538-513"
+    assert sid_text(bytes([1, 1, 0, 0, 0, 0, 0, 5, 11, 0, 0, 0])) == "S-1-5-11"
+    for bad in (b"", b"\x01\x05", raw[:-1]):
+        with pytest.raises(ValueError):
+            sid_text(bad)
+
+
+async def test_login_suffix_picks_the_directory_of_that_domain(sessions: SessionFactory) -> None:
+    soc = ("cn=soc,ou=groups,dc=lab,dc=test",)
+    root = FakeDirectory({"jon": ("root password 123", soc)})
+    north = FakeDirectory({"jon": (PW, ("cn=ogar-admins,ou=groups,dc=lab,dc=test",))})
+    api = ApiConfig(ldap=LDAP, ldap_realms={"north.lab.test": LDAP})
+    kw: dict[str, Any] = {"api": api, "directory": root, "realms": {"north.lab.test": north}}
+    child = await _login(sessions, "Jon@North.Lab.Test", PW, **kw)
+    # the realm's directory was asked about the bare name; the session keeps the full one
+    assert (child.user, child.role, north.asked, root.asked) == (
+        "jon@north.lab.test",
+        "admin",
+        1,
+        0,
+    )
+    parent = await _login(sessions, "jon", "root password 123", **kw)
+    assert (parent.user, parent.role) == ("jon", "analyst")  # same account name, another actor
+    with pytest.raises(accounts.LoginError):  # the child's password is not the parent's
+        await _login(sessions, "jon", PW, **kw)
+    # an unknown suffix is not routed anywhere special: the default directory refuses it
+    with pytest.raises(accounts.LoginError):
+        await _login(sessions, "jon@elsewhere.test", PW, **kw)
+
+
+def test_realm_keys_must_be_lower_case_dns_suffixes() -> None:
+    ApiConfig(ldap_realms={"north.example.internal": LDAP})
+    for bad in ("North.example.internal", "a b", "@x"):
+        with pytest.raises(ValidationError):
+            ApiConfig(ldap_realms={bad: LDAP})
+
+
+def _sid(rid: int) -> bytes:
+    return bytes([1, 5, 0, 0, 0, 0, 0, 5]) + b"".join(
+        n.to_bytes(4, "little") for n in (21, 111, 222, 333, rid)
+    )
+
+
+class _TokenConn:
+    """Stands in for a bound ldap3 connection: answers BASE reads of tokenGroups / objectSid."""
+
+    def __init__(self, token: list[int], groups: dict[str, int]) -> None:
+        self.token, self.groups, self.response, self.lookups = token, groups, [], 0
+
+    def search(
+        self, base: str, _flt: str, search_scope: Any = None, attributes: Any = None
+    ) -> None:
+        if attributes == ["tokenGroups"]:
+            raw = {"tokenGroups": [_sid(r) for r in self.token]}
+        else:
+            self.lookups += 1
+            rid = self.groups.get(base.lower())
+            if rid is None:
+                from ldap3.core.exceptions import LDAPNoSuchObjectResult
+
+                raise LDAPNoSuchObjectResult("no such object")
+            raw = {"objectSid": [_sid(rid)]}
+        self.response = [{"type": "searchResEntry", "dn": base, "raw_attributes": raw}]
+
+
+def test_token_groups_role_by_dn_and_by_sid() -> None:
+    from ogar.backends.directory import LdapDirectory
+
+    def directory(role_groups: dict[str, list[str]]) -> LdapDirectory:
+        return LdapDirectory(
+            LdapConfig(
+                url="ldaps://dc.lab.test",
+                user_dn_template="{username}@lab.test",
+                group_resolution="token_groups",
+                role_groups=role_groups,  # type: ignore[arg-type]
+            )
+        )
+
+    known = {"cn=nested,dc=lab,dc=test": 1200, "cn=domain users,dc=lab,dc=test": 513}
+    conn = _TokenConn(token=[513, 1200], groups=known)
+    both = directory(
+        {"viewer": ["CN=Domain Users,DC=lab,DC=test"], "lead": ["CN=Nested,DC=lab,DC=test"]}
+    )
+    assert both._token_role(conn, "cn=u,dc=lab,dc=test") == "lead"  # type: ignore[arg-type]
+    first = conn.lookups
+    assert both._token_role(conn, "cn=u,dc=lab,dc=test") == "lead"  # type: ignore[arg-type]
+    assert conn.lookups == first  # group SIDs are resolved once
+    # a group named by SID needs no lookup; an unknown DN is skipped, not an error
+    by_sid = directory(
+        {"admin": ["CN=Gone,DC=lab,DC=test"], "analyst": ["s-1-5-21-111-222-333-1200"]}
+    )
+    assert by_sid._token_role(conn, "cn=u,dc=lab,dc=test") == "analyst"  # type: ignore[arg-type]
+    outsider = _TokenConn(token=[513], groups=known)
+    assert (
+        directory({"lead": ["CN=Nested,DC=lab,DC=test"]})._token_role(
+            outsider, "cn=u,dc=lab,dc=test"
+        )
+        is None
+    )  # type: ignore[arg-type]

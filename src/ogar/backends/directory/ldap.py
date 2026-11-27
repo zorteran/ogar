@@ -17,7 +17,9 @@ Things that go wrong with LDAP sign-in and are handled here on purpose:
 from __future__ import annotations
 
 import math
+import re
 import ssl
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -39,6 +41,12 @@ class DirectoryUser:
     name: str
     dn: str
     groups: tuple[str, ...]
+    #: role granted by the directory's ``role_groups``; None = signed in but no access
+    role: str | None = None
+
+
+_ROLE_ORDER = ("admin", "lead", "analyst", "viewer")
+_SID_RE = re.compile(r"^S-1-\d+(-\d+)+$", re.IGNORECASE)
 
 
 def _norm_dn(dn: str) -> str:
@@ -46,13 +54,22 @@ def _norm_dn(dn: str) -> str:
     return ",".join(part.strip() for part in dn.split(",")).lower()
 
 
-def role_for(groups: tuple[str, ...], role_groups: dict[str, list[str]]) -> str | None:
-    """Highest role one of whose groups the user is in; None = no access."""
+def role_for(groups: tuple[str, ...], role_groups: Mapping[str, list[str]]) -> str | None:
+    """Highest role one of whose groups (by DN) the user is in; None = no access."""
     have = {_norm_dn(g) for g in groups}
-    for role in ("admin", "lead", "analyst", "viewer"):
+    for role in _ROLE_ORDER:
         if have & {_norm_dn(g) for g in role_groups.get(role, [])}:
             return role
     return None
+
+
+def sid_text(raw: bytes) -> str:
+    """Binary objectSid / tokenGroups value -> ``S-1-5-21-...``."""
+    if len(raw) < 8 or len(raw) != 8 + 4 * raw[1]:
+        raise ValueError("not a SID")
+    authority = int.from_bytes(raw[2:8], "big")
+    subs = [int.from_bytes(raw[8 + 4 * i : 12 + 4 * i], "little") for i in range(raw[1])]
+    return "-".join(["S", str(raw[0]), str(authority), *map(str, subs)])
 
 
 class LdapDirectory:
@@ -60,6 +77,9 @@ class LdapDirectory:
         self._cfg = config
         #: ldap3 packs socket timeouts as whole seconds
         self._timeout = max(1, math.ceil(config.timeout_s))
+        #: role-group DN -> SID, resolved once (token_groups mode); a DN that cannot be
+        #: resolved is not cached, so a group created later starts working without a restart
+        self._group_sids: dict[str, str] = {}
 
     def _server(self) -> Server:
         cfg = self._cfg
@@ -84,6 +104,9 @@ class LdapDirectory:
             raise_exceptions=True,
             read_only=True,
             auto_bind="NONE",
+            # never follow a referral: ldap3 would re-send the user's credentials to whatever
+            # host the server names
+            auto_referrals=False,
         )
         conn.open()
         if self._cfg.start_tls:
@@ -106,6 +129,48 @@ class LdapDirectory:
         values = entries[0].get("attributes", {}).get(attr) or []
         groups = [values] if isinstance(values, str) else [str(v) for v in values]
         return str(entries[0]["dn"]), groups
+
+    def _token_role(self, conn: Connection, user_dn: str) -> str | None:
+        """Role from Active Directory's ``tokenGroups``: every group the user is in through
+        any chain of nesting, plus the primary group - what ``memberOf`` leaves out. The
+        attribute is computed by the domain controller for the entry it is asked about, so
+        ``conn`` must be bound as the user on a DC of the user's own domain."""
+        conn.search(user_dn, "(objectClass=*)", search_scope=BASE, attributes=["tokenGroups"])
+        entries = [e for e in conn.response or [] if e.get("type") == "searchResEntry"]
+        if len(entries) != 1:
+            raise LookupError("tokenGroups not readable")
+        raw = entries[0].get("raw_attributes", {}).get("tokenGroups") or []
+        have = {sid_text(bytes(v)).upper() for v in raw}
+        for role in _ROLE_ORDER:
+            for group in self._cfg.role_groups.get(role, []):  # type: ignore[call-overload]
+                sid = group.upper() if _SID_RE.match(group) else self._sid_of(conn, group)
+                if sid is not None and sid in have:
+                    return str(role)
+        return None
+
+    def _sid_of(self, conn: Connection, group_dn: str) -> str | None:
+        key = _norm_dn(group_dn)
+        if key not in self._group_sids:
+            try:
+                conn.search(
+                    group_dn, "(objectClass=*)", search_scope=BASE, attributes=["objectSid"]
+                )
+            except LDAPException:
+                return None  # no such group here (or another domain's: give its SID instead)
+            entries = [e for e in conn.response or [] if e.get("type") == "searchResEntry"]
+            raw = entries[0].get("raw_attributes", {}).get("objectSid") if entries else None
+            if not raw:
+                return None
+            self._group_sids[key] = sid_text(bytes(raw[0])).upper()
+        return self._group_sids[key]
+
+    def _user(self, conn: Connection, username: str, dn: str, groups: list[str]) -> DirectoryUser:
+        """``conn`` is bound as the user."""
+        if self._cfg.group_resolution == "token_groups":
+            role = self._token_role(conn, dn)
+        else:
+            role = role_for(tuple(groups), self._cfg.role_groups)  # type: ignore[arg-type]
+        return DirectoryUser(name=username, dn=dn, groups=tuple(groups), role=role)
 
     def authenticate(self, username: str, password: str) -> DirectoryUser | None:
         """The user with their groups when the directory accepts the password; None when it
@@ -135,11 +200,11 @@ class LdapDirectory:
                             f"(sAMAccountName={escape_filter_chars(username)}))"
                         )
                         dn, groups = self._entry(conn, base, SUBTREE, flt)
+                    return self._user(conn, username, dn, groups)
                 except LookupError:
                     return None
                 finally:
                     conn.unbind()
-                return DirectoryUser(name=username, dn=dn, groups=tuple(groups))
 
             # search, then bind as what was found
             service_pw = cfg.bind_password.get_secret_value() if cfg.bind_password else ""
@@ -158,10 +223,15 @@ class LdapDirectory:
             finally:
                 service.unbind()
             try:
-                self._connect(dn, password).unbind()
+                as_user = self._connect(dn, password)
             except LDAPBindError:
                 return None
-            return DirectoryUser(name=username, dn=dn, groups=tuple(groups))
+            try:
+                return self._user(as_user, username, dn, groups)
+            except LookupError:
+                return None
+            finally:
+                as_user.unbind()
         except DirectoryError:
             raise
         except LDAPException as exc:

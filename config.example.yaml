@@ -55,6 +55,8 @@ api:
   #   ca_file: /etc/ogar/ca.pem
   #   user_dn_template: "{username}@example.internal"
   #   role_groups: {analyst: ["CN=SOC,OU=Groups,DC=example,DC=internal"]}
+  #   group_resolution: token_groups   # Active Directory: nested groups and the primary group count
+  # ldap_realms: {}               # further domains by login suffix (user@suffix); see docs/DEPLOYMENT.md
   # tls_cert: /etc/ogar/tls/ogar.crt
   # tls_key: /etc/ogar/tls/ogar.key
 

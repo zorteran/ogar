@@ -38,8 +38,24 @@ podpięcia LDAP/AD).
   bez CA albo po adresie IP — odmowa. **Błąd znaleziony na AD:** konta bez atrybutu
   `userPrincipalName` (logowanie niejawnym UPN) nie były odnajdywane po zalogowaniu — wpis jest
   teraz szukany po UPN albo `sAMAccountName`. Po próbie maszyna wyłączona i cofnięta do stanu
-  sprzed testu. **Niesprawdzone:** grupy zagnieżdżone i grupa podstawowa (nie są w `memberOf`),
-  las z wieloma domenami.
+  sprzed testu.
+- **Grupy zagnieżdżone, grupa podstawowa i las z wieloma domenami** (uzupełnienie ADR-019).
+  Pomiar na GOAD potwierdził, że `memberOf` ich nie widzi, a kontroler domeny głównej nie zna
+  grup użytkownika domeny potomnej. Dodane: `group_resolution: token_groups` (rola z atrybutu
+  `tokenGroups`, grupy jako DN albo SID) i `api.ldap_realms` (katalog wybierany po sufiksie nazwy
+  logowania); podążanie za odesłaniami LDAP jest wyłączone.
+  **LAB (GOAD: `sevenkingdoms.local` + domena potomna `north`):** użytkownik w grupie tylko
+  przez zagnieżdżenie (`Baratheon` ⊂ `Remote Desktop Users`): `memberof` → brak roli,
+  `token_groups` → rola, w obu trybach wiązania; grupa podstawowa `Domain Users` → rola; najwyższa
+  rola wygrywa między grupą bezpośrednią, zagnieżdżoną i podstawową; nieistniejąca zmapowana
+  grupa jest pomijana. Użytkownik domeny potomnej: rola przez grupę swojej domeny (DN i SID)
+  oraz przez **grupę uniwersalną z domeny głównej zmapowaną przez SID** (grupa utworzona na czas
+  testu; zadziałało po wymuszeniu replikacji — sama replikacja w tym labie nie nastąpiła przez
+  25 minut). Logowanie przez API OGAR-a: `stannis.baratheon` → analityk, `tywin.lannister` →
+  viewer, `jon.snow@north…` → lead, `arya.stark@north…` → analityk; `jon.snow` bez sufiksu —
+  odmowa. Po próbie obie maszyny wyłączone i cofnięte do stanu sprzed testu.
+  **Niesprawdzone:** zaufanie między lasami (GOAD ma trzeci, osobny las — nie był uruchamiany),
+  `token_groups` przez LDAPS (TLS sprawdzony wcześniej tylko w trybie `memberof`).
 - **Etykieta „znany kontekst" przy werdykcie** (uzupełnienie ADR-016): fakt nadal nie zmienia
   werdyktu, ale przy hipotezie „potwierdzonej", której ustalenia mają przypięte aktywne fakty,
   raport i UI pokazują, które to fakty. Liczy to program. **LAB:** raport misji o skanowaniu

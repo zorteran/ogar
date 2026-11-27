@@ -892,13 +892,16 @@ class LoginBody(BaseModel):
     password: str = Field(min_length=1, max_length=1024)
 
 
-def _login_state(request: Request) -> tuple[accounts.Throttle, LdapDirectory | None]:
+def _login_state(
+    request: Request,
+) -> tuple[accounts.Throttle, LdapDirectory | None, dict[str, LdapDirectory]]:
     state = request.app.state
     if getattr(state, "login_throttle", None) is None:
+        api = _deps(request).settings.api
         state.login_throttle = accounts.Throttle()
-        ldap = _deps(request).settings.api.ldap
-        state.directory = LdapDirectory(ldap) if ldap is not None else None
-    return state.login_throttle, state.directory
+        state.directory = LdapDirectory(api.ldap) if api.ldap is not None else None
+        state.realms = {realm: LdapDirectory(cfg) for realm, cfg in api.ldap_realms.items()}
+    return state.login_throttle, state.directory, state.realms
 
 
 @app.post("/api/login")
@@ -906,7 +909,7 @@ async def login(request: Request, body: LoginBody) -> dict[str, Any]:
     """Sign in with a local account or, when configured, the directory. Returns a session token
     to send as a bearer token. The reply never says which of name and password was wrong."""
     deps = _deps(request)
-    throttle, directory = _login_state(request)
+    throttle, directory, realms = _login_state(request)
     refused: auth.AuthError | None = None
     async with deps.sessions() as session:
         try:
@@ -917,6 +920,7 @@ async def login(request: Request, body: LoginBody) -> dict[str, Any]:
                 api=deps.settings.api,
                 throttle=throttle,
                 directory=directory,
+                realms=realms,
             )
         except auth.AuthError as exc:
             refused = exc
@@ -955,7 +959,7 @@ async def session_info(request: Request) -> dict[str, Any]:
         "actor": f"{actor.type}:{actor.id}",
         "role": role,
         "auth": settings.api.auth,
-        "directory": settings.api.ldap is not None,
+        "directory": settings.api.ldap is not None or bool(settings.api.ldap_realms),
         "language": settings.language,
         "classification": {
             "levels": list(settings.classification.levels),

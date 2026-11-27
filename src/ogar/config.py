@@ -255,6 +255,11 @@ class LdapConfig(BaseModel):
     user_filter: str = "(sAMAccountName={username})"
     #: attribute of the user entry that lists group DNs
     group_attribute: str = "memberOf"
+    #: how group membership is read. ``memberof``: the attribute above (direct groups only).
+    #: ``token_groups``: Active Directory's computed ``tokenGroups`` - nested groups and the
+    #: primary group count too; role_groups may then also name a group by SID (``S-1-5-21-...``),
+    #: which is the way to map a group of another domain of the forest.
+    group_resolution: Literal["memberof", "token_groups"] = "memberof"
     #: role -> group DNs granting it; the highest matching role wins
     role_groups: dict[Literal["viewer", "analyst", "lead", "admin"], list[str]] = Field(
         default_factory=dict
@@ -296,6 +301,21 @@ class ApiConfig(BaseModel):
     session_hours: float = Field(default=12.0, gt=0, le=24 * 30)
     #: optional directory sign-in next to local accounts
     ldap: LdapConfig | None = None
+    #: further directories, chosen by the suffix of the login name: ``jon@north.example.internal``
+    #: goes to ``ldap_realms["north.example.internal"]``, a name without a known suffix to
+    #: ``ldap``. One entry per domain of a forest, each pointing at a DC of THAT domain: only a
+    #: domain's own controller knows its users' groups (ADR-019).
+    ldap_realms: dict[str, LdapConfig] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _realms(self) -> ApiConfig:
+        for realm in self.ldap_realms:
+            if realm != realm.lower() or not re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,62}", realm):
+                raise ValueError(
+                    f"api.ldap_realms key {realm!r}: a lower-case DNS-style suffix is expected"
+                )
+        return self
+
     tls_cert: Path | None = None
     tls_key: Path | None = None
 

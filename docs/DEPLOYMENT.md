@@ -272,8 +272,29 @@ Albo wyszukanie kontem serwisowym tylko do odczytu (hasło z `OGAR_API__LDAP__BI
 - Konto lokalne o danej nazwie ma pierwszeństwo: katalog jest pytany tylko o nazwy bez konta
   lokalnego.
 - Kto nie należy do żadnej zmapowanej grupy, nie wejdzie (komunikat mówi to wprost).
-- `memberOf` nie zawiera grup zagnieżdżonych ani grupy podstawowej AD — mapuj grupy, do których
-  użytkownicy należą bezpośrednio.
+- `memberOf` nie zawiera grup zagnieżdżonych ani grupy podstawowej AD. W Active Directory ustaw
+  `group_resolution: token_groups` — liczą się wtedy także one; grupę można podać jako DN albo
+  jako SID (`S-1-5-21-…`).
+- Las z kilkoma domenami: jeden katalog na domenę, wybierany po sufiksie nazwy logowania.
+  Każdy musi wskazywać kontroler **tej** domeny (kontroler innej domeny przyjmie hasło, ale nie
+  zna grup użytkownika). Grupę z innej domeny lasu mapuj przez SID.
+
+  ```yaml
+  api:
+    ldap:                                   # nazwy bez sufiksu: tywin
+      url: ldaps://dc01.example.internal:636
+      user_dn_template: "{username}@example.internal"
+      group_resolution: token_groups
+      role_groups: {analyst: ["CN=SOC,OU=Groups,DC=example,DC=internal"]}
+    ldap_realms:
+      north.example.internal:               # nazwy z sufiksem: jon@north.example.internal
+        url: ldaps://dc02.north.example.internal:636
+        user_dn_template: "{username}@north.example.internal"
+        group_resolution: token_groups
+        role_groups:
+          analyst: ["CN=SOC-North,OU=Groups,DC=north,DC=example,DC=internal"]
+          lead: ["S-1-5-21-1111111111-2222222222-3333333333-1105"]   # grupa uniwersalna z domeny głównej
+  ```
 - Lab: `docker compose -f docker-compose.lab.yml --profile ldap up -d ldap` stawia OpenLDAP na
   `ldap://127.0.0.1:1389` z użytkownikami z `lab/ldap/seed.ldif` (wymaga `allow_insecure: true`).
 

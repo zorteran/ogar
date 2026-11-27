@@ -15,15 +15,16 @@ import hmac
 import re
 import secrets
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from typing import Protocol
 
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ogar.audit import log as audit
-from ogar.backends.directory import DirectoryError, LdapDirectory
-from ogar.backends.directory.ldap import role_for
+from ogar.backends.directory import DirectoryError, DirectoryUser
 from ogar.config import ApiConfig
 from ogar.db.models import LoginSessionRow, UserAccountRow
 from ogar.domain.models import Actor
@@ -223,6 +224,24 @@ class Throttle:
 _BAD = "wrong user name or password"
 
 
+class Directory(Protocol):
+    def authenticate(self, username: str, password: str) -> DirectoryUser | None: ...
+
+
+def _pick_directory(
+    name: str, default: Directory | None, realms: Mapping[str, Directory]
+) -> tuple[Directory, str] | None:
+    """Which directory answers for this login name, and the name to ask it about.
+
+    ``user@suffix`` with a configured suffix goes to that realm's directory as ``user``;
+    everything else goes to the default directory unchanged. The session keeps the name as it
+    was typed, so the same account name in two domains stays two different actors."""
+    user, at, suffix = name.rpartition("@")
+    if at and user and suffix in realms:
+        return realms[suffix], user
+    return (default, name) if default is not None else None
+
+
 async def login(
     session: AsyncSession,
     *,
@@ -230,7 +249,8 @@ async def login(
     password: str,
     api: ApiConfig,
     throttle: Throttle,
-    directory: LdapDirectory | None = None,
+    directory: Directory | None = None,
+    realms: Mapping[str, Directory] | None = None,
 ) -> Login:
     """Verify credentials and open a session. Raises :class:`LoginError` (refused),
     :class:`LoginThrottledError` or :class:`DirectoryUnavailableError`. Audited either way; the
@@ -255,10 +275,11 @@ async def login(
         if ok and not account.disabled:
             role = account.role
             account.last_login_at = datetime.now(UTC)
-    elif directory is not None and api.ldap is not None:
+    elif (chosen := _pick_directory(name, directory, realms or {})) is not None:
         origin = "ldap"
+        asked, ask_as = chosen
         try:
-            found = await asyncio.to_thread(directory.authenticate, name, password)
+            found = await asyncio.to_thread(asked.authenticate, ask_as, password)
         except DirectoryError as exc:
             audit.record(
                 session, actor=SYSTEM, action="login.failed", outcome="directory_unavailable",
@@ -268,7 +289,7 @@ async def login(
                 "the directory cannot be reached; sign in with a local account or try later"
             ) from exc
         if found is not None:
-            role = role_for(found.groups, {k: list(v) for k, v in api.ldap.role_groups.items()})
+            role = found.role
             if role is None:
                 throttle.failed(name)
                 audit.record(

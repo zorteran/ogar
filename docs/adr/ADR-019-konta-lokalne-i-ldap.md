@@ -65,3 +65,35 @@ samemu, nie wygasa, a jego wydanie i odebranie to praca administratora przy każ
 - Użytkownik katalogu usunięty z grupy zachowuje dostęp do końca sesji (najwyżej
   `session_hours`); przy pilnym odebraniu dostępu administrator skraca to restartem albo
   wyczyszczeniem tabeli sesji.
+
+## Uzupełnienie 2026-11-27: grupy w Active Directory i las z wieloma domenami
+
+Zmierzone na lesie GOAD (domena główna i potomna, Windows Server):
+
+- `memberOf` zawiera tylko grupy bezpośrednie. Użytkownik należący do grupy przez zagnieżdżenie
+  albo przez grupę podstawową (`Domain Users`) nie dostawał roli.
+- Atrybut `tokenGroups`, który kontroler domeny wylicza dla wpisu użytkownika, zawiera obie.
+  Reguła dopasowania „in chain" (`1.2.840.113556.1.4.1941`) znajduje zagnieżdżenia, ale grupy
+  podstawowej już nie.
+- Kontroler domeny głównej przyjmuje hasło użytkownika domeny potomnej, lecz nie zna jego
+  wpisu (odsyła do innej domeny), a wykaz globalny na tym kontrolerze nie pokazuje jego grup.
+  Grupy użytkownika zna tylko kontroler **jego** domeny.
+
+Decyzje:
+
+1. `api.ldap.group_resolution: token_groups` (domyślnie nadal `memberof`, bo `tokenGroups` jest
+   specyficzne dla AD). Rola wynika wtedy z SID-ów: grupy z `role_groups` podane jako DN są
+   zamieniane na SID jednym odczytem (i zapamiętywane), a grupę można też podać od razu jako SID
+   (`S-1-5-21-…`). To jedyny sposób na zmapowanie grupy z innej domeny lasu — kontroler domeny
+   potomnej nie zamieni DN grupy z domeny głównej na SID.
+2. `api.ldap_realms`: dodatkowe katalogi wybierane po sufiksie nazwy logowania.
+   `jon@north.example.internal` trafia do katalogu `north.example.internal` (pytany o `jon`),
+   nazwa bez znanego sufiksu — do `api.ldap`. Jeden wpis na domenę, każdy wskazuje kontroler tej
+   domeny. Sesja i audyt zachowują nazwę tak, jak została wpisana, więc to samo konto w dwóch
+   domenach to dwie różne osoby.
+3. OGAR nie podąża za odesłaniami LDAP (`auto_referrals` wyłączone): biblioteka wysłałaby
+   poświadczenia użytkownika do serwera wskazanego przez odpowiedź katalogu.
+
+Konsekwencje: zmapowana grupa, której nie da się odnaleźć, jest pomijana (nie blokuje
+logowania pozostałym); członkostwo w grupie uniwersalnej z innej domeny działa dopiero po
+replikacji do wykazu globalnego w domenie użytkownika.
