@@ -176,7 +176,9 @@ wszystkich operacji tego środowiska.
   validation, backtest), `emulation_result` (verdict detected/missed/not_run),
   `detection_feedback` (true/false positive).
 - **env**: dodatkowo `threat_focus` (aktorzy, techniki, raporty istotne dla operacji),
-  `key_terrain`, `baseline` (sekcje: top talkers, usługi, cele, DNS, TLS, UA, auth, procesy).
+  `key_terrain`, `baseline` (sekcje: top talkers, usługi, cele, DNS, TLS, UA, auth, procesy),
+  `asset_profile` (profil jednego IP / hosta: źródło → facet → [(klucz, licznik)], `truncated`,
+  `skipped`; klucz `encja|etykieta`).
 - **threat**: dodatkowo `tactic`, `cti_report`, `ioc` (status active/expired/false_positive,
   sightings). Technika ma `data_sources` = komponenty danych ATT&CK wyprowadzone ze strategii
   detekcji (ATT&CK ≥ 18 nie ma już `x_mitre_data_sources`).

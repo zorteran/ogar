@@ -184,6 +184,22 @@ Nazwę pola Community ID w Arkime system odczytuje z API viewera.
 - **Tryb DCO**: fazy z checklistami liczonymi z faktów, baseline i anomalie (key terrain
   podnosi wynik), SITREP, raport końcowy, pakiet przekazania (ZIP), AAR, eksport/import operacji
   z weryfikacją bezstratności (`digest`).
+- **Profil zachowania zasobu** (`dco/asset_profile.py`): deterministyczny obraz „co jest normalne
+  dla tego hosta / adresu”, obok baseline'u całego środowiska. Encja to adres IP albo nazwa
+  hosta (rodzaj wynika z wartości). Fasety to po jednym zapytaniu grupującym (licznik na klucz,
+  limit 200, bez ograniczenia do datasetu): dla IP `out_ports`, `out_destinations`, `in_ports`,
+  `in_sources`, `dns_names`; dla hosta `processes`, `parent_processes`, `users`,
+  `out_destinations`, `out_ports`. Zapytania idą przez `deps.events.events` (ES|QL albo search,
+  jak w baseline), osobno na każdym źródle zakresu; facet bez pól na źródle, odrzucone zapytanie
+  albo niepełna odpowiedź klastra są zapisane z powodem (`skipped`), facet z pełnym limitem jest
+  oznaczony jako `truncated`. Wynik to węzeł env `asset_profile` (klucz `encja|etykieta`).
+  `compare_profiles` (czysta funkcja) daje klucze `new` i `gone`; lista referencyjna obcięta
+  limitem lub niepełna nie dowodzi, że klucz jest nowy — wtedy trafia do `possibly_new`
+  i `uncertain`, a facet pominięty po którejś stronie do `not_compared`. CLI:
+  `ogar baseline asset-compute | asset-show | asset-diff`; narzędzie workera `asset_profile`
+  (profile `network` i `host`) liczy bieżące okno bez zapisu i porównuje je z zapisanym profilem
+  `reference`; bez niego mówi wprost, że nie ma punktu odniesienia i niczego nie wolno nazwać
+  „nowym” ani „normalnym”.
 
 ## 6. Wdrożenie
 

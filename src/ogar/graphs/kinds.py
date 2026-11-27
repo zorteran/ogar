@@ -233,6 +233,35 @@ class Baseline(Props):
         return data
 
 
+class AssetProfile(Props):
+    """What one address or host did in a time window: per source and facet, count per key.
+
+    Computed by code (``ogar.dco.asset_profile``); a profile labelled ``reference`` is what a
+    later window is compared with. A facet that is absent from ``sources[src]`` was skipped (see
+    ``skipped``) - never read it as "nothing there"."""
+
+    entity: str
+    entity_kind: Literal["ip", "host"]
+    label: str
+    window_from: str
+    window_to: str
+    computed_at: str
+    #: source -> facet -> [[key, count], ...], highest count first
+    sources: dict[str, dict[str, list[tuple[str, int]]]] = Field(default_factory=dict)
+    #: "source/facet" of facets whose answer hit the row limit (the list is cut)
+    truncated: list[str] = Field(default_factory=list)
+    #: "source/facet" (or "source", or "source/facet:incomplete") -> why it is missing or partial
+    skipped: dict[str, str] = Field(default_factory=dict)
+    ledger_ids: list[str] = Field(default_factory=list)
+
+    def dedup_key(self) -> str:
+        return asset_profile_key(self.entity, self.label)
+
+
+def asset_profile_key(entity: str, label: str) -> str:
+    return f"{entity.strip().lower()}|{label.strip().lower()}"
+
+
 class NetworkSegment(Props):
     name: str
     cidrs: list[str] = Field(default_factory=list)
@@ -529,6 +558,7 @@ NODE_KINDS: dict[Graph, dict[str, type[Props]]] = {
         "key_terrain": KeyTerrain,
         "host_inventory": HostInventory,
         "baseline": Baseline,
+        "asset_profile": AssetProfile,
         "existing_rule": ExistingRule,
     },
     Graph.THREAT: {

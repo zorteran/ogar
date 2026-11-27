@@ -339,8 +339,9 @@ async def test_worker_sees_summaries_not_raw_rows(deps: Deps, operation: Operati
     assert "OUTPUT LANGUAGE" in worker_calls[0][1][0]["content"]
     assert "tiny ES|QL subset" in worker_calls[0][1][0]["content"]  # backend fragment by capability
     tool_names = [t["function"]["name"] for t in worker_calls[0][2]]
+    # 14 before asset_profile joined the network profile
     assert (
-        "beacon_stats" in tool_names and "process_tree" not in tool_names and len(tool_names) <= 14
+        "beacon_stats" in tool_names and "process_tree" not in tool_names and len(tool_names) <= 15
     )
 
 
