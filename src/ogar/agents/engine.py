@@ -22,6 +22,7 @@ from ogar.agents.loop import AgentResult
 from ogar.domain.models import SYSTEM, Operation
 from ogar.graphs.kinds import Intent
 from ogar.hunt.events import GRAPH_CHANGES
+from ogar.hunt.lease import mission_lease
 from ogar.hunt.service import HuntError
 from ogar.llm.client import LLMError
 
@@ -55,7 +56,15 @@ async def _drain(queue: asyncio.Queue[str]) -> bool:
 
 
 async def run_mission(deps: Deps, operation: Operation, mission_id: uuid.UUID) -> MissionRun:
-    """Run a mission to closure. Assumes intake already produced hypotheses."""
+    """Run a mission to closure. Assumes intake already produced hypotheses.
+
+    One driver per mission: raises ``MissionBusyError`` (before touching the mission) when
+    another process or task is already running it."""
+    async with mission_lease(deps.sessions, mission_id):
+        return await _run_mission(deps, operation, mission_id)
+
+
+async def _run_mission(deps: Deps, operation: Operation, mission_id: uuid.UUID) -> MissionRun:
     cfg = deps.settings.engine
     hunt = deps.hunt
     run = MissionRun(mission_id=mission_id)

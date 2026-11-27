@@ -188,3 +188,27 @@ async def test_migration_0008_downgrade_drops_proposals_instead_of_activating_th
     async with pg_sessions() as session:
         status = (await session.execute(text("SELECT status FROM asset_fact"))).scalars().all()
         assert status == ["active"]  # existing rows become active
+
+
+async def test_mission_lease_excludes_another_process(
+    pg_sessions: SessionFactory, pg_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The advisory lock, not the in-process guard: a second engine stands in for a second
+    process, and the lock goes away with the connection that took it."""
+    from ogar.hunt import lease
+
+    mission = uuid.uuid4()
+    other_engine = make_engine(pg_url)
+    other = make_session_factory(other_engine)
+    try:
+        async with lease.mission_lease(pg_sessions, mission):
+            monkeypatch.setattr(lease, "_local", set())  # "another process" knows nothing local
+            with pytest.raises(lease.MissionBusyError, match="another process"):
+                async with lease.mission_lease(other, mission):
+                    pass
+            async with lease.mission_lease(other, uuid.uuid4()):  # other missions stay free
+                pass
+        async with lease.mission_lease(other, mission):  # released: the other side may run
+            pass
+    finally:
+        await other_engine.dispose()

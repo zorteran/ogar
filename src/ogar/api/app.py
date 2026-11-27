@@ -53,6 +53,7 @@ from ogar.export.docx import markdown_to_docx
 from ogar.graphs import store
 from ogar.graphs.kinds import GLOBAL_SCOPE, Graph, finding_match_key
 from ogar.hunt import recurring
+from ogar.hunt.lease import MissionBusyError
 from ogar.hunt.service import HuntError, short
 from ogar.knowledge.models import AssetKind, AssetView, FactDraft, FactView
 from ogar.knowledge.reviews import ReviewError, ReviewResult, ReviewView
@@ -347,6 +348,9 @@ async def _drive(deps: Deps, op: Operation, mission_id: uuid.UUID) -> None:
         await roles.run_intake(deps, op, mission_id)
         await run_mission(deps, op, mission_id)
         await build_report(deps, op, mission_id)
+    except MissionBusyError as exc:
+        # someone else is driving it: not a failure of the mission, leave its status alone
+        log.warning("%s", exc)
     except Exception:
         log.exception("mission %s failed", mission_id)
         with suppress(Exception):

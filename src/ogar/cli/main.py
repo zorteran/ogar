@@ -84,6 +84,7 @@ from ogar.graphs.kinds import (
     finding_match_key,
 )
 from ogar.hunt import alerts, recurring
+from ogar.hunt.lease import MissionBusyError
 from ogar.hunt.service import HuntError, short
 from ogar.knowledge.importer import import_facts_csv
 from ogar.knowledge.inventory import sync_assets_from_env
@@ -1509,7 +1510,10 @@ def mission_resume(
             mission_id = uuid.UUID(mission)
             if not (await deps.hunt.snapshot(mission_id)).of("hypothesis"):
                 await roles.run_intake(deps, op, mission_id)
-            run = await run_mission(deps, op, mission_id)
+            try:
+                run = await run_mission(deps, op, mission_id)
+            except MissionBusyError as exc:
+                raise _fail(str(exc)) from exc
             report = await build_report(deps, op, mission_id)
             target = out or Path("var/reports") / f"{mission_id}.md"
             target.parent.mkdir(parents=True, exist_ok=True)
