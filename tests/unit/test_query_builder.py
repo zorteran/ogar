@@ -40,6 +40,7 @@ FIELDS = dict(
     ]
 )
 PFX = 'FROM logs-* | WHERE event.dataset == "x.y"'
+SEP = "\x01"  # joins the values of a multi-valued field for LIKE
 
 
 def build(filters: list[Filter] | None = None, **kw: object) -> str:
@@ -64,7 +65,7 @@ def err(*args: object, **kw: object) -> str:
 
 def test_rows_default_columns() -> None:
     assert build([flt("event.code", "eq", "1")]) == (
-        f'{PFX} AND event.code == "1" | KEEP @timestamp, event.code '
+        f'{PFX} AND MATCH(event.code, "1") | KEEP @timestamp, event.code '
         "| SORT @timestamp DESC | LIMIT 25"
     )
 
@@ -129,7 +130,7 @@ def test_unknown_in_group_by_and_show() -> None:
 
 def test_not_populated_field_still_builds() -> None:
     q = build([flt("host.name", "eq", "a")], populated={"event.code"})
-    assert 'host.name == "a"' in q
+    assert 'MATCH(host.name, "a")' in q
 
 
 def test_name_and_dataset_validation() -> None:
@@ -149,30 +150,39 @@ def test_forbidden_filter_fields() -> None:
 
 
 def test_string_eq_in_ne() -> None:
-    assert 'event.code == "1"' in build([flt("event.code", "eq", "1")])
-    assert 'event.code IN ("1", "3")' in build([flt("event.code", "eq", "1", "3")])
-    assert '(host.name IS NULL OR host.name != "a")' in build([flt("host.name", "ne", "a")])
-    assert '(host.name IS NULL OR NOT host.name IN ("a", "b"))' in build(
+    assert 'MATCH(event.code, "1")' in build([flt("event.code", "eq", "1")])
+    assert '(MATCH(event.code, "1") OR MATCH(event.code, "3"))' in build(
+        [flt("event.code", "eq", "1", "3")]
+    )
+    assert 'NOT MATCH(host.name, "a")' in build([flt("host.name", "ne", "a")])
+    assert 'NOT (MATCH(host.name, "a") OR MATCH(host.name, "b"))' in build(
         [flt("host.name", "ne", "a", "b")]
     )
 
 
 def test_string_quoting() -> None:
     q = build([flt("host.name", "eq", 'a"b\\c')])
-    assert r'host.name == "a\"b\\c"' in q
+    assert r'MATCH(host.name, "a\"b\\c")' in q
     assert "control" in err([flt("host.name", "eq", "a\nb")])
 
 
 def test_like_ops_lowercase_and_escape() -> None:
+    joined = f'TO_LOWER(MV_CONCAT(process.executable, "{SEP}"))'
     q = build([flt("process.executable", "contains", "C:\\Temp")])
-    assert r'TO_LOWER(process.executable) LIKE "*c:\\\\temp*"' in q
+    assert f"{joined} LIKE " + r'"*c:\\\\temp*"' in q
     q = build([flt("process.executable", "starts_with", "A*B?")])
-    assert r'LIKE "a\\*b\\?*"' in q
-    assert 'LIKE "*.exe"' in build([flt("process.executable", "ends_with", ".EXE")])
-    q = build([flt("process.executable", "contains", "a", "b")])
     assert (
-        '(TO_LOWER(process.executable) LIKE "*a*" OR TO_LOWER(process.executable) LIKE "*b*")' in q
+        f"({joined} LIKE "
+        + r'"a\\*b\\?*"'
+        + f" OR {joined} LIKE "
+        + (r'"*' + SEP + r'a\\*b\\?*"')
+        + ")"
+        in q
     )
+    q = build([flt("process.executable", "ends_with", ".EXE")])
+    assert f'({joined} LIKE "*.exe" OR {joined} LIKE "*.exe{SEP}*")' in q
+    q = build([flt("process.executable", "contains", "a", "b")])
+    assert f'({joined} LIKE "*a*" OR {joined} LIKE "*b*")' in q
 
 
 def test_string_comparison_rejected() -> None:
@@ -187,27 +197,27 @@ def test_values_required_and_exists() -> None:
 
 
 def test_number_rendering_and_errors() -> None:
-    assert "destination.port == 80" in build([flt("destination.port", "eq", "80")])
-    assert "destination.port IN (80, 443)" in build([flt("destination.port", "eq", "80", "443")])
-    assert "(destination.port IS NULL OR destination.port != 80)" in build(
-        [flt("destination.port", "ne", "80")]
+    assert "MATCH(destination.port, 80)" in build([flt("destination.port", "eq", "80")])
+    assert "(MATCH(destination.port, 80) OR MATCH(destination.port, 443))" in build(
+        [flt("destination.port", "eq", "80", "443")]
     )
-    assert "destination.port >= 1024" in build([flt("destination.port", "gte", "1024")])
-    assert "event.duration < 1.5" in build([flt("event.duration", "lt", "1.5")])
+    assert "NOT MATCH(destination.port, 80)" in build([flt("destination.port", "ne", "80")])
+    assert "MV_MAX(destination.port) >= 1024" in build([flt("destination.port", "gte", "1024")])
+    assert "MV_MIN(event.duration) < 1.5" in build([flt("event.duration", "lt", "1.5")])
     assert "numeric" in err([flt("destination.port", "eq", "http")])
     assert "numeric" in err([flt("destination.port", "contains", "8")])
     assert "finite" in err([flt("destination.port", "eq", "nan")])
 
 
 def test_ip_rendering() -> None:
-    assert 'source.ip == "1.2.3.4"' in build([flt("source.ip", "eq", "1.2.3.4")])
-    assert 'CIDR_MATCH(source.ip, "10.0.0.0/8")' in build([flt("source.ip", "eq", "10.0.0.0/8")])
+    assert 'MATCH(source.ip, "1.2.3.4")' in build([flt("source.ip", "eq", "1.2.3.4")])
+    assert 'MATCH(source.ip, "10.0.0.0/8")' in build([flt("source.ip", "eq", "10.0.0.0/8")])
     q = build([flt("source.ip", "eq", "10.0.0.0/8", "192.168.0.0/16")])
-    assert 'CIDR_MATCH(source.ip, "10.0.0.0/8", "192.168.0.0/16")' in q
+    assert '(MATCH(source.ip, "10.0.0.0/8") OR MATCH(source.ip, "192.168.0.0/16"))' in q
     q = build([flt("source.ip", "eq", "1.2.3.4", "10.0.0.0/8")])
-    assert '(source.ip == "1.2.3.4" OR CIDR_MATCH(source.ip, "10.0.0.0/8"))' in q
+    assert '(MATCH(source.ip, "1.2.3.4") OR MATCH(source.ip, "10.0.0.0/8"))' in q
     q = build([flt("source.ip", "ne", "10.0.0.0/8")])
-    assert '(source.ip IS NULL OR NOT CIDR_MATCH(source.ip, "10.0.0.0/8"))' in q
+    assert 'NOT MATCH(source.ip, "10.0.0.0/8")' in q
 
 
 def test_ip_errors() -> None:
@@ -220,7 +230,7 @@ def test_ip_errors() -> None:
 
 def test_date_filters() -> None:
     q = build([flt("event.ingested", "gte", "2025-01-01T00:00:00Z")])
-    assert 'event.ingested >= "2025-01-01T00:00:00Z"' in q
+    assert 'MV_MAX(event.ingested) >= "2025-01-01T00:00:00Z"' in q
     assert "timezone" in err([flt("event.ingested", "gt", "2025-01-01T00:00:00")])
     assert "ISO 8601" in err([flt("event.ingested", "gt", "yesterday")])
     assert "date" in err([flt("event.ingested", "eq", "2025-01-01T00:00:00Z")])
@@ -228,10 +238,8 @@ def test_date_filters() -> None:
 
 
 def test_boolean() -> None:
-    assert "tls.established == true" in build([flt("tls.established", "eq", "TRUE")])
-    assert "(tls.established IS NULL OR tls.established != false)" in build(
-        [flt("tls.established", "ne", "false")]
-    )
+    assert "MATCH(tls.established, true)" in build([flt("tls.established", "eq", "TRUE")])
+    assert "NOT MATCH(tls.established, false)" in build([flt("tls.established", "ne", "false")])
     assert "true or false" in err([flt("tls.established", "eq", "yes")])
     assert "boolean" in err([flt("tls.established", "contains", "t")])
 
@@ -255,4 +263,19 @@ def test_limits() -> None:
 
 def test_filters_anded_in_order() -> None:
     q = build([flt("host.name", "eq", "a"), flt("event.code", "eq", "1")])
-    assert 'AND host.name == "a" AND event.code == "1" |' in q
+    assert 'AND MATCH(host.name, "a") AND MATCH(event.code, "1") |' in q
+
+
+def test_multi_valued_semantics_forms() -> None:
+    # text-typed fields are analysed: MATCH would compare tokens, so the old forms stay
+    assert 'process.command_line == "x"' in build([flt("process.command_line", "eq", "x")])
+    # keyword: any value of a multi-valued field, several values OR-ed
+    q = build([flt("event.code", "eq", "a", "b")])
+    assert '(MATCH(event.code, "a") OR MATCH(event.code, "b"))' in q
+    # ranges look at the extreme value
+    assert "MV_MAX(destination.port) > 5" in build([flt("destination.port", "gt", "5")])
+    assert "MV_MIN(destination.port) < 5" in build([flt("destination.port", "lt", "5")])
+    # ip: an address and a CIDR are both MATCH literals
+    q = build([flt("source.ip", "eq", "1.2.3.4", "10.0.0.0/8")])
+    assert q.count("MATCH(source.ip, ") == 2
+    assert 'MATCH(source.ip, "1.2.3.4")' in q and 'MATCH(source.ip, "10.0.0.0/8")' in q

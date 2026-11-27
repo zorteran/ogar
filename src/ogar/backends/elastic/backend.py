@@ -96,7 +96,15 @@ def _unwrap(value: Any) -> Any:
     if isinstance(value, list):
         if not value:
             return None
-        return value[0] if len(value) == 1 else value
+        if len(value) == 1:
+            return value[0]
+        # as ES|QL returns a multi-valued field (from doc values): strings without duplicates
+        # and sorted, numbers sorted; ``fields`` gives them in document order
+        if all(isinstance(v, str) for v in value):
+            return sorted(set(value))
+        if all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in value):
+            return sorted(value)
+        return value
     return value
 
 

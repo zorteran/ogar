@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from collections.abc import Sequence
 from typing import Any
 
 from sqlalchemy import select
@@ -66,6 +67,24 @@ async def _threat(deps: Deps, technique_ids: list[str]) -> list[dict[str, Any]]:
     return artifacts.threat_block(techniques, tactics)
 
 
+def _evidence_source(rows: Sequence[QueryLedgerRow], in_scope: Sequence[str], primary: str) -> str:
+    """The source a finding's evidence came from: where a rule for it has data to match.
+
+    The most frequent source among the SIEM queries behind the finding's observations; a tie
+    goes to the primary source when it is one of them, else to the first by name. Evidence
+    with no usable source (rows from before sources, Arkime only) falls back to the primary."""
+    counts: dict[str, int] = {}
+    for row in rows:
+        name = row.source
+        if name is not None and name in in_scope and row.backend != "arkime":
+            counts[name] = counts.get(name, 0) + 1
+    if not counts:
+        return primary
+    best = max(counts.values())
+    tied = sorted(name for name, n in counts.items() if n == best)
+    return primary if primary in tied else tied[0]
+
+
 async def engineer_detection(
     deps: Deps,
     operation: Operation,
@@ -79,23 +98,10 @@ async def engineer_detection(
 ) -> tuple[uuid.UUID, Built]:
     """Run the detection engineer on one finding; store the candidate and return it.
 
-    ``source`` is the connection the rule is written for (default: the primary source of the
-    operation's environment, which must be in its scope): the probe, field lookup, backtest and
-    the rule's index patterns all use that source and its scope patterns."""
+    ``source`` is the connection the rule is written for: the probe, field lookup, backtest and
+    the rule's index patterns all use that source and its scope patterns. Default: the source the
+    finding's evidence was queried on (see ``_evidence_source``)."""
     cfg = deps.settings.detection
-    try:
-        in_scope = deps.query.sources_for(operation)
-        source_name = source or deps.query.primary_of(operation)
-        if source_name not in in_scope:
-            raise SourceError(
-                f"source {source_name!r} is not in the operation scope "
-                f"(in scope: {', '.join(in_scope)})"
-            )
-        targets = deps.query.targets_for(operation, source_name)
-    except SourceError as exc:
-        raise DetectionError(str(exc)) from exc
-    # remote clusters of the targets where discovery saw ES|QL refused: rules must be EQL there
-    blocked = await deps.events.blocked_clusters(operation, source_name, targets)
     runner = runner or make_runner(cfg)
     snapshot = await deps.hunt.snapshot(mission_id)
     finding = next(
@@ -122,6 +128,24 @@ async def engineer_detection(
                 )
             ).scalars()
         }
+    finding_ledger = [
+        ledger[o.props["ledger_id"]] for o in observations if o.props["ledger_id"] in ledger
+    ]
+    try:
+        in_scope = deps.query.sources_for(operation)
+        source_name = source or _evidence_source(
+            finding_ledger, in_scope, deps.query.primary_of(operation)
+        )
+        if source_name not in in_scope:
+            raise SourceError(
+                f"source {source_name!r} is not in the operation scope "
+                f"(in scope: {', '.join(in_scope)})"
+            )
+        targets = deps.query.targets_for(operation, source_name)
+    except SourceError as exc:
+        raise DetectionError(str(exc)) from exc
+    # remote clusters of the targets where discovery saw ES|QL refused: rules must be EQL there
+    blocked = await deps.events.blocked_clusters(operation, source_name, targets)
     scope = operation.scope
     ctx = QueryContext(operation=operation, actor=ENGINEER, mission_id=mission_id)
     pcap_refs = [
@@ -136,9 +160,6 @@ async def engineer_detection(
         for ref in o.props.get("net_session_refs", [])
         if pcap_refs and ref.get("pcap_evidence_ref") == pcap_refs[0]
     )
-    finding_ledger = [
-        ledger[o.props["ledger_id"]] for o in observations if o.props["ledger_id"] in ledger
-    ]
     uid = uuid.uuid4().hex
     sid = cfg.suricata_sid_base + int(uid[:6], 16) % 900_000
     sigma_feedback_given = False  # the model gets ONE retry on an inconsistent Sigma
@@ -363,7 +384,11 @@ async def engineer_detection(
     )
     system = (
         "\n\n".join(
-            [prompts.load("detection_engineer"), prompts.backend_fragment("elastic", ("esql",))]
+            [
+                prompts.load("detection_engineer"),
+                # where ES|QL is refused the rule is EQL: the ES|QL reference would mislead
+                prompts.backend_fragment("elastic", ("eql",) if blocked else ("esql",)),
+            ]
         )
         + deps.language_directive()
     )

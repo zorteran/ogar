@@ -13,6 +13,9 @@ ES|QL quick reference (Elasticsearch):
 - Keyword fields compare to quoted values, also when they look numeric: event.code == "4624".
 - IP fields: source.ip == "10.1.2.3" or CIDR_MATCH(source.ip, "10.0.0.0/8"). No LIKE,
   STARTS_WITH or wildcards on an IP; TO_STRING(source.ip) before CONCAT.
+- Fields with several values (event.type, event.category, dns.answers.data, related.ip): ==, !=,
+  IN, LIKE and CIDR_MATCH silently skip those events. Write MATCH(event.type, "end") for equality
+  (also IPs and CIDRs: MATCH(related.ip, "10.0.0.0/8")); prefer find_events, which handles it.
 - Never put a backslash in a LIKE pattern: write ? for it, e.g. LIKE "*?Temp?*.exe".
 - Do NOT filter on @timestamp: the time window is applied for you. Do not add a huge LIMIT.
 - Reserved words cannot be aliases: first, last, limit, by, from, where. Use first_seen etc.

@@ -674,6 +674,31 @@ def test_sigma_gate_handles_in_or_and_endpoint_logsources() -> None:
     assert "network sensor" in problem
 
 
+def test_sigma_gate_rejects_all_of_several_exact_values_on_one_field() -> None:
+    # seen live: `destination.port|all: [23, 81, 5555, 2323]` next to a rule saying `in (...)`
+    spec = GOOD_SIGMA.model_copy(
+        update={
+            "selection": {
+                **GOOD_SIGMA.selection,
+                "http.request.method|all": ["GET", "POST"],
+            }
+        }
+    )
+    text = " | ".join(_gate(spec))
+    assert "never matches" in text and "http.request.method" in text
+    # every fragment in one command line is a real condition, and one value is harmless
+    fine = GOOD_SIGMA.model_copy(
+        update={
+            "selection": {
+                **GOOD_SIGMA.selection,
+                "url.original|contains|all": ["/api/", "checkin"],
+                "http.request.method|all": ["GET"],
+            }
+        }
+    )
+    assert not [p for p in _gate(fine) if "never matches" in p]
+
+
 async def test_engineer_gives_sigma_one_retry_then_drops_it_but_keeps_the_rule(
     deps: Deps, operation: Operation
 ) -> None:

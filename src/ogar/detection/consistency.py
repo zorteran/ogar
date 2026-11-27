@@ -264,6 +264,16 @@ def check_sigma(
             )
     if prof.requirements and not cores:
         problems.append("the Sigma selection has no values to match on")
+    for key, value in spec.selection.items():
+        name, _, mods = key.partition("|")
+        parts = mods.lower().split("|") if mods else []
+        exact = not ({"contains", "startswith", "endswith", "re", "cidr"} & set(parts))
+        distinct = {str(v) for v in value} if isinstance(value, list) else set()
+        if "all" in parts and exact and len(distinct) > 1:
+            problems.append(
+                f"never matches: '{key}' requires {len(distinct)} different exact values in the "
+                f"one field {name} at the same time; drop |all to mean any of them"
+            )
     families = {dataset_family(d, sources) for d in prof.datasets}
     logsource = _logsource_problem(spec, families)
     if logsource:

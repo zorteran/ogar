@@ -11,6 +11,7 @@ Documents are flat dicts keyed by dotted ECS field names.
 from __future__ import annotations
 
 import fnmatch
+import ipaddress
 from datetime import datetime
 from typing import Any
 
@@ -43,6 +44,18 @@ from ogar.guard.esql_inspect import Command, Token
 from ogar.guard.scope import cluster_in_scope, target_allowed
 
 Doc = dict[str, Any]
+
+
+def _match_value(cell: Any, wanted: Any) -> bool:
+    """Equality as a term query sees it; a CIDR literal matches the addresses inside it."""
+    if isinstance(wanted, str) and "/" in wanted and isinstance(cell, str):
+        try:
+            return ipaddress.ip_address(cell) in ipaddress.ip_network(wanted, strict=False)
+        except ValueError:
+            pass
+    if isinstance(cell, bool) or isinstance(wanted, bool):
+        return str(cell).lower() == str(wanted).lower()
+    return bool(cell == wanted) or str(cell) == str(wanted)
 
 
 class _Invalid(Exception):
@@ -342,6 +355,63 @@ class MemorySiemBackend:
                     raise _Invalid("unbalanced parentheses in WHERE")
                 pos += 1
                 return value
+            if peek() == "NOT":
+                pos += 1
+                return not factor()
+            if peek() == "MATCH" and pos + 5 < len(toks) and toks[pos + 1].text == "(":
+                # MATCH(field, literal): true when ANY value of the field equals the literal
+                name = need(toks[pos + 2].text.strip("`"))
+                if toks[pos + 3].text != "," or toks[pos + 5].text != ")":
+                    raise _Invalid("memory backend MATCH supports MATCH(field, literal)")
+                wanted = _literal(toks[pos + 4])
+                pos += 6
+                cell = doc.get(name)
+                cells = cell if isinstance(cell, list) else [cell]
+                return any(c is not None and _match_value(c, wanted) for c in cells)
+            texts = [t.text for t in toks[pos : pos + 10]]
+            shape = [x.upper() if x.isidentifier() else x for x in texts]
+            if shape[:4] == ["TO_LOWER", "(", "MV_CONCAT", "("]:
+                # TO_LOWER(MV_CONCAT(field, "sep")) LIKE "pattern": the values joined, lower-cased
+                if len(toks) < pos + 11 or toks[pos + 9].text.upper() != "LIKE":
+                    raise _Invalid("memory backend supports TO_LOWER(MV_CONCAT(f, sep)) LIKE p")
+                name = need(toks[pos + 4].text.strip("`"))
+                sep = str(_literal(toks[pos + 6]))
+                pattern = str(_literal(toks[pos + 10]))
+                pos += 11
+                cell = doc.get(name)
+                if cell is None:
+                    return False
+                cells = cell if isinstance(cell, list) else [cell]
+                joined = sep.join(str(c) for c in cells).lower()
+                return fnmatch.fnmatchcase(joined, pattern)
+            if shape[:2] in (["MV_MAX", "("], ["MV_MIN", "("]) and len(toks) >= pos + 6:
+                # MV_MAX(field) > x / MV_MIN(field) < x: some value satisfies the comparison
+                name = need(toks[pos + 2].text.strip("`"))
+                cmp_op = toks[pos + 4].text
+                bound = _literal(toks[pos + 5])
+                if toks[pos + 3].text != ")" or cmp_op not in (">", ">=", "<", "<="):
+                    raise _Invalid("memory backend supports MV_MAX(f) >|>= x and MV_MIN(f) <|<= x")
+                pick = max if shape[0] == "MV_MAX" else min
+                pos += 6
+                cell = doc.get(name)
+                if cell is None or cell == []:
+                    return False
+                value = pick(cell) if isinstance(cell, list) else cell
+                try:
+                    return bool(
+                        {
+                            ">": value > bound,
+                            ">=": value >= bound,
+                            "<": value < bound,
+                            "<=": value <= bound,
+                        }[cmp_op]
+                    )
+                except TypeError:
+                    return (
+                        str(value) > str(bound)
+                        if cmp_op in (">", ">=")
+                        else str(value) < str(bound)
+                    )
             if pos + 2 >= len(toks):
                 raise _Invalid("incomplete condition in WHERE")
             name = need(toks[pos].text.strip("`"))

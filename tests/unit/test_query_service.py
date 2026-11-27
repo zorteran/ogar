@@ -187,3 +187,25 @@ async def test_backend_failure_is_recorded_as_error(
     assert out.status is QueryStatus.ERROR and out.reason == "connection reset"
     (row,) = await _ledger(sessions)
     assert row.status == "error" and row.evidence_ref is None
+
+
+async def test_memory_backend_match_and_not_match_see_every_value_of_a_list() -> None:
+    backend = MemorySiemBackend(
+        {
+            "logs-x": [
+                {"id": "multi", "event.type": ["connection", "end"]},
+                {"id": "single", "event.type": "connection"},
+            ]
+        }
+    )
+    window = TimeRange(start=T0, end=T0 + timedelta(hours=1))
+
+    async def ids(where: str) -> list[object]:
+        text = f"FROM logs-x | WHERE {where} | KEEP id"
+        out = await backend.execute(
+            QueryRequest(language=QueryLanguage.ESQL, text=text, time_range=window)
+        )
+        return [r[0] for r in out.rows]
+
+    assert await ids('MATCH(event.type, "end")') == ["multi"]
+    assert await ids('NOT MATCH(event.type, "end")') == ["single"]

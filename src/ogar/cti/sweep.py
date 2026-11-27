@@ -5,13 +5,14 @@ are written back to the indicator, and hits become leads for analysts to triage.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
 
 from pydantic import BaseModel, Field
 
 from ogar.agents.deps import Deps
-from ogar.analytics.query_builder import BuildError, EventQuery, Filter
+from ogar.analytics.query_builder import BuildError, EventQuery, Filter, esql_condition
 from ogar.backends.base import BackendError, FieldInfo
 from ogar.domain.models import Actor, Operation, QueryContext
 from ogar.graphs import store
@@ -93,12 +94,17 @@ def _event_query(field: str, ioc_type: str, batch: list[Ioc]) -> EventQuery:
     )
 
 
-def _esql_text(targets: str, field: str, ioc_type: str, batch: list[Ioc]) -> str:
-    values = ", ".join(_q(i.value) for i in batch)
-    # domains also match as a parent of the queried name
-    cond = f"{field} IN ({values})"
-    if ioc_type == "domain":
-        cond += " OR " + " OR ".join(f"{field} LIKE {_q('*.' + i.value)}" for i in batch[:40])
+def _esql_text(
+    targets: str, field: str, ioc_type: str, batch: list[Ioc], fields: Mapping[str, FieldInfo]
+) -> str:
+    # the same filters as the search path, so both match any value of a multi-valued field
+    # (DNS answers, related.*) and a domain also matches as a parent of the queried name
+    # (an ES|QL batch is larger than one filter may hold: one filter set per chunk)
+    filters: list[Filter] = []
+    for start in range(0, len(batch), SEARCH_BATCH):
+        query = _event_query(field, ioc_type, batch[start : start + SEARCH_BATCH])
+        filters += [*query.filters, *query.any_of]
+    cond = esql_condition(filters, fields, joiner="OR")
     return (
         f"FROM {targets} | WHERE {cond} | STATS count = COUNT(*), "
         f"first_seen = MIN(@timestamp), last_seen = MAX(@timestamp) BY {field} "
@@ -125,10 +131,11 @@ async def _sweep_siem_field(
     result: SweepResult,
 ) -> None:
     """One indicator field on one source: batches on the path that works for its targets."""
+    known = await deps.query.fields_for(ctx.operation, src)
     batches = deps.events.events_in_batches(
         ctx,
         iocs,
-        esql_text=lambda batch: _esql_text(targets, field, ioc_type, batch),
+        esql_text=lambda batch: _esql_text(targets, field, ioc_type, batch, known),
         query=lambda batch: _event_query(field, ioc_type, batch),
         esql_batch=BATCH,
         search_batch=SEARCH_BATCH,

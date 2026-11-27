@@ -57,6 +57,8 @@ Doc = dict[str, Any]
 PRIMARY_ONLY_ENV = {"prod": ResolvedEnvironment("prod", ("central",), "central")}
 ALL_ENV = {"prod": ResolvedEnvironment("prod", ("central", "sonda", "ghost"), "central")}
 WINDOW = TimeRange(start=T0, end=T0 + timedelta(minutes=5))
+SEP = "\x01"  # joins the values of a multi-valued field for LIKE
+DNS_JOINED = f'TO_LOWER(MV_CONCAT(dns.question.name, "{SEP}"))'
 SONDA_ONLY_IP = "198.51.100.50"
 CENTRAL_ONLY_IP = "198.51.100.9"
 
@@ -267,12 +269,13 @@ async def test_sweep_single_source_sends_the_queries_it_always_sent(
     assert {r.language for r in rows} == {"esql"} and set(sources_of(rows)) == {"central"}
     assert sorted(texts(rows)) == sorted(
         [
-            f'FROM logs-* | WHERE source.ip IN ("198.51.100.200", "{C2}") | {STATS} BY source.ip '
-            "| SORT count DESC",
-            f'FROM logs-* | WHERE destination.ip IN ("198.51.100.200", "{C2}") | {STATS} '
-            "BY destination.ip | SORT count DESC",
-            'FROM logs-* | WHERE dns.question.name IN ("example.test") OR dns.question.name '
-            f'LIKE "*.example.test" | {STATS} BY dns.question.name | SORT count DESC',
+            'FROM logs-* | WHERE (MATCH(source.ip, "198.51.100.200") '
+            f'OR MATCH(source.ip, "{C2}")) | {STATS} BY source.ip | SORT count DESC',
+            'FROM logs-* | WHERE (MATCH(destination.ip, "198.51.100.200") '
+            f'OR MATCH(destination.ip, "{C2}")) | {STATS} BY destination.ip | SORT count DESC',
+            'FROM logs-* | WHERE (MATCH(dns.question.name, "example.test") OR '
+            f'({DNS_JOINED} LIKE "*.example.test" OR {DNS_JOINED} LIKE "*.example.test{SEP}*")) '
+            f"| {STATS} BY dns.question.name | SORT count DESC",
         ]
     )
     assert sorted((s.value, s.count, s.where) for s in result.sightings) == [

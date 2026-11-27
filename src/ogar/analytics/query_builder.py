@@ -168,27 +168,71 @@ def _like_escape(value: str) -> str:
     return re.sub(r"([*?\\])", r"\\\1", value)
 
 
-def _in_or_eq(field: str, literals: Sequence[str]) -> str:
+def _group(parts: Sequence[str]) -> str:
+    return parts[0] if len(parts) == 1 else "(" + " OR ".join(parts) + ")"
+
+
+# ES|QL comparison operators (==, !=, IN, LIKE, <, CIDR_MATCH ...) yield null for a multi-valued
+# field, so a WHERE built from them silently drops every such document - in ECS that is most of
+# ``event.type`` / ``event.category``, DNS answers, ``related.*``. The Search API matches when ANY
+# value matches. The ES|QL rendering therefore uses forms with the same any-value meaning:
+#   equality   MATCH(field, value)   - a Lucene term query, still pushed down to the index
+#   ranges     MV_MAX / MV_MIN       - "some value > x" is "the largest value > x"
+#   LIKE       over MV_CONCAT        - values joined with a separator no value can contain
+# MATCH on an analysed (text) field would compare tokens, so those keep ``==`` (single-valued
+# meaning; analysed fields are not multi-valued in practice).
+
+#: joins the values of one field for LIKE; filter values cannot contain control characters
+_MV_SEP = "\x01"
+
+
+def _any_eq(field: str, literals: Sequence[str], *, exact: bool) -> str:
+    if exact:
+        return _group([f"MATCH({field}, {x})" for x in literals])
     if len(literals) == 1:
         return f"{field} == {literals[0]}"
     return f"{field} IN ({', '.join(literals)})"
 
 
-def _group(parts: Sequence[str]) -> str:
-    return parts[0] if len(parts) == 1 else "(" + " OR ".join(parts) + ")"
+def _none_eq(field: str, literals: Sequence[str], *, exact: bool) -> str:
+    """No value equals any literal; documents without the field match (null-safe)."""
+    if exact:
+        return f"NOT {_any_eq(field, literals, exact=True)}"
+    neg = (
+        f"{field} != {literals[0]}"
+        if len(literals) == 1
+        else f"NOT {_any_eq(field, literals, exact=False)}"
+    )
+    return f"({field} IS NULL OR {neg})"
 
 
-def _string_expr(f: str, op: str, values: Sequence[str]) -> str:
+def _any_compare(field: str, op: str, literals: Sequence[str]) -> str:
+    agg = "MV_MAX" if op in ("gt", "gte") else "MV_MIN"
+    return _group([f"{agg}({field}) {_COMPARE[op]} {x}" for x in literals])
+
+
+def _like_literal(pattern: str) -> str:
+    return '"' + pattern.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _string_expr(f: str, op: str, values: Sequence[str], exact: bool) -> str:
     if op in _COMPARE:
         raise BuildError(f"Field '{f}' is a string; use eq/ne/contains/starts_with/ends_with.")
     if op in ("eq", "ne"):
         lits = [_quote(v) for v in values]
-        if op == "eq":
-            return _in_or_eq(f, lits)
-        neg = f"{f} != {lits[0]}" if len(lits) == 1 else f"NOT {f} IN ({', '.join(lits)})"
-        return f"({f} IS NULL OR {neg})"
-    tmpl = _LIKE_PATTERN[op]
-    parts = [f"TO_LOWER({f}) LIKE {_quote(tmpl.format(_like_escape(v.lower())))}" for v in values]
+        return _any_eq(f, lits, exact=exact) if op == "eq" else _none_eq(f, lits, exact=exact)
+    joined = f'TO_LOWER(MV_CONCAT({f}, "{_MV_SEP}"))'
+    parts: list[str] = []
+    for v in values:
+        _quote(v)  # rejects control characters
+        needle = _like_escape(v.lower())
+        if op == "contains":
+            patterns = [f"*{needle}*"]
+        elif op == "starts_with":
+            patterns = [f"{needle}*", f"*{_MV_SEP}{needle}*"]
+        else:
+            patterns = [f"*{needle}", f"*{needle}{_MV_SEP}*"]
+        parts.extend(f"{joined} LIKE {_like_literal(p)}" for p in patterns)
     return _group(parts)
 
 
@@ -208,16 +252,15 @@ def _parse_numbers(f: str, values: Sequence[str]) -> list[int | float]:
     return nums
 
 
-def _number_expr(f: str, op: str, values: Sequence[str]) -> str:
+def _number_expr(f: str, op: str, values: Sequence[str], exact: bool) -> str:
     if op in _LIKE_PATTERN:
         raise BuildError(f"Field '{f}' is numeric; use eq/ne/gt/gte/lt/lte.")
     nums = [repr(n) if isinstance(n, float) else str(n) for n in _parse_numbers(f, values)]
     if op == "eq":
-        return _in_or_eq(f, nums)
+        return _any_eq(f, nums, exact=True)
     if op == "ne":
-        neg = f"{f} != {nums[0]}" if len(nums) == 1 else f"NOT {f} IN ({', '.join(nums)})"
-        return f"({f} IS NULL OR {neg})"
-    return _group([f"{f} {_COMPARE[op]} {n}" for n in nums])
+        return _none_eq(f, nums, exact=True)
+    return _any_compare(f, op, nums)
 
 
 _IP_ONLY_EQ = (
@@ -247,19 +290,13 @@ def _parse_ips(f: str, values: Sequence[str]) -> tuple[list[str], list[str]]:
     return ips, nets
 
 
-def _ip_expr(f: str, op: str, values: Sequence[str]) -> str:
+def _ip_expr(f: str, op: str, values: Sequence[str], exact: bool) -> str:
     if op not in ("eq", "ne"):
         raise BuildError(_IP_ONLY_EQ.format(f=f))
     plain, cidrs = _parse_ips(f, values)
-    ips = [_quote(v) for v in plain]
-    nets = [_quote(v) for v in cidrs]
-    parts: list[str] = []
-    if ips:
-        parts.append(_in_or_eq(f, ips))
-    if nets:
-        parts.append(f"CIDR_MATCH({f}, {', '.join(nets)})")
-    pos = _group(parts)
-    return pos if op == "eq" else f"({f} IS NULL OR NOT {pos})"
+    # MATCH on an ip field takes an address or a CIDR
+    lits = [_quote(v) for v in (*plain, *cidrs)]
+    return _any_eq(f, lits, exact=True) if op == "eq" else _none_eq(f, lits, exact=True)
 
 
 def _parse_dates(f: str, values: Sequence[str]) -> list[str]:
@@ -277,10 +314,10 @@ def _parse_dates(f: str, values: Sequence[str]) -> list[str]:
     return out
 
 
-def _date_expr(f: str, op: str, values: Sequence[str]) -> str:
+def _date_expr(f: str, op: str, values: Sequence[str], exact: bool) -> str:
     if op not in _COMPARE:
         raise BuildError(f"Field '{f}' is a date; use gt/gte/lt/lte/exists/missing.")
-    return _group([f"{f} {_COMPARE[op]} {_quote(v)}" for v in _parse_dates(f, values)])
+    return _any_compare(f, op, [_quote(v) for v in _parse_dates(f, values)])
 
 
 def _parse_bools(f: str, values: Sequence[str]) -> list[str]:
@@ -292,13 +329,11 @@ def _parse_bools(f: str, values: Sequence[str]) -> list[str]:
     return lits
 
 
-def _bool_expr(f: str, op: str, values: Sequence[str]) -> str:
+def _bool_expr(f: str, op: str, values: Sequence[str], exact: bool) -> str:
     if op not in ("eq", "ne"):
         raise BuildError(f"Field '{f}' is boolean; use eq/ne with true or false.")
     lits = _parse_bools(f, values)
-    if op == "eq":
-        return _group([f"{f} == {x}" for x in lits])
-    return "(" + f"{f} IS NULL OR " + " AND ".join(f"{f} != {x}" for x in lits) + ")"
+    return _any_eq(f, lits, exact=True) if op == "eq" else _none_eq(f, lits, exact=True)
 
 
 _RENDER = {
@@ -335,7 +370,24 @@ def _render_filter(
     name = flt.field
     if flt.op in ("exists", "missing"):
         return f"{name} IS NOT NULL" if flt.op == "exists" else f"{name} IS NULL"
-    return _RENDER[family](name, flt.op, flt.values)
+    # MATCH needs an exact (non-analysed) mapping everywhere the field exists
+    exact = not (set(_info.types) & _TEXT_ONLY)
+    return _RENDER[family](name, flt.op, flt.values, exact)
+
+
+def esql_condition(
+    filters: Sequence[Filter], fields: Mapping[str, FieldInfo], *, joiner: str = "AND"
+) -> str:
+    """Filters as one ES|QL condition, for query text that is assembled outside ``render_esql``.
+
+    Same type checks and the same any-value meaning for multi-valued fields as the structured
+    renderer; ``joiner`` is AND or OR."""
+    if joiner not in ("AND", "OR"):
+        raise ValueError(joiner)
+    parts = [_render_filter(flt, fields, None) for flt in filters]
+    if not parts:
+        raise BuildError("At least one filter is needed.")
+    return parts[0] if len(parts) == 1 else "(" + f" {joiner} ".join(parts) + ")"
 
 
 class EventQuery(BaseModel):

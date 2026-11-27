@@ -292,7 +292,7 @@ def test_render_esql_extensions() -> None:
 
     assert esql(dataset=None) == ("FROM logs-* | KEEP @timestamp | SORT @timestamp DESC | LIMIT 25")
     assert esql(dataset=None, stats_only=True, filters=[flt("host.name", "eq", "a")]) == (
-        'FROM logs-* | WHERE host.name == "a" | STATS first_seen = MIN(@timestamp), '
+        'FROM logs-* | WHERE MATCH(host.name, "a") | STATS first_seen = MIN(@timestamp), '
         "last_seen = MAX(@timestamp), count = COUNT(*)"
     )
     out = esql(
@@ -301,7 +301,7 @@ def test_render_esql_extensions() -> None:
         sort=("event.duration", "asc"),
     )
     assert out == (
-        'FROM logs-* | WHERE event.dataset == "x.y" AND (host.name == "a" OR destination.port == 1) '
+        'FROM logs-* | WHERE event.dataset == "x.y" AND (MATCH(host.name, "a") OR MATCH(destination.port, 1)) '
         "| KEEP @timestamp, host.name, destination.port, event.duration "
         "| SORT event.duration ASC | LIMIT 25"
     )

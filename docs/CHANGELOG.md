@@ -8,6 +8,45 @@ Testy: 277 jednostkowych/kontraktowych/architektury + 22 integracyjne; ruff i my
 Legenda weryfikacji: **LAB** = sprawdzone na labie z prawdziwym modelem i prawdziwymi usługami;
 **TEST** = tylko testy automatyczne (mock LLM / atrapa API).
 
+## Domknięcie kierunków A–C próbami na żywo — 2026-11-27
+
+Cztery pozycje oznaczone wcześniej jako niesprawdzone. Trzy z nich znalazły błędy.
+
+- **Pola wielowartościowe w ES|QL — błąd w głównej drodze zapytań od Etapu 1.** Operatory ES|QL
+  (`==`, `!=`, `IN`, `LIKE`, `<`, `CIDR_MATCH`) dla pola z kilkoma wartościami dają `null`, więc
+  `WHERE` po cichu pomijał takie dokumenty. Na danych labu `event.type == "connection"` zwracało
+  480 z 1831 zdarzeń; dotyczy też `event.category`, odpowiedzi DNS, `related.*`. Renderer ES|QL
+  (`find_events` i pozostałe narzędzia strukturalne, `first_seen`, sweep IOC) używa teraz form
+  o znaczeniu „którakolwiek wartość": `MATCH(pole, wartość)`, `MV_MAX`/`MV_MIN`, `LIKE` na
+  `MV_CONCAT` — jak droga `_search`. Szczegóły i koszt: uzupełnienie ADR-015. Sweep IOC w ES|QL
+  dopasowuje teraz poddomeny dla całej partii (wcześniej tylko dla pierwszych 40 domen).
+  Prompt ES|QL uprzedza model o tej pułapce przy ręcznie pisanych zapytaniach. **LAB:** test
+  parytetu na ES 9.3 ma 23 nowe przypadki z polami wielowartościowymi (72 łącznie); `MATCH`
+  sprawdzony także przez CCS. Grupowanie było zgodne w obu językach — zapis w ADR-015 poprawiony.
+- **Detekcja na źródle innym niż główne — inżynier pisał regułę dla złego źródła.** Bez
+  `--source` wybierał źródło główne, choć dowody ustalenia pochodziły z innego: reguła trafiała
+  w puste indeksy i backtest ją odrzucał. Teraz domyślne źródło wynika z zapytań stojących za
+  ustaleniem (`detection/engineer.py::_evidence_source`). Tam, gdzie reguła musi być w EQL,
+  model dostaje ściągę EQL zamiast ściągi ES|QL (`prompts/backends/elastic_eql.md`) — bez niej
+  Qwen 27B nie złożył poprawnego zapytania w 12 krokach. **LAB:** operacja z dwoma źródłami
+  (lab główny + klaster na licencji Basic jako źródło dodatkowe), misja o skanowaniu: 8 zapytań
+  kopertą, ustalenie na `sonda02`; kandydat reguły EQL ze źródłem `basic`, backtest 4 trafienia,
+  wszystkie na ustaleniu; żądanie zapisu do Kibany dla źródła bez Kibany odrzucone z jasnym
+  komunikatem. **Niesprawdzone:** zapis reguły do drugiej, osobnej Kibany (lab ma jedną).
+- Sigma z `pole|all: [a, b]` dla dokładnych wartości (nigdy nie pasuje) jest odrzucana przez
+  kontrolę spójności; zauważone w tej samej próbie.
+- **UI:** akceptacja propozycji faktu (fakt aktywny, autor = akceptujący, `proposed_by`
+  zachowane) i widok roli viewer (przyciski zapisu nieaktywne; API odpowiada 403 na akceptację,
+  odrzucenie i dodanie faktu, 401 bez tokenu). **LAB (przeglądarka).**
+- **Wpływ faktu na werdykt.** Eval `neg-host-schtasks-envwide` z faktem i bez, po poprawce
+  obcinania: 6/6. Dodatkowy eksperyment parowany (hipoteza wprost o `inventory.ps1`, 3 przebiegi
+  na wariant): blok `KNOWN ASSETS` trafia do wyników narzędzi, ustalenia cytują fakt i porównują
+  dane z oczekiwanym zachowaniem (w tym wskazują odstępstwa: rodzic `cmd.exe`, nieregularny
+  interwał), fakt jest przypięty do ustalenia. **Werdykt hipotezy nie zmienia się** (3/3
+  „potwierdzona" w obu wariantach), a ważność ustalenia o skrypcie była `info`/`low` także bez
+  faktu. To zgodne z ADR-013 (fakt jest kontekstem, nie wyłączeniem); czy fakt ma móc zmieniać
+  werdykt, jest decyzją właściciela.
+
 ## Gotowość do pilotażu: sondy bez ES|QL, wiele sond, Arkime per sonda — 2026-11-27
 
 Decyzje: [ADR-015](adr/ADR-015-zapytania-bez-esql-i-arkime-per-sonda.md).

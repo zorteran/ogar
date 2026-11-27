@@ -95,8 +95,8 @@ async def test_find_events_groups_and_lists(deps: Deps, operation: Operation) ->
     rows = await _ledger(deps, mission.id)
     assert len(rows) == 2 and all(r.status == "ok" for r in rows)
     assert (
-        "destination.port == 443" in rows[-1].query_text
-        or "destination.port == 443" in rows[0].query_text
+        "MATCH(destination.port, 443)" in rows[-1].query_text
+        or "MATCH(destination.port, 443)" in rows[0].query_text
     )
 
 

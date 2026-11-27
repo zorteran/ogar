@@ -26,6 +26,7 @@ from ogar.analytics.query_builder import (
     Filter,
     Op,
     build_events_query,
+    esql_condition,
 )
 from ogar.analytics.render import render_cell, render_outcome, short_id, with_hint
 from ogar.backends.base import LOCAL_CLUSTER, FieldInfo, NetSession, QueryLanguage, cluster_of
@@ -927,14 +928,15 @@ def build_worker_tools(ctx: WorkerContext, profile: str) -> list[Tool]:
     async def first_seen(args: FirstSeenArgs) -> str:
         src = await ctx.pick_source(_dataset(args.dataset), _src(args))
         targets = ctx.from_for(src)
+        flt = Filter(field=_field(args.field), op="eq", values=[args.value])
+        try:
+            cond = esql_condition([flt], await ctx.fields(src))
+        except BuildError as exc:
+            raise ToolError(str(exc)) from exc
         outcome, _ = await ctx.events(
-            EventQuery(
-                dataset=args.dataset,
-                filters=[Filter(field=_field(args.field), op="eq", values=[args.value])],
-                stats_only=True,
-            ),
+            EventQuery(dataset=args.dataset, filters=[flt], stats_only=True),
             f"FROM {targets} | WHERE event.dataset == {_quote(_dataset(args.dataset))} "
-            f"AND {_field(args.field)} == {_quote(args.value)} "
+            f"AND {cond} "
             "| STATS first_seen = MIN(@timestamp), last_seen = MAX(@timestamp), count = COUNT(*)",
             source=src,
             targets=targets,

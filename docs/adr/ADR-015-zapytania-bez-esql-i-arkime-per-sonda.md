@@ -78,8 +78,16 @@ Jedno wywołanie = jedna droga dla wszystkich celów; wyniki z dwóch dróg nie 
 - Pola wyłącznie tekstowe (`text`, bez podpola `keyword`) są w kopercie odrzucane dla wszystkich
   operatorów tekstowych: `term` porównuje tokeny, a nie zapisany napis, więc po cichu nie znalazłby
   niczego. ES|QL takie porównanie wykonuje; to jedyna świadoma różnica zakresu.
-- Grupowanie po polu wielowartościowym: ES|QL tworzy jedną grupę na zestaw wartości, `composite`
-  osobny kubełek na każdą wartość. Niesprawdzone testem parytetu.
+- **Pola wielowartościowe** (uzupełnienie 2026-11-27, zmierzone na ES 9.3). Grupowanie działa
+  w obu językach tak samo: wiersz trafia do grupy każdej swojej wartości. Inaczej było z filtrami:
+  operatory ES|QL (`==`, `!=`, `IN`, `LIKE`, `<`, `CIDR_MATCH`) dla pola z kilkoma wartościami dają
+  `null`, więc `WHERE` po cichu pomijał takie dokumenty — w danych labu `event.type ==
+  "connection"` zwracało 480 z 1831 zdarzeń. Search API dopasowuje, gdy pasuje **którakolwiek**
+  wartość. Renderer ES|QL używa teraz form o tym samym znaczeniu: równość to `MATCH(pole,
+  wartość)` (zapytanie termowe, nadal wykonywane w indeksie), zakresy to `MV_MAX`/`MV_MIN`, a
+  `LIKE` działa na `MV_CONCAT`. Koszt: zakresy i `LIKE` nie są spychane do indeksu. Wymaga
+  funkcji `MATCH` (ES 8.18+/9.x). Pola analizowane (`text`) zostają przy `==`.
+  Ręcznie pisany ES|QL (`esql_query`) ma stare znaczenie operatorów; prompt o tym uprzedza.
 - Stronicowanie `composite` to kilka żądań HTTP na jeden wiersz ledgera.
 - Te same zapytania w obu językach muszą dawać te same wiersze — pilnuje tego test parytetu na
   prawdziwym Elasticsearchu (`tests/integration/test_dsl_parity.py`).

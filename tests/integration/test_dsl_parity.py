@@ -39,8 +39,11 @@ TEMPLATE = {
                         "code": {"type": "keyword"},
                         "duration": {"type": "long"},
                         "ended": {"type": "date"},
+                        "type": {"type": "keyword"},
                     }
                 },
+                "related": {"properties": {"ip": {"type": "ip"}}},
+                "sizes": {"type": "long"},
                 "host": {"properties": {"name": {"type": "keyword"}}},
                 "source": {"properties": {"ip": {"type": "ip"}}},
                 "destination": {"properties": {"port": {"type": "long"}}},
@@ -73,6 +76,18 @@ def docs() -> list[dict[str, Any]]:
         if i % 8:
             d["event"]["duration"] = i * 10
             d["event"]["ended"] = (START + timedelta(hours=i)).isoformat()
+        # multi-valued fields: a list in two thirds of the documents, a scalar or nothing else
+        if i % 3 == 0:
+            d["event"]["type"] = ["connection", "end"]
+            d["related"] = {"ip": [f"10.{i % 3}.0.{i % 7 + 1}", f"192.168.0.{i % 4 + 1}"]}
+            d["sizes"] = [i % 5, 100 + i % 7]
+        elif i % 3 == 1:
+            d["event"]["type"] = "start"
+            d["related"] = {"ip": f"172.16.0.{i % 4 + 1}"}
+            d["sizes"] = 50 + i % 3
+        elif i % 2:
+            d["event"]["type"] = ["Connection", "denied", "end-user"]
+            d["sizes"] = [7, 7, 300]
         out.append(d)
     return out
 
@@ -150,6 +165,34 @@ CASES: dict[str, EventQuery] = {
         any_of=[f("event.code", "eq", "4600"), f("event.code", "eq", "4601")],
         limit=100,
     ),
+    # multi-valued fields: a condition holds when ANY value satisfies it, in both languages
+    "mv_eq": q(filters=[f("event.type", "eq", "end")], limit=100),
+    "mv_eq_two": q(filters=[f("event.type", "eq", "start", "denied")], limit=100),
+    "mv_ne": q(filters=[f("event.type", "ne", "end")], limit=100),
+    "mv_ne_two": q(filters=[f("event.type", "ne", "end", "start")], limit=100),
+    "mv_contains": q(filters=[f("event.type", "contains", "CONN")], limit=100),
+    "mv_starts_with": q(filters=[f("event.type", "starts_with", "den")], limit=100),
+    "mv_starts_first": q(filters=[f("event.type", "starts_with", "conn")], limit=100),
+    "mv_ends_with": q(filters=[f("event.type", "ends_with", "nd")], limit=100),
+    "mv_ends_last": q(filters=[f("event.type", "ends_with", "-user")], limit=100),
+    "mv_ip_eq": q(filters=[f("related.ip", "eq", "192.168.0.2")], limit=100),
+    "mv_ip_cidr": q(filters=[f("related.ip", "eq", "192.168.0.0/24")], limit=100),
+    "mv_ip_ne_cidr": q(filters=[f("related.ip", "ne", "10.0.0.0/8")], limit=100),
+    "mv_num_eq": q(filters=[f("sizes", "eq", "7")], limit=100),
+    "mv_num_ne": q(filters=[f("sizes", "ne", "7", "51")], limit=100),
+    "mv_num_gt": q(filters=[f("sizes", "gt", "102")], limit=100),
+    "mv_num_lte": q(filters=[f("sizes", "lte", "1")], limit=100),
+    "mv_num_between": q(filters=[f("sizes", "gt", "10"), f("sizes", "lt", "60")], limit=100),
+    "mv_any_of": q(any_of=[f("event.type", "eq", "denied"), f("sizes", "gte", "106")], limit=100),
+    "mv_show": q(
+        filters=[f("event.code", "eq", "4602")], show=["event.type", "related.ip", "sizes"]
+    ),
+    "mv_group": q(group_by=["event.type"], limit=100),
+    "mv_group_two": q(group_by=["event.type", "host.name"], limit=100),
+    "mv_group_ip_filtered": q(
+        group_by=["related.ip"], filters=[f("event.type", "eq", "end")], limit=1000
+    ),
+    "mv_group_num": q(group_by=["sizes"], limit=1000),
     "stats_all": q(stats_only=True),
     "stats_filtered": q(stats_only=True, filters=[f("host.name", "eq", "Host-2")]),
     "stats_empty": q(stats_only=True, filters=[f("host.name", "eq", "nope")]),
@@ -167,6 +210,10 @@ def as_rows(result: QueryResult) -> list[dict[str, Any]]:
 
 
 def _norm(value: Any) -> Any:
+    if isinstance(
+        value, list
+    ):  # multi-valued cell: the order of values is not part of the contract
+        return sorted((_norm(v) for v in value), key=repr)
     if isinstance(value, str) and len(value) >= 19 and value[4] == "-" and value[10] == "T":
         return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(UTC).isoformat()
     return value
