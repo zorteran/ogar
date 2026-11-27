@@ -468,7 +468,15 @@ async def probe(cfg: SourceConfig) -> ProbeResult:
             remotes = await backend.remote_clusters()
             result.remote_clusters = [r.model_dump(mode="json") for r in remotes]
         except BackendError as exc:
-            result.notes.append(f"remote clusters could not be listed: {exc}")
+            # a plain read key cannot list them on some versions: not an error of the source
+            result.notes.append(
+                "remote clusters are not visible to this key"
+                + (
+                    " (it lacks the cluster privilege 'monitor')"
+                    if "unauthorized" in str(exc)
+                    else ""
+                )
+            )
         now = datetime.now(UTC)
         patterns = ["*", *[f"{r['alias']}:*" for r in result.remote_clusters if r.get("alias")]]
         report = await backend.discover(
