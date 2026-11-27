@@ -140,6 +140,9 @@ def test_review_and_proposal_vocabulary_is_translated() -> None:
         *(f"knowledge.kind.{k}" for k in ("host", "ip", "cidr", "account", "process", "domain")),
         *(f"knowledge.kind_hint.{k}" for k in ("process", "domain")),
         *(f"knowledge.state_{s}" for s in ("active", "proposed", "expired", "revoked", "rejected")),
+        *(f"assessment.{v}" for v in ("malicious", "explained", "unassessed")),
+        *(f"assessment.hint.{v}" for v in ("malicious", "explained", "unassessed")),
+        "alerts.verdict.explained",
     }
     assert sorted(wanted - keys) == []
     review = (WEB / "js" / "review.js").read_text(encoding="utf-8")

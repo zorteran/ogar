@@ -105,6 +105,22 @@ function intentBlock(ctx, m, intent, selected) {
       : h("div", { class: "faint obs-none" }, intent.props.status === "done" || intent.props.status === "failed" ? t("mission.no_observations") : t("mission.intent_running")));
 }
 
+const ASSESSMENT_LOOK = { malicious: ["red", "diamond"], explained: ["blue", "check"], unassessed: ["grey", "half"] };
+
+/** Second axis of ADR-023: shown only for a supported hypothesis (the server sends null otherwise). */
+function assessmentBadge(hyp) {
+  const value = hyp.assessment;
+  if (!value || !ASSESSMENT_LOOK[value]) return null;
+  const [tone, glyph] = ASSESSMENT_LOOK[value];
+  const node = ui.tag(tk("assessment", value), tone, glyph);
+  node.title = `${t("assessment.tooltip")} ${tk("assessment.hint", value)}`;
+  node.dataset.assessment = value;
+  return node;
+}
+
+/** Fact refs that explain a hypothesis or finding, as links to the knowledge screen. */
+const explainedByLinks = (ctx, refs) => h("span", { class: "row wrapping", style: { gap: "4px" } }, refs.map((f) => ui.chip(f, { class: "mono", href: ctx.href("knowledge", { fact: f }), title: t("assessment.open_fact") })));
+
 function hypothesisCard(ctx, m, hyp, selected) {
   const p = hyp.props;
   const gaps = m.gapsOf(hyp);
@@ -117,12 +133,14 @@ function hypothesisCard(ctx, m, hyp, selected) {
     : null;
   return h("article", { class: ["hyp", `verdict-${p.status}`], "aria-label": `${tk("kind", "hypothesis")} ${hyp.ref}` },
     h("header", { class: "hyp-head", ...navAttrs(ctx, hyp, selected) },
-      h("div", { class: "row wrapping" }, ui.badge("verdict", p.status), h("span", { class: "mono faint" }, hyp.ref), techniques(ctx, p.technique_ids),
+      h("div", { class: "row wrapping" }, ui.badge("verdict", p.status), assessmentBadge(hyp), h("span", { class: "mono faint" }, hyp.ref), techniques(ctx, p.technique_ids),
         gaps.length ? h("span", { class: "badge tone-violet", title: t("mission.gaps_limit") }, icon("eyeoff"), tn("n.gaps", gaps.length)) : null,
         known,
         h("span", { class: "spacer" }), ui.actor(hyp.created_by)),
       h("p", { class: "hyp-statement" }, p.statement)),
     p.conclusion_reason ? h("div", { class: "hyp-reason" }, h("h4", {}, t("mission.reason")), h("p", { class: "wrap" }, p.conclusion_reason)) : null,
+    hyp.assessment === "explained" && (hyp.explained_by || []).length
+      ? h("div", { class: "hyp-reason row wrapping" }, h("span", { class: "faint" }, t("assessment.explained_by")), explainedByLinks(ctx, hyp.explained_by)) : null,
     gaps.length ? h("ul", { class: "hyp-gaps" }, gaps.map((gap) =>
       h("li", { class: "gapline", ...navAttrs(ctx, gap, selected) }, ui.gapBadge(gap.props.missing),
         h("div", { class: "grow" }, gap.props.subject ? h("span", { class: "mono" }, gap.props.subject, " — ") : null, clamp(gap.props.description, 2))))) : null,
@@ -133,7 +151,9 @@ function hypothesisCard(ctx, m, hyp, selected) {
 function findingCard(ctx, m, finding, selected) {
   const p = finding.props;
   return h("li", { class: "finding", dataset: { sev: p.severity }, ...navAttrs(ctx, finding, selected) },
-    h("div", { class: "row wrapping" }, ui.severity(p.severity), reviewBadge(finding.review), h("span", { class: "mono faint" }, finding.ref), h("span", { class: "spacer" }), h("span", { class: "faint" }, tn("n.observations", (p.observation_ids || []).length))),
+    h("div", { class: "row wrapping" }, ui.severity(p.severity), reviewBadge(finding.review),
+      (finding.explained_by || []).length ? ui.tag(t("finding.explained_by", { refs: finding.explained_by.join(", ") }), "blue", "check") : null,
+      h("span", { class: "mono faint" }, finding.ref), h("span", { class: "spacer" }), h("span", { class: "faint" }, tn("n.observations", (p.observation_ids || []).length))),
     h("strong", { class: "wrap" }, p.title),
     h("div", { class: "row wrapping" }, techniques(ctx, p.technique_ids), (p.entities || []).slice(0, 6).map((e) => h("span", { class: "chip mono" }, e)), (p.entities || []).length > 6 ? h("span", { class: "faint" }, `+${p.entities.length - 6}`) : null));
 }
@@ -258,7 +278,9 @@ function drawerBody(ctx, m, node) {
     const gaps = m.gapsOf(node);
     const anchors = m.anchorsOf(node);
     return [
-      h("div", { class: "row wrapping" }, ui.badge("verdict", p.status), techniques(ctx, p.technique_ids)),
+      h("div", { class: "row wrapping" }, ui.badge("verdict", p.status), assessmentBadge(node), techniques(ctx, p.technique_ids)),
+      node.assessment ? ui.note([t("assessment.tooltip"), " ", tk("assessment.hint", node.assessment),
+        node.assessment === "explained" && (node.explained_by || []).length ? h("div", { class: "row wrapping", style: { "margin-top": "4px" } }, h("strong", {}, t("assessment.explained_by")), explainedByLinks(ctx, node.explained_by)) : null], node.assessment === "explained" ? "blue" : "", "info") : null,
       h("p", { class: "prose" }, p.statement),
       p.conclusion_reason ? h("div", {}, h("h3", { class: "title", style: { "margin-bottom": "4px" } }, t("mission.reason")), h("p", { class: "prose" }, p.conclusion_reason)) : null,
       gaps.length ? h("div", {}, h("h3", { class: "title fg-violet", style: { "margin-bottom": "4px" } }, t("mission.visibility_problems")),
@@ -282,6 +304,7 @@ function drawerBody(ctx, m, node) {
       h("p", { class: "prose" }, p.description),
       reviewBlock(node.review),
       (p.entities || []).length ? h("div", {}, h("h3", { class: "title", style: { "margin-bottom": "4px" } }, t("finding.entities")), h("div", { class: "row wrapping" }, p.entities.map((e) => ui.chip(e, { class: "mono", href: ctx.href("knowledge", { q: e }), title: t("finding.entity_knowledge") })))) : null,
+      (node.explained_by || []).length ? ui.note([h("strong", {}, t("finding.explained_by", { refs: node.explained_by.join(", ") })), " ", t("finding.explained_note"), h("div", { class: "row wrapping", style: { "margin-top": "4px" } }, explainedByLinks(ctx, node.explained_by))], "blue", "check") : null,
       (p.context_facts || []).length ? ui.note([h("strong", {}, t("finding.context_facts")), " ", t("finding.context_note"), h("div", { class: "row wrapping", style: { "margin-top": "4px" } }, p.context_facts.map((f) => ui.chip(f, { class: "mono", href: ctx.href("knowledge", { fact: f }) })))], "", "knowledge") : null,
       h("div", {}, h("h3", { class: "title", style: { "margin-bottom": "4px" } }, t("finding.evidence_chain", { n: observations.length })),
         observations.length ? h("ul", { class: "list" }, observations.map((obs) => h("li", {}, ui.badge("stance", obs.props.stance), h("div", { class: "grow" }, nodeLink(ctx, obs, obs.props.text), h("div", {}, evidenceChip(m.ledgerOf(obs)))))))

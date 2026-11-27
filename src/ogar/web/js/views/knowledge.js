@@ -52,7 +52,7 @@ function matches(fact, asset) {
 }
 
 function factText(fact) {
-  return [fact.subject, fact.statement, fact.role, tk("knowledge.role", fact.role), fact.author, fact.proposed_by, fact.source_ref, fact.ref, fact.expected_behaviour].filter(Boolean).join(" ").toLowerCase();
+  return [fact.subject, fact.statement, fact.role, tk("knowledge.role", fact.role), fact.author, fact.proposed_by, fact.source_ref, fact.ref, fact.expected_behaviour, ...(fact.explains_techniques || [])].filter(Boolean).join(" ").toLowerCase();
 }
 
 function assetText(asset) {
@@ -60,6 +60,11 @@ function assetText(asset) {
 }
 
 const subjectCell = (fact) => h("span", { class: "row" }, h("span", { class: "chip" }, tk("knowledge.kind", fact.subject_kind)), mono(fact.subject));
+const explains = (fact) => fact.explains_techniques || [];
+/** ADR-023: techniques a fact explains, as chips labelled "explains"; context-only otherwise. */
+const explainsCell = (ctx, fact) => (explains(fact).length
+  ? h("span", { class: "row", style: { gap: "4px", "flex-wrap": "nowrap" }, title: t("knowledge.explains_title") }, h("span", { class: "faint" }, t("knowledge.explains")), explains(fact).map((id) => ui.technique(id, ctx.op.name)))
+  : h("span", { class: "faint", title: t("knowledge.context_only_title") }, t("knowledge.context_only")));
 const validUntil = (fact) => (fact.valid_until ? ui.time(fact.valid_until) : h("span", { class: "faint" }, t("knowledge.no_expiry")));
 
 // ---------------------------------------------------------------- add-fact dialog
@@ -88,6 +93,7 @@ function addFactDialog(ctx, env, prefill = {}) {
   const statement = h("textarea", { class: "textarea", rows: "4", maxlength: "500", required: true, placeholder: t("knowledge.statement_placeholder") });
   const expected = h("input", { class: "input", type: "text", maxlength: "300", autocomplete: "off", placeholder: t("knowledge.expected_placeholder") });
   const until = h("input", { class: "input", type: "date" });
+  const techniques = h("input", { class: "input mono", type: "text", maxlength: "300", autocomplete: "off", spellcheck: "false", placeholder: t("knowledge.explains_placeholder") });
   const slot = h("div");
   let dialog = null;
   let submit = null;
@@ -105,6 +111,7 @@ function addFactDialog(ctx, env, prefill = {}) {
     if (kind.value) body.kind = kind.value;
     if (expected.value.trim()) body.expected_behaviour = expected.value.trim();
     if (end) body.valid_until = end.toISOString();
+    body.explains_techniques = techniques.value.split(/[\s,;]+/).map((id) => id.trim().toUpperCase()).filter(Boolean);
     submit.disabled = true;
     try {
       await api.post(`/api/environments/${encodeURIComponent(env)}/facts`, body);
@@ -129,6 +136,7 @@ function addFactDialog(ctx, env, prefill = {}) {
         h("div", { class: "grow" }, ui.field(t("knowledge.col.role"), role))),
       ui.field(t("knowledge.col.statement"), statement, t("knowledge.statement_help")),
       ui.field(t("knowledge.col.expected"), expected, t("knowledge.expected_help")),
+      ui.field(t("knowledge.explains_field"), techniques, t("knowledge.explains_help")),
       ui.field(t("knowledge.valid_until"), until, t("knowledge.valid_help")),
       slot),
     actions: [ui.button(t("action.cancel"), { onclick: () => dialog.close() }), submit],
@@ -166,6 +174,7 @@ async function accept(ctx, env, fact) {
     body: h("div", { class: "col", style: { gap: "8px" } },
       h("div", {}, subjectCell(fact)),
       h("div", { class: "prose wrap" }, fact.statement),
+      explains(fact).length ? ui.note([h("strong", {}, t("knowledge.accept_explains", { techniques: explains(fact).join(", "), subject: fact.subject })), " ", t("knowledge.accept_explains_detail")], "amber", "warning") : null,
       ui.note(t("knowledge.accept_text", { actor: ctx.session.actor }), "", "info")),
     confirmLabel: t("knowledge.accept_confirm"),
   });
@@ -234,10 +243,12 @@ function factDrawer(ctx, env, fact, assets, close) {
     body: [
       h("div", {}, h("h3", { class: "title", style: { "margin-bottom": "6px" } }, t("knowledge.col.statement")), h("div", { class: "prose wrap" }, fact.statement)),
       fact.expected_behaviour ? h("div", {}, h("h3", { class: "title", style: { "margin-bottom": "6px" } }, t("knowledge.col.expected")), h("div", { class: "prose wrap" }, fact.expected_behaviour)) : null,
-      state === "proposed" ? ui.note(t("knowledge.proposed_note"), "amber", "clock") : ui.note(t("knowledge.context_short"), "", "info"),
+      state === "proposed" ? ui.note(t("knowledge.proposed_note"), "amber", "clock") : explains(fact).length ? ui.note(t("knowledge.explains_short"), "blue", "check") : ui.note(t("knowledge.context_short"), "", "info"),
+      state === "proposed" && explains(fact).length ? ui.note(t("knowledge.proposal_explains_warning", { techniques: explains(fact).join(", "), subject: fact.subject }), "amber", "warning") : null,
       ui.kv([
         [t("knowledge.subject"), subjectCell(fact)],
         [t("knowledge.col.role"), tk("knowledge.role", fact.role)],
+        [t("knowledge.explains_field"), explainsCell(ctx, fact)],
         [state === "proposed" || state === "rejected" ? t("knowledge.proposed_by") : t("knowledge.col.author"), h("span", { class: "row" }, ui.actor(fact.proposed_by || fact.author), ui.time(fact.created_at, "dt"))],
         fact.proposed_by && state === "active" ? [t("knowledge.proposed_by"), ui.actor(fact.proposed_by)] : null,
         fact.source_ref ? [t("knowledge.source_ref"), mono(fact.source_ref)] : null,
@@ -327,6 +338,7 @@ function factsTab(ctx, env, facts, assets) {
   const proposalColumns = [
     { label: t("knowledge.subject"), cls: "fit", sort: (f) => f.subject, render: subjectCell },
     { label: t("knowledge.col.statement"), render: (f) => h("span", { class: "clip", title: f.statement }, f.statement) },
+    { label: t("knowledge.col.explains"), cls: "fit", render: (f) => explainsCell(ctx, f) },
     { label: t("knowledge.col.source"), cls: "fit", sort: (f) => f.source_ref || "", render: (f) => (f.source_ref ? h("span", { class: "mono muted", title: f.source_ref }, shortRef(f.source_ref)) : dash()) },
     { label: t("knowledge.col.proposed_by"), cls: "fit", sort: (f) => f.proposed_by || f.author, render: (f) => ui.actor(f.proposed_by || f.author) },
     { label: t("knowledge.col.created"), cls: "fit", sort: (f) => f.created_at, render: (f) => ui.time(f.created_at) },
@@ -337,6 +349,7 @@ function factsTab(ctx, env, facts, assets) {
     { label: t("knowledge.subject"), cls: "fit", sort: (f) => f.subject, render: subjectCell },
     { label: t("knowledge.col.role"), cls: "fit", sort: (f) => tk("knowledge.role", f.role), render: (f) => tk("knowledge.role", f.role) },
     { label: t("knowledge.col.statement"), render: (f) => h("span", { class: "clip", title: f.statement }, f.statement) },
+    { label: t("knowledge.col.explains"), cls: "fit", render: (f) => explainsCell(ctx, f) },
     { label: t("knowledge.col.expected"), render: (f) => (f.expected_behaviour ? h("span", { class: "clip muted", title: f.expected_behaviour }, f.expected_behaviour) : dash()) },
     { label: t("knowledge.col.author"), cls: "fit", sort: (f) => f.author, render: (f) => ui.actor(f.author) },
     { label: t("knowledge.col.created"), cls: "fit", sort: (f) => f.created_at, render: (f) => ui.time(f.created_at) },
@@ -348,6 +361,7 @@ function factsTab(ctx, env, facts, assets) {
   return [
     toolbar,
     proposals ? h("div", { style: { "margin-bottom": "12px" } }, ui.note(t("knowledge.proposed_note"), "amber", "clock")) : null,
+    proposals && rows.some((f) => explains(f).length) ? h("div", { style: { "margin-bottom": "12px" } }, ui.note(t("knowledge.proposals_explain_note"), "amber", "warning")) : null,
     ui.table(columns, rows, {
       key: (f) => f.ref, selected: q.fact, onOpen: (f) => ctx.setQuery({ fact: f.ref }), label: t("knowledge.tab_facts"),
       rowAttrs: (f) => (factState(f) === "proposed" ? { class: "proposed" } : {}),
