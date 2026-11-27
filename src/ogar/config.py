@@ -320,6 +320,22 @@ class ApiConfig(BaseModel):
     tls_key: Path | None = None
 
 
+class SecretsConfig(BaseModel):
+    """Where the key that encrypts stored source secrets lives (ADR-020). ``OGAR_SECRET_KEY``
+    (a Fernet key) wins; otherwise the file, created with mode 0600 on first use. Back the key
+    up SEPARATELY from the database: together they are the secrets in clear text."""
+
+    key_path: Path = Path("var/secret.key")
+    #: runtime copies of CA certificates of sources defined in the UI
+    run_dir: Path = Path("var/run")
+
+
+class UiConfig(BaseModel):
+    #: show classification markings (banner, badges). Off: the field stays in the data with
+    #: its default value and in the audit trail, the interface just does not display it.
+    classification_marks: bool = False
+
+
 class KnowledgeConfig(BaseModel):
     #: at mission close the reporter may propose facts about entities that only appeared in
     #: refuted hypotheses; proposals are inert until a human accepts them (ADR-016)
@@ -337,6 +353,8 @@ class Settings(BaseSettings):
     #: named sets of sources; empty = one environment (``environment``) with every source
     environments: dict[str, EnvironmentConfig] = Field(default_factory=dict)
     api: ApiConfig = Field(default_factory=ApiConfig)
+    secrets: SecretsConfig = Field(default_factory=SecretsConfig)
+    ui: UiConfig = Field(default_factory=UiConfig)
     database: DatabaseConfig = Field(default_factory=DatabaseConfig)
     evidence: EvidenceConfig = Field(default_factory=EvidenceConfig)
     siem: SiemConfig = Field(default_factory=SiemConfig)

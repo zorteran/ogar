@@ -140,6 +140,11 @@ class NetworkService:
         self._environments = dict(environments) if environments is not None else None
         self._store = store
 
+    async def aclose(self) -> None:
+        """Close every backend (used when sources are reloaded, ADR-020)."""
+        for backend in self._backends.values():
+            await backend.aclose()
+
     @property
     def backend(self) -> NetworkEvidenceBackend:
         """The first source's own network backend (single-source instances have exactly one)."""

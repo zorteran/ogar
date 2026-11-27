@@ -73,6 +73,9 @@ class Scope(BaseModel):
     time_to: datetime
     allowed_actions: list[str] = Field(default_factory=list)
     limits: Limits = Field(default_factory=Limits)
+    #: rolling window (ADR-020): when set, the operation always covers the last N days and
+    #: ``time_from`` / ``time_to`` are recomputed every time the operation is loaded
+    window_days: int | None = Field(default=None, ge=1, le=3650)
 
     #: index patterns of the NON-primary sources (source name -> patterns); the primary
     #: source's patterns are ``index_patterns``. Operations stored before multi-source support

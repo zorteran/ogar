@@ -316,6 +316,38 @@ class ApiTokenRow(Base):
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
+class SourceRow(Base):
+    """A data source defined in the UI (ADR-020): one SIEM connection and, optionally, its
+    Arkime. Sources from the configuration file are not stored here. Secrets (API key, Arkime
+    password) are kept encrypted in ``secret_enc``; nothing else in the row is secret."""
+
+    __tablename__ = "source"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    name: Mapped[str] = mapped_column(String(32), unique=True)
+    #: environment (a named set of sources) this source belongs to
+    environment: Mapped[str] = mapped_column(String(64))
+    is_primary: Mapped[bool] = mapped_column(default=False)
+    kind: Mapped[str] = mapped_column(String(16))  # elastic | opensearch
+    url: Mapped[str] = mapped_column(String(500))
+    verify_tls: Mapped[bool] = mapped_column(default=True)
+    #: PEM of the CA that signed the cluster certificate (public material)
+    ca_pem: Mapped[str | None] = mapped_column(Text)
+    kibana_url: Mapped[str | None] = mapped_column(String(500))
+    kibana_space: Mapped[str] = mapped_column(String(64), default="default")
+    remote_query: Mapped[str] = mapped_column(String(8), default="auto")
+    #: Arkime of the source's local data: {"url", "auth", "username"}; None = no Arkime
+    arkime: Mapped[dict[str, Any] | None]
+    secret_enc: Mapped[str | None] = mapped_column(Text)
+    enabled: Mapped[bool] = mapped_column(default=True)
+    #: incremented on every change; shown in the UI and the audit trail
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    created_by: Mapped[str] = mapped_column(String(128))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_by: Mapped[str] = mapped_column(String(128))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
 class UserAccountRow(Base):
     """Local account (ADR-019). Only a salted scrypt hash of the password is stored."""
 

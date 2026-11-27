@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import uuid
+from datetime import UTC, datetime, timedelta
+from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -17,6 +19,16 @@ class OperationNotFoundError(LookupError):
     pass
 
 
+def _scope(raw: dict[str, Any]) -> Scope:
+    scope = Scope.model_validate(raw)
+    if scope.window_days is not None:  # a rolling window is anchored at "now", by the program
+        now = datetime.now(UTC)
+        scope = scope.model_copy(
+            update={"time_from": now - timedelta(days=scope.window_days), "time_to": now}
+        )
+    return scope
+
+
 def _to_domain(row: OperationRow) -> Operation:
     return Operation(
         id=row.id,
@@ -25,7 +37,7 @@ def _to_domain(row: OperationRow) -> Operation:
         classification=row.classification,
         team=row.team,
         environment=row.environment or "default",
-        scope=Scope.model_validate(row.scope),
+        scope=_scope(row.scope),
     )
 
 
@@ -82,3 +94,57 @@ async def get_operation(session: AsyncSession, ref: str | uuid.UUID) -> Operatio
 async def list_operations(session: AsyncSession) -> list[Operation]:
     rows = (await session.execute(select(OperationRow).order_by(OperationRow.created_at))).scalars()
     return [_to_domain(r) for r in rows]
+
+
+async def update_scope(
+    session: AsyncSession,
+    ref: str | uuid.UUID,
+    *,
+    scope: Scope,
+    reason: str,
+    actor: Actor,
+) -> Operation:
+    """Replace the scope of an operation. The scope is the boundary the guard enforces, so a
+    change is never silent: it needs a reason and leaves an audit row with what was widened
+    and what was narrowed (the full before/after is in the row)."""
+    if not reason.strip():
+        raise ValueError("a scope change needs a reason")
+    current = await get_operation(session, ref)
+    row = await session.get(OperationRow, current.id)
+    assert row is not None
+    before = Scope.model_validate(row.scope)
+    old_targets = _targets(before)
+    new_targets = _targets(scope)
+    row.scope = scope.model_dump(mode="json")
+    audit.record(
+        session,
+        actor=actor,
+        action="operation.scope_change",
+        outcome="ok",
+        object_ref=str(row.id),
+        operation_id=row.id,
+        detail={
+            "reason": reason.strip()[:500],
+            "added": sorted(new_targets - old_targets),
+            "removed": sorted(old_targets - new_targets),
+            "actions_added": sorted(set(scope.allowed_actions) - set(before.allowed_actions)),
+            "actions_removed": sorted(set(before.allowed_actions) - set(scope.allowed_actions)),
+            "window": [_window(before), _window(scope)],
+            "before": before.model_dump(mode="json"),
+        },
+    )
+    await session.flush()
+    return _to_domain(row)
+
+
+def _targets(scope: Scope) -> set[str]:
+    out = set(scope.index_patterns)
+    for source, patterns in scope.sources.items():
+        out |= {f"{source}={p}" for p in patterns}
+    return out
+
+
+def _window(scope: Scope) -> str:
+    if scope.window_days is not None:
+        return f"last {scope.window_days} days"
+    return f"{scope.time_from.isoformat()} .. {scope.time_to.isoformat()}"

@@ -189,6 +189,21 @@ class QueryService:
                 out[name] = "no backend on this instance"
         return out
 
+    def backends(self) -> list[SiemBackend]:
+        return list(self._backends.values())
+
+    def replace_backends(
+        self, backends: Mapping[str, SiemBackend], environments: Mapping[str, ResolvedEnvironment]
+    ) -> list[SiemBackend]:
+        """Swap the connections after sources changed (ADR-020); returns the old backends for
+        the caller to close. Caches keyed by source are dropped: a source may point elsewhere."""
+        old = list(self._backends.values())
+        self._backends = dict(backends)
+        self._environments = dict(environments)
+        self._field_cache.clear()
+        self._remote_cache.clear()
+        return old
+
     def primary_of(self, operation: Operation) -> str:
         """Primary source of the operation's environment (the default when unconfigured)."""
         env = self._environments.get(operation.environment)

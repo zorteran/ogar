@@ -13,7 +13,7 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from importlib import metadata
 from pathlib import Path
 from typing import Any, Literal
@@ -23,8 +23,9 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi import Path as ApiPath
 from fastapi.responses import FileResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from sqlalchemy import func, select, text
+from sqlalchemy.exc import IntegrityError
 
 from ogar.actuator.service import ActionError
 from ogar.agents import mainagent, roles
@@ -40,11 +41,13 @@ from ogar.coverage import engine as coverage_engine
 from ogar.db.models import (
     ActionRequestRow,
     AgentStepRow,
+    AuditLogRow,
     GraphNodeRow,
     HuntScheduleRow,
     MissionEventRow,
     MissionRow,
     QueryLedgerRow,
+    SourceRow,
     as_utc,
 )
 from ogar.dco import phases
@@ -52,7 +55,7 @@ from ogar.dco import reports as dco_reports
 from ogar.dco.inventory import coverage as inventory_coverage
 from ogar.detection import review as detection_review
 from ogar.detection.publish import PublishError, request_publication
-from ogar.domain.models import Actor, Operation, TimeRange
+from ogar.domain.models import Actor, Operation, Scope, TimeRange
 from ogar.export.docx import markdown_to_docx
 from ogar.graphs import store
 from ogar.graphs.kinds import GLOBAL_SCOPE, Graph, finding_match_key
@@ -62,9 +65,9 @@ from ogar.hunt.service import HuntError, short
 from ogar.knowledge.models import AssetKind, AssetView, FactDraft, FactView
 from ogar.knowledge.reviews import ReviewError, ReviewResult, ReviewView
 from ogar.knowledge.service import KnowledgeError
-from ogar.services import accounts, auth, operations
+from ogar.services import accounts, auth, operations, secretbox, sources
 from ogar.services.query import SourceError
-from ogar.services.runtime import runtime
+from ogar.services.runtime import reload_sources, runtime
 
 log = logging.getLogger("ogar.api")
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
@@ -204,10 +207,10 @@ async def environments(request: Request) -> list[dict[str, Any]]:
     with_network = set(deps.net.source_names()) if deps.net is not None else set()
     out: list[dict[str, Any]] = []
     for env in deps.query.environments.values():
-        sources = []
+        members = []
         for name in env.sources:
             kind = deps.query.backend_name(name)
-            sources.append(
+            members.append(
                 {
                     "name": name,
                     "kind": kind,
@@ -219,8 +222,250 @@ async def environments(request: Request) -> list[dict[str, Any]]:
                     ),
                 }
             )
-        out.append({"name": env.name, "primary": env.primary, "sources": sources})
+        out.append({"name": env.name, "primary": env.primary, "sources": members})
     return out
+
+
+# ------------------------------------------------------------------ sources (ADR-020)
+
+
+class SourceProbeBody(sources.SourceInput):
+    #: an existing stored source whose secret is used when the form leaves the key empty
+    name: str | None = Field(default=None, max_length=32)
+
+
+async def _reload(request: Request) -> list[str]:
+    deps = _deps(request)
+    return await reload_sources(deps)
+
+
+@app.get("/api/sources")
+async def list_sources(request: Request) -> dict[str, Any]:
+    """Every source: the ones from the configuration file (read-only) and the ones defined
+    here. Never a key - only whether one is stored."""
+    await _authorize(request)
+    deps = _deps(request)
+    async with deps.sessions() as session:
+        views = await sources.list_views(session, deps.settings)
+    return {"sources": views, "action_kinds": deps.actuator.kinds if deps.actuator else []}
+
+
+@app.post("/api/sources/probe")
+async def probe_source(request: Request, body: SourceProbeBody) -> sources.ProbeResult:
+    """Check a connection BEFORE saving it: what the cluster is, which remote clusters it has
+    and what the key can read. Read-only (same transport allowlist as every query)."""
+    await _authorize(request, "admin")
+    deps = _deps(request)
+    row = SourceRow(
+        name=body.name or "probe", environment=body.environment, kind=body.kind, url=body.url,
+        verify_tls=body.verify_tls, ca_pem=body.ca_pem, kibana_url=body.kibana_url,
+        kibana_space=body.kibana_space, remote_query=body.remote_query, arkime=None,
+    )  # fmt: skip
+    try:
+        stored = None
+        if body.name:
+            async with deps.sessions() as session:
+                stored = await session.scalar(
+                    select(SourceRow.secret_enc).where(SourceRow.name == body.name)
+                )
+        row.secret_enc = sources._secret(deps.settings, stored, body)
+        row.name = f"{row.name}.probe"  # its CA file must not replace the saved source's
+        cfg = sources.to_config(deps.settings, row)
+    except (secretbox.SecretError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return await sources.probe(cfg)
+
+
+@app.get("/api/sources/{name}/probe")
+async def probe_existing_source(
+    request: Request, name: str = ApiPath(pattern=r"^[a-z][a-z0-9_-]{0,31}$")
+) -> sources.ProbeResult:
+    """What an existing source offers right now - the list a new operation is chosen from."""
+    await _authorize(request, "lead")
+    deps = _deps(request)
+    try:
+        cfg = deps.settings.source(name)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="source not found") from exc
+    return await sources.probe(cfg)
+
+
+async def _save_source(request: Request, name: str, body: sources.SourceInput, new: bool) -> Any:
+    actor = await _authorize(request, "admin")
+    deps = _deps(request)
+    try:
+        async with deps.sessions() as session, session.begin():
+            save = sources.create_source if new else sources.update_source
+            view = await save(session, deps.settings, name=name, body=body, actor=actor)
+    except sources.SourceInputError as exc:
+        raise HTTPException(status_code=409 if new else 404, detail=str(exc)) from exc
+    except secretbox.SecretError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    notes = await _reload(request)
+    return {"source": view, "notes": notes}
+
+
+@app.post("/api/sources/{name}", status_code=201)
+async def create_source(
+    request: Request,
+    body: sources.SourceInput,
+    name: str = ApiPath(pattern=r"^[a-z][a-z0-9_-]{0,31}$"),
+) -> Any:
+    return await _save_source(request, name, body, new=True)
+
+
+@app.put("/api/sources/{name}")
+async def update_source(
+    request: Request,
+    body: sources.SourceInput,
+    name: str = ApiPath(pattern=r"^[a-z][a-z0-9_-]{0,31}$"),
+) -> Any:
+    """Change a stored source: address, key (rotation), CA, Kibana, Arkime, environment. An
+    empty key keeps the stored one. Connections are rebuilt at once, without a restart."""
+    return await _save_source(request, name, body, new=False)
+
+
+# ------------------------------------------------------------------ operations from the UI
+
+
+class WindowBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    #: rolling: always the last N days
+    days: int | None = Field(default=None, ge=1, le=3650)
+    time_from: datetime | None = None
+    time_to: datetime | None = None
+
+    @model_validator(mode="after")
+    def _one(self) -> WindowBody:
+        fixed = self.time_from is not None and self.time_to is not None
+        if (self.days is not None) == fixed or (self.time_from is None) != (self.time_to is None):
+            raise ValueError("give either days (rolling window) or both time_from and time_to")
+        if fixed and self.time_to <= self.time_from:  # type: ignore[operator]
+            raise ValueError("time_to must be after time_from")
+        return self
+
+
+class ScopeBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    #: source name -> index patterns; the environment's primary source must be among them
+    sources: dict[str, list[str]] = Field(min_length=1)
+    window: WindowBody
+    allowed_actions: list[str] = Field(default_factory=list, max_length=20)
+
+
+class NewOperation(ScopeBody):
+    name: str = Field(min_length=1, max_length=200)
+    environment: str | None = Field(default=None, max_length=64)
+    team: str | None = Field(default=None, max_length=200)
+
+
+class ScopeChange(ScopeBody):
+    reason: str = Field(min_length=3, max_length=500)
+
+
+def _build_scope(deps: Deps, environment: str, body: ScopeBody, limits: Any = None) -> Scope:
+    try:
+        env = deps.settings.environment_def(environment)
+    except (KeyError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=f"unknown environment {environment!r}") from exc
+    unknown = sorted(set(body.sources) - set(env.sources))
+    if unknown:
+        raise HTTPException(
+            status_code=422,
+            detail=f"source(s) {', '.join(unknown)} are not in environment {environment!r}",
+        )
+    if env.primary not in body.sources:
+        raise HTTPException(
+            status_code=422,
+            detail=f"the scope must include the primary source {env.primary!r} of the environment",
+        )
+    known_kinds = set(deps.actuator.kinds) if deps.actuator else set()
+    bad = sorted(set(body.allowed_actions) - known_kinds)
+    if bad:
+        raise HTTPException(status_code=422, detail=f"unknown action kind(s): {', '.join(bad)}")
+    now = datetime.now(UTC)
+    w = body.window
+    fixed_from = as_utc(w.time_from) if w.time_from else now - timedelta(days=w.days or 1)
+    fixed_to = as_utc(w.time_to) if w.time_to else now
+    try:
+        return Scope(
+            index_patterns=body.sources[env.primary],
+            sources={k: v for k, v in body.sources.items() if k != env.primary},
+            time_from=fixed_from,
+            time_to=fixed_to,
+            window_days=w.days,
+            allowed_actions=sorted(set(body.allowed_actions)),
+            **({"limits": limits} if limits is not None else {}),
+        )
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc.errors()[0]["msg"])) from exc
+
+
+@app.post("/api/operations", status_code=201)
+async def create_operation_api(request: Request, body: NewOperation) -> Operation:
+    """Create an operation from the UI. The scope is the same object the guard enforces - built
+    here from what was chosen, not typed as patterns in a file."""
+    actor = await _authorize(request, "lead")
+    deps = _deps(request)
+    environment = body.environment or deps.settings.environment
+    scope = _build_scope(deps, environment, body)
+    try:
+        async with deps.sessions() as session, session.begin():
+            return await operations.create_operation(
+                session,
+                name=body.name.strip(),
+                scope=scope,
+                classification=deps.settings.classification.default,
+                classifications=deps.settings.classification,
+                actor=actor,
+                team=body.team,
+                environment=environment,
+            )
+    except IntegrityError as exc:
+        raise HTTPException(status_code=409, detail="an operation with this name exists") from exc
+
+
+@app.put("/api/operations/{operation_id}/scope")
+async def change_scope(request: Request, operation_id: uuid.UUID, body: ScopeChange) -> Operation:
+    """Change what an operation may touch. Lead only, with a reason; the audit row records
+    what was added and removed. Limits set at creation are kept."""
+    actor = await _authorize(request, "lead")
+    deps = _deps(request)
+    op = await _operation(deps, operation_id)
+    scope = _build_scope(deps, op.environment, body, limits=op.scope.limits)
+    async with deps.sessions() as session, session.begin():
+        return await operations.update_scope(
+            session, operation_id, scope=scope, reason=body.reason, actor=actor
+        )
+
+
+@app.get("/api/operations/{operation_id}/scope-history")
+async def scope_history(request: Request, operation_id: uuid.UUID) -> list[dict[str, Any]]:
+    await _authorize(request)
+    deps = _deps(request)
+    async with deps.sessions() as session:
+        rows = (
+            await session.execute(
+                select(AuditLogRow)
+                .where(
+                    AuditLogRow.operation_id == operation_id,
+                    AuditLogRow.action.in_(("operation.create", "operation.scope_change")),
+                )
+                .order_by(AuditLogRow.id.desc())
+                .limit(50)
+            )
+        ).scalars()
+        return [
+            {
+                "ts": r.ts,
+                "actor": f"{r.actor_type}:{r.actor_id}",
+                "action": r.action,
+                "detail": {k: v for k, v in (r.detail or {}).items() if k != "before"},
+            }
+            for r in rows
+        ]
 
 
 @app.get("/api/operations/{operation_id}/environment")
@@ -960,6 +1205,7 @@ async def session_info(request: Request) -> dict[str, Any]:
         "role": role,
         "auth": settings.api.auth,
         "directory": settings.api.ldap is not None or bool(settings.api.ldap_realms),
+        "classification_marks": settings.ui.classification_marks,
         "language": settings.language,
         "classification": {
             "levels": list(settings.classification.levels),
