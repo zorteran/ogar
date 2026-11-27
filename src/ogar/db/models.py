@@ -351,7 +351,8 @@ class AssetFactRow(Base):
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     environment: Mapped[str] = mapped_column(String(64))
-    subject_kind: Mapped[str] = mapped_column(String(16))  # host | ip | cidr | account
+    #: host | ip | cidr | account | process | domain
+    subject_kind: Mapped[str] = mapped_column(String(16))
     subject: Mapped[str] = mapped_column(String(255))  # normalised by code
     role: Mapped[str] = mapped_column(String(32))  # controlled vocabulary (knowledge.models.Role)
     statement: Mapped[str] = mapped_column(String(500))
@@ -362,4 +363,38 @@ class AssetFactRow(Base):
     valid_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     revoked_by: Mapped[str | None] = mapped_column(String(128))
+    classification: Mapped[str] = mapped_column(String(64))
+    #: active | proposed | rejected (ADR-016). Only ``active`` facts are ever context.
+    status: Mapped[str] = mapped_column(String(16), default="active", server_default="active")
+    #: who proposed it (``agent:reporter``, ``human:anna``); for an accepted fact the author is
+    #: the accepting human and this stays
+    proposed_by: Mapped[str | None] = mapped_column(String(128))
+    #: where the proposal came from, e.g. ``finding:<key>`` or ``mission:<id>``
+    source_ref: Mapped[str | None] = mapped_column(String(255))
+    decided_by: Mapped[str | None] = mapped_column(String(128))
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    #: why a proposal was rejected
+    decision_reason: Mapped[str | None] = mapped_column(String(500))
+
+
+class FindingReviewRow(Base):
+    """An analyst's verdict on a finding identity (``finding_match_key``) within an environment.
+
+    Append-only (a Postgres trigger rejects UPDATE/DELETE, see migration 0008); the latest
+    row for a key is the one in force. A review never hides a finding (ADR-016).
+    """
+
+    __tablename__ = "finding_review"
+    __table_args__ = (Index("ix_finding_review_key", "environment", "finding_key", "created_at"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    environment: Mapped[str] = mapped_column(String(64))
+    operation_id: Mapped[uuid.UUID] = mapped_column(Uuid, index=True)
+    mission_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
+    finding_key: Mapped[str] = mapped_column(String(80))
+    finding_title: Mapped[str] = mapped_column(String(300))
+    verdict: Mapped[str] = mapped_column(String(16))  # confirmed | false_positive | benign
+    reason: Mapped[str] = mapped_column(String(500))
+    reviewer: Mapped[str] = mapped_column(String(128))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     classification: Mapped[str] = mapped_column(String(64))

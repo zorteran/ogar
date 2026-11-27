@@ -535,3 +535,145 @@ async def test_api_facts_and_assets_with_rbac(deps: Deps, client: httpx.AsyncCli
     assert (
         await client.get("/api/environments/bad%20env/assets", headers=hdr("viewer"))
     ).status_code == 422
+
+
+# ------------------------------------------------------------------ process and domain subjects (ADR-016)
+
+
+def test_process_subjects_are_reduced_to_a_lower_case_base_name() -> None:
+    def norm(value: str) -> str:
+        return normalise_subject(SubjectKind.PROCESS, value)
+
+    assert norm("C:\\IT\\Inventory.PS1") == "inventory.ps1"
+    assert norm("/opt/tools/Backup") == "backup"
+    assert norm("  PowerShell.exe ") == "powershell.exe"
+    for bad in ("", "   ", "C:\\IT\\", "/usr/bin/", "two words.exe", "a" * 129, "x|y.exe", "..."):
+        with pytest.raises(ValueError):
+            norm(bad)
+    assert len(norm("a" * 128)) == 128
+
+
+def test_domain_subjects_are_normalised_and_need_a_dot() -> None:
+    def norm(value: str) -> str:
+        return normalise_subject(SubjectKind.DOMAIN, value)
+
+    assert norm("Example.TEST.") == "example.test"
+    assert norm("*.cdn.example.test") == "cdn.example.test"
+    for bad in ("", "test", "10.0.0.5", "a b.test", "-bad.test", "x..test", "a.b.123"):
+        with pytest.raises(ValueError):
+            norm(bad)
+    with pytest.raises(ValueError):
+        norm("x" * 64 + ".test")
+    # auto-detection never guesses these kinds: they must be asked for
+    assert detect_kind("inventory.ps1") is SubjectKind.HOST
+
+
+async def test_process_facts_match_whole_tokens_case_insensitively(kb: KnowledgeService) -> None:
+    fact = await kb.add_fact(
+        ENV,
+        subject="C:\\IT\\Inventory.ps1",
+        kind="process",
+        role="other",
+        statement="IT inventory script",
+        actor=JAN,
+    )
+    assert fact.subject == "inventory.ps1" and fact.subject_kind == "process"
+    for text in (
+        "ran C:\\IT\\inventory.ps1 -full",
+        "powershell.exe -File inventory.ps1",
+        "powershell.exe -File INVENTORY.PS1",
+        "script inventory.ps1.",  # a sentence ends with the name
+        '"inventory.ps1"',
+        "/opt/it/inventory.ps1\n",
+    ):
+        (match,) = await kb.facts_in_text(ENV, text)
+        assert match.fact_id == fact.ref and match.via == "exact"
+        assert match.subject_kind == "process"
+    for text in (
+        "myinventory.ps1x",
+        "myinventory.ps1",
+        "inventory.ps1x",
+        "inventory.ps1.bak",
+        "inventory.ps1-old",
+        "x.inventory.ps1",
+        "inventory ps1",
+    ):
+        assert await kb.facts_in_text(ENV, text) == [], text
+    # entity lists use the same rule
+    by_path = await kb.facts_for(ENV, ["C:\\Windows\\Inventory.PS1"])
+    assert [m.fact_id for m in by_path] == [fact.ref]
+    assert [m.fact_id for m in await kb.facts_for(ENV, ["cmd /c inventory.ps1 -q"])] == [fact.ref]
+    assert await kb.facts_for(ENV, ["inventory.ps12"]) == []
+
+
+async def test_domain_facts_match_exactly_or_at_a_label_boundary(kb: KnowledgeService) -> None:
+    fact = await kb.add_fact(
+        ENV, subject="Example.test.", kind="domain", role="web_server", statement="ours", actor=JAN
+    )
+    exact = await kb.facts_in_text(ENV, "lookup of example.test failed")
+    assert [(m.fact_id, m.via) for m in exact] == [(fact.ref, "exact")]
+    sub = await kb.facts_in_text(ENV, "GET http://cdn.eu.Example.TEST/x.js")
+    assert [(m.fact_id, m.via, m.entity) for m in sub] == [
+        (fact.ref, "suffix", "cdn.eu.example.test")
+    ]
+    assert [m.via for m in await kb.facts_for(ENV, ["cdn.example.test"])] == ["suffix"]
+    assert [m.via for m in await kb.facts_for(ENV, ["example.test"])] == ["exact"]
+    for text in (
+        "badexample.test",
+        "example.test.evil.com",
+        "example.testing",
+        "example-test",
+        "test",
+        "xexample.test",
+    ):
+        assert await kb.facts_in_text(ENV, text) == [], text
+    assert await kb.facts_for(ENV, ["badexample.test", "test", "example.com"]) == []
+    # a bare TLD-like label is not a valid domain fact at all
+    with pytest.raises(KnowledgeError, match="at least one dot"):
+        await kb.add_fact(
+            ENV, subject="test", kind="domain", role="other", statement="s", actor=JAN
+        )
+    # the most specific domain fact comes first
+    deeper = await kb.add_fact(
+        ENV, subject="cdn.example.test", kind="domain", role="proxy", statement="cdn", actor=JAN
+    )
+    order = [m.fact_id for m in await kb.facts_for(ENV, ["a.cdn.example.test"])]
+    assert order == [deeper.ref, fact.ref]
+
+
+async def test_process_and_domain_facts_are_rendered_and_listed(kb: KnowledgeService) -> None:
+    await kb.add_fact(
+        ENV, subject="inventory.ps1", kind="process", role="other", statement="IT", actor=JAN
+    )
+    await kb.add_fact(
+        ENV, subject="example.test", kind="domain", role="other", statement="ours", actor=JAN
+    )
+    matches = await kb.facts_in_text(ENV, "inventory.ps1 contacted cdn.example.test")
+    block = render_known_assets(matches)
+    assert "inventory.ps1 = other" in block and "cdn.example.test = other" in block
+    assert {f.subject_kind for f in await kb.list_facts(ENV)} == {"process", "domain"}
+
+
+async def test_matching_stays_linear_with_many_process_and_domain_facts(
+    kb: KnowledgeService,
+) -> None:
+    import time
+
+    for i in range(150):
+        await kb.add_fact(
+            ENV, subject=f"tool{i}.exe", kind="process", role="other", statement="t", actor=JAN
+        )
+        await kb.add_fact(
+            ENV,
+            subject=f"site{i}.example.test",
+            kind="domain",
+            role="other",
+            statement="d",
+            actor=JAN,
+        )
+    filler = ("lorem ipsum dolor sit amet tool-x.exe.exe sitex.example.tes " * 4000)[:190_000]
+    text = filler + " tool149.exe at cdn.site149.example.test"
+    started = time.perf_counter()
+    found = await kb.facts_in_text(ENV, text)
+    assert time.perf_counter() - started < 5.0
+    assert {m.subject for m in found} == {"tool149.exe", "site149.example.test"}

@@ -51,10 +51,11 @@ from ogar.detection import review as detection_review
 from ogar.domain.models import Actor, Operation, TimeRange
 from ogar.export.docx import markdown_to_docx
 from ogar.graphs import store
-from ogar.graphs.kinds import GLOBAL_SCOPE, Graph
+from ogar.graphs.kinds import GLOBAL_SCOPE, Graph, finding_match_key
 from ogar.hunt import recurring
 from ogar.hunt.service import HuntError, short
-from ogar.knowledge.models import AssetKind, AssetView, FactView
+from ogar.knowledge.models import AssetKind, AssetView, FactDraft, FactView
+from ogar.knowledge.reviews import ReviewError, ReviewResult, ReviewView
 from ogar.knowledge.service import KnowledgeError
 from ogar.services import auth, operations
 from ogar.services.runtime import runtime
@@ -141,6 +142,20 @@ def _node(row: GraphNodeRow) -> dict[str, Any]:
         "created_at": row.created_at,
         "classification": row.classification,
     }
+
+
+async def _attach_reviews(deps: Deps, op: Operation, nodes: list[dict[str, Any]]) -> None:
+    """Give each finding node a ``review`` (the latest review of its identity in the operation's
+    environment, or null). Added here, never stored in the node's props."""
+    findings = [n for n in nodes if n["kind"] == "finding"]
+    if not findings:
+        return
+    reviews = await deps.reviews.reviews_for(
+        op.environment, [finding_match_key(n["props"]) for n in findings]
+    )
+    for node in findings:
+        review = reviews.get(finding_match_key(node["props"]))
+        node["review"] = review.model_dump(mode="json") if review else None
 
 
 # ------------------------------------------------------------------ health / operations
@@ -372,9 +387,11 @@ async def mission_state(request: Request, mission_id: uuid.UUID) -> dict[str, An
         targets = {
             a.target_node_id: await store.get_node(session, a.target_node_id) for a in anchors
         }
+    nodes = [_node(n) for ns in snapshot.nodes.values() for n in ns]
+    await _attach_reviews(deps, (await _operation(deps, snapshot.mission.operation_id)), nodes)
     return {
         "mission": {k: v for k, v in _row(snapshot.mission).items() if k != "report_md"},
-        "nodes": [_node(n) for nodes in snapshot.nodes.values() for n in nodes],
+        "nodes": nodes,
         "edges": [{"src": str(s), "dst": str(d), "kind": k} for s, d, k in snapshot.edges],
         "anchors": [
             {
@@ -654,8 +671,12 @@ class FactBody(BaseModel):
     role: str
     statement: str = Field(min_length=1, max_length=500)
     expected_behaviour: str | None = Field(default=None, max_length=300)
-    kind: Literal["host", "ip", "cidr", "account"] | None = None
+    kind: Literal["host", "ip", "cidr", "account", "process", "domain"] | None = None
     valid_until: datetime | None = None
+
+
+class RejectBody(BaseModel):
+    reason: str = Field(min_length=1, max_length=500)
 
 
 @app.get("/api/environments/{env}/assets")
@@ -674,10 +695,16 @@ async def list_assets(
 
 @app.get("/api/environments/{env}/facts")
 async def list_facts(
-    request: Request, env: str = ApiPath(pattern=_ENV_NAME), include_revoked: bool = False
+    request: Request,
+    env: str = ApiPath(pattern=_ENV_NAME),
+    include_revoked: bool = False,
+    status: Literal["active", "proposed", "rejected", "all"] = "active",
 ) -> list[FactView]:
+    """Facts of an environment; ``status`` defaults to active (the ones agents see)."""
     await _authorize(request)
-    return await _deps(request).knowledge.list_facts(env, include_revoked=include_revoked)
+    return await _deps(request).knowledge.list_facts(
+        env, include_revoked=include_revoked, status=status
+    )
 
 
 @app.post("/api/environments/{env}/facts", status_code=201)
@@ -708,9 +735,118 @@ async def revoke_fact(
     try:
         return await _deps(request).knowledge.revoke_fact(env, fact_id, actor)
     except KnowledgeError as exc:
-        text = str(exc)
-        code = 409 if "already revoked" in text else 404 if "no fact" in text else 422
-        raise HTTPException(status_code=code, detail=text) from exc
+        raise _fact_error(exc) from exc
+
+
+def _fact_error(exc: KnowledgeError) -> HTTPException:
+    text = str(exc)
+    code = (
+        409
+        if "already revoked" in text or "not proposed" in text or "not active" in text
+        else 403
+        if "only a human" in text
+        else 404
+        if "no fact" in text
+        else 422
+    )
+    return HTTPException(status_code=code, detail=text)
+
+
+@app.post("/api/environments/{env}/facts/{fact_id}/accept")
+async def accept_fact(
+    request: Request, fact_id: str, env: str = ApiPath(pattern=_ENV_NAME)
+) -> FactView:
+    """A human turns a proposed fact into an active one (author = the caller)."""
+    actor = await _authorize(request, "analyst")
+    try:
+        return await _deps(request).knowledge.accept_fact(env, fact_id, actor)
+    except KnowledgeError as exc:
+        raise _fact_error(exc) from exc
+
+
+@app.post("/api/environments/{env}/facts/{fact_id}/reject")
+async def reject_fact(
+    request: Request, fact_id: str, body: RejectBody, env: str = ApiPath(pattern=_ENV_NAME)
+) -> FactView:
+    actor = await _authorize(request, "analyst")
+    try:
+        return await _deps(request).knowledge.reject_fact(env, fact_id, actor, body.reason)
+    except KnowledgeError as exc:
+        raise _fact_error(exc) from exc
+
+
+# ------------------------------------------------------------------ finding reviews (ADR-016)
+
+
+class ReviewBody(BaseModel):
+    verdict: Literal["confirmed", "false_positive", "benign"]
+    reason: str = Field(min_length=1, max_length=500)
+    #: facts to propose with the review: indexes into the drafts offered for this finding and
+    #: reason (``GET .../fact-drafts``), or explicit drafts. Nothing is proposed by default.
+    facts: list[int | FactDraft] = Field(default_factory=list, max_length=20)
+
+
+def _review_error(exc: ReviewError) -> HTTPException:
+    text = str(exc)
+    code = 404 if text.startswith("no finding") else 409 if "ambiguous" in text else 422
+    return HTTPException(status_code=403 if "only a human" in text else code, detail=text)
+
+
+@app.post("/api/operations/{operation_id}/findings/{finding}/review", status_code=201)
+async def review_finding(
+    request: Request, operation_id: uuid.UUID, finding: str, body: ReviewBody
+) -> ReviewResult:
+    """Record the analyst's verdict on a finding (and the fact proposals they chose). The
+    review annotates the finding's identity in this environment; it hides nothing."""
+    actor = await _authorize(request, "analyst")
+    deps = _deps(request)
+    op = await _operation(deps, operation_id)
+    try:
+        drafts: list[FactDraft] = []
+        if body.facts:
+            offered = await deps.reviews.drafts_for(op, finding, body.reason)
+            for item in body.facts:
+                if isinstance(item, int):
+                    if not 0 <= item < len(offered):
+                        raise ReviewError(f"no fact draft {item}; {len(offered)} offered")
+                    drafts.append(offered[item])
+                else:
+                    drafts.append(item)
+        return await deps.reviews.review_finding(
+            op,
+            finding,
+            verdict=body.verdict,
+            reason=body.reason,
+            actor=actor,
+            propose_facts=drafts,
+        )
+    except ReviewError as exc:
+        raise _review_error(exc) from exc
+
+
+@app.get("/api/operations/{operation_id}/findings/{finding}/fact-drafts")
+async def finding_fact_drafts(
+    request: Request, operation_id: uuid.UUID, finding: str, reason: str = Query(max_length=500)
+) -> list[FactDraft]:
+    """Fact drafts offered for a finding: one per entity that parses as a subject, with the
+    reason as the statement. Read-only; the caller picks which to propose."""
+    await _authorize(request)
+    deps = _deps(request)
+    op = await _operation(deps, operation_id)
+    try:
+        return await deps.reviews.drafts_for(op, finding, reason)
+    except ReviewError as exc:
+        raise _review_error(exc) from exc
+
+
+@app.get("/api/environments/{env}/reviews")
+async def list_reviews(
+    request: Request,
+    env: str = ApiPath(pattern=_ENV_NAME),
+    limit: int = Query(default=500, ge=1, le=5000),
+) -> list[ReviewView]:
+    await _authorize(request)
+    return await _deps(request).reviews.list_reviews(env, limit=limit)
 
 
 # ------------------------------------------------------------------ read models for the UI
@@ -876,9 +1012,11 @@ async def operation_hunt_nodes(
                 .limit(limit)
             )
         ).scalars()
-        return [
+        found = [
             _node(r) | {"mission_id": str(r.mission_id) if r.mission_id else None} for r in rows
         ]
+    await _attach_reviews(deps, op, found)
+    return found
 
 
 @app.get("/api/operations/{operation_id}/inventory")

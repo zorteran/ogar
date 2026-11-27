@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import select
 
 from ogar.agents import roles
@@ -24,9 +24,30 @@ from ogar.agents.engine import run_mission
 from ogar.agents.reporter import build_report, mission_tokens
 from ogar.db.models import QueryLedgerRow
 from ogar.domain.models import Actor, Operation
+from ogar.knowledge.models import MAX_EXPECTED, MAX_STATEMENT, Role, SubjectKind
+from ogar.knowledge.service import KnowledgeError
+from ogar.knowledge.subjects import SubjectError, normalise_subject
 from ogar.llm.client import LLMError
 
 EVAL_ACTOR = Actor(type="system", id="eval-harness")
+
+
+class GoldenFact(BaseModel):
+    """An analyst fact a case runs with. Inserted as ACTIVE before the case, revoked after it."""
+
+    subject_kind: SubjectKind
+    subject: str
+    role: Role = Role.OTHER
+    statement: str = Field(min_length=1, max_length=MAX_STATEMENT)
+    expected_behaviour: str | None = Field(default=None, max_length=MAX_EXPECTED)
+
+    @model_validator(mode="after")
+    def _subject_parses(self) -> GoldenFact:
+        try:
+            normalise_subject(self.subject_kind, self.subject)
+        except SubjectError as exc:
+            raise ValueError(str(exc)) from exc
+        return self
 
 
 class GoldenHunt(BaseModel):
@@ -44,6 +65,8 @@ class GoldenHunt(BaseModel):
     tags: list[str] = Field(default_factory=list)
     #: every one of these `Gap.missing` values must be present among the mission's gaps
     expect_gap_kinds: list[str] = Field(default_factory=list)
+    #: environment knowledge present while this case runs (and only then); see ``run_golden``
+    facts: list[GoldenFact] = Field(default_factory=list)
 
 
 class HuntScore(BaseModel):
@@ -155,7 +178,44 @@ def select_hunts(
     ]
 
 
+async def _revoke_quietly(deps: Deps, environment: str, refs: list[str]) -> None:
+    for ref in refs:
+        try:
+            await deps.knowledge.revoke_fact(environment, ref, EVAL_ACTOR)
+        except KnowledgeError:  # already revoked
+            continue
+
+
 async def run_golden(deps: Deps, operation: Operation, hunt: GoldenHunt) -> HuntScore:
+    """Run one case. Facts are environment-level, so a case's ``facts`` must not outlive it:
+    they are inserted as active facts of the eval harness before the case and revoked in a
+    ``finally`` after it, and any active fact the harness left behind (a run killed between the
+    two) is revoked first, so a case sees exactly its own facts and nobody else's harness facts.
+    Cases run one after another; concurrent evals in one environment would see each other's."""
+    environment = operation.environment
+    stale = [
+        f.ref for f in await deps.knowledge.list_facts(environment) if f.author == str(EVAL_ACTOR)
+    ]
+    await _revoke_quietly(deps, environment, stale)
+    seeded: list[str] = []
+    try:
+        for fact in hunt.facts:
+            view = await deps.knowledge.add_fact(
+                environment,
+                subject=fact.subject,
+                kind=fact.subject_kind.value,
+                role=fact.role.value,
+                statement=fact.statement,
+                expected=fact.expected_behaviour,
+                actor=EVAL_ACTOR,
+            )
+            seeded.append(view.ref)
+        return await _run_case(deps, operation, hunt)
+    finally:
+        await _revoke_quietly(deps, environment, seeded)
+
+
+async def _run_case(deps: Deps, operation: Operation, hunt: GoldenHunt) -> HuntScore:
     started = time.monotonic()
     mission = await deps.hunt.create_mission(
         operation, title=f"[golden:{hunt.id}] {hunt.title}", input_text=hunt.input, actor=EVAL_ACTOR

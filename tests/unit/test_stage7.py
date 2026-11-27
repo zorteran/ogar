@@ -450,10 +450,20 @@ async def _diff(old: list[_Node], new: list[_Node]) -> recurring.MissionDiff:
         async def snapshot(self, mission_id: uuid.UUID) -> _Snap:
             return snaps[mission_id]
 
+    class _Reviews:
+        async def reviews_for(self, environment: str, keys: Any) -> dict[str, Any]:
+            return {}
+
     class _Deps:
         hunt = _Hunt()
+        reviews = _Reviews()
 
-    return await recurring.diff_missions(_Deps(), uuid.UUID(int=1), uuid.UUID(int=2))  # type: ignore[arg-type]
+    return await recurring.diff_missions(
+        _Deps(),  # type: ignore[arg-type]
+        uuid.UUID(int=1),
+        uuid.UUID(int=2),
+        environment="default",
+    )
 
 
 async def test_diff_matches_findings_by_techniques_and_entities_not_title() -> None:

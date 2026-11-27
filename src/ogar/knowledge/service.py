@@ -7,9 +7,11 @@ Matching is done here, in code; an LLM never decides whether a fact applies.
 from __future__ import annotations
 
 import ipaddress
+import re
 import uuid
 from collections.abc import Iterable, Sequence
 from datetime import UTC, datetime
+from functools import lru_cache
 from typing import Any
 
 from sqlalchemy import select
@@ -26,6 +28,7 @@ from ogar.knowledge.models import (
     AssetInput,
     AssetKind,
     AssetView,
+    FactStatus,
     FactView,
     MatchedFact,
     Origin,
@@ -34,14 +37,19 @@ from ogar.knowledge.models import (
 )
 from ogar.knowledge.subjects import (
     SubjectError,
+    compile_domain_matcher,
+    compile_process_matcher,
     detect_kind,
     extract_entities,
+    find_domains,
+    find_processes,
     normalise_asset_key,
     normalise_subject,
     parse_ip,
     parse_valid_until,
 )
 
+MAX_REASON = 500
 MAX_MATCHES = 8
 MAX_ENTITIES_PER_CALL = 50
 MAX_SEEN_IN = 50
@@ -73,6 +81,12 @@ def _view(row: AssetFactRow) -> FactView:
         revoked_at=as_utc(row.revoked_at) if row.revoked_at else None,
         revoked_by=row.revoked_by,
         classification=row.classification,
+        status=row.status,
+        proposed_by=row.proposed_by,
+        source_ref=row.source_ref,
+        decided_by=row.decided_by,
+        decided_at=as_utc(row.decided_at) if row.decided_at else None,
+        decision_reason=row.decision_reason,
     )
 
 
@@ -94,9 +108,22 @@ def _asset_view(row: AssetRow) -> AssetView:
 
 
 def _active(row: AssetFactRow, at: datetime) -> bool:
+    """Context only: a fact that is proposed or rejected is never active (ADR-016)."""
+    if row.status != FactStatus.ACTIVE:
+        return False
     if row.revoked_at is not None and as_utc(row.revoked_at) <= at:
         return False
     return row.valid_until is None or as_utc(row.valid_until) > at
+
+
+@lru_cache(maxsize=32)
+def _process_matcher(names: tuple[str, ...]) -> re.Pattern[str] | None:
+    return compile_process_matcher(names)
+
+
+@lru_cache(maxsize=32)
+def _domain_matcher(names: tuple[str, ...]) -> re.Pattern[str] | None:
+    return compile_domain_matcher(names)
 
 
 class _Index:
@@ -106,6 +133,8 @@ class _Index:
         self.by_host: dict[str, list[AssetFactRow]] = {}
         self.by_ip: dict[str, list[AssetFactRow]] = {}
         self.by_account: dict[str, list[AssetFactRow]] = {}
+        self.by_process: dict[str, list[AssetFactRow]] = {}
+        self.by_domain: dict[str, list[AssetFactRow]] = {}
         self.cidrs: list[tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, AssetFactRow]] = []
         for fact in facts:
             if fact.subject_kind == SubjectKind.HOST:
@@ -114,6 +143,10 @@ class _Index:
                 self.by_ip.setdefault(fact.subject, []).append(fact)
             elif fact.subject_kind == SubjectKind.ACCOUNT:
                 self.by_account.setdefault(fact.subject, []).append(fact)
+            elif fact.subject_kind == SubjectKind.PROCESS:
+                self.by_process.setdefault(fact.subject, []).append(fact)
+            elif fact.subject_kind == SubjectKind.DOMAIN:
+                self.by_domain.setdefault(fact.subject, []).append(fact)
             elif fact.subject_kind == SubjectKind.CIDR:
                 self.cidrs.append((ipaddress.ip_network(fact.subject, strict=False), fact))
         self.name_ips: dict[str, set[str]] = {}
@@ -136,6 +169,27 @@ class _Index:
             if self._ip_facts(ip):
                 self.known_hosts |= names
         self.known_accounts: set[str] = set(self.by_account)
+        # one compiled alternation per kind, cached by the set of names so it is rebuilt only
+        # when the facts of that kind change
+        self.process_re = _process_matcher(tuple(sorted(self.by_process)))
+        self.domain_re = _domain_matcher(tuple(sorted(self.by_domain)))
+
+    def entities_in_text(self, text: str) -> list[str]:
+        """What ``text`` mentions that a fact can be about: process names and domains we hold
+        facts about (first: they are rare and specific), IPs, known hosts and accounts."""
+        found = [*find_processes(self.process_re, text), *find_domains(self.domain_re, text)]
+        found += extract_entities(text, self.known_hosts, self.known_accounts)
+        return found
+
+    def _domain_facts(self, host: str) -> list[tuple[int, int, AssetFactRow]]:
+        """(rank, -labels, fact) for domain facts that ``host`` equals (rank 0) or ends with."""
+        labels = host.split(".")
+        out: list[tuple[int, int, AssetFactRow]] = []
+        for i in range(len(labels) - 1):
+            suffix = ".".join(labels[i:])
+            for fact in self.by_domain.get(suffix, []):
+                out.append((0 if i == 0 else 2, -(len(labels) - i), fact))
+        return out
 
     def _ip_facts(self, ip: str) -> list[tuple[int, int, AssetFactRow]]:
         """(rank, -prefix, fact): rank 0 = exact IP, 2 = CIDR (longer prefix first)."""
@@ -169,6 +223,12 @@ class _Index:
             lower = entity.lower()
             for fact in self.by_account.get(lower, []):
                 offer(0, 0, fact, entity, "exact")
+            for name in find_processes(self.process_re, entity):
+                for fact in self.by_process.get(name, []):
+                    offer(0, 0, fact, entity, "exact")
+            for domain in find_domains(self.domain_re, entity):
+                for rank, prefix, fact in self._domain_facts(domain):
+                    offer(rank, prefix, fact, entity, "exact" if rank == 0 else "suffix")
             if "\\" in entity or "@" in entity:
                 continue
             host = normalise_host(lower)
@@ -217,7 +277,7 @@ class KnowledgeService:
 
     # ------------------------------------------------------------------ facts
 
-    async def add_fact(
+    def _build_row(
         self,
         environment: str,
         *,
@@ -225,10 +285,12 @@ class KnowledgeService:
         role: str,
         statement: str,
         actor: Actor,
-        kind: str | None = None,
-        expected: str | None = None,
-        valid_until: datetime | str | None = None,
-    ) -> FactView:
+        kind: str | None,
+        expected: str | None,
+        valid_until: datetime | str | None,
+        status: FactStatus,
+        source_ref: str | None = None,
+    ) -> AssetFactRow:
         try:
             role_value = Role(role).value
         except ValueError as exc:
@@ -249,7 +311,7 @@ class KnowledgeService:
             until = parse_valid_until(valid_until)
         except (SubjectError, ValueError) as exc:
             raise KnowledgeError(str(exc)) from exc
-        row = AssetFactRow(
+        return AssetFactRow(
             id=uuid.uuid4(),
             environment=environment,
             subject_kind=subject_kind.value,
@@ -261,6 +323,33 @@ class KnowledgeService:
             author_id=actor.id,
             valid_until=until,
             classification=self._classification,
+            status=status.value,
+            proposed_by=str(actor) if status is FactStatus.PROPOSED else None,
+            source_ref=source_ref,
+        )
+
+    async def add_fact(
+        self,
+        environment: str,
+        *,
+        subject: str,
+        role: str,
+        statement: str,
+        actor: Actor,
+        kind: str | None = None,
+        expected: str | None = None,
+        valid_until: datetime | str | None = None,
+    ) -> FactView:
+        row = self._build_row(
+            environment,
+            subject=subject,
+            role=role,
+            statement=statement,
+            actor=actor,
+            kind=kind,
+            expected=expected,
+            valid_until=valid_until,
+            status=FactStatus.ACTIVE,
         )
         async with self._sessions() as session, session.begin():
             session.add(row)
@@ -272,19 +361,187 @@ class KnowledgeService:
                 object_ref=f"asset_fact:{fact_ref(row.id)}",
                 detail={
                     "environment": environment,
-                    "subject_kind": subject_kind.value,
-                    "subject": normalised,
-                    "role": role_value,
-                    "valid_until": until.isoformat() if until else None,
+                    "subject_kind": row.subject_kind,
+                    "subject": row.subject,
+                    "role": row.role,
+                    "valid_until": row.valid_until.isoformat() if row.valid_until else None,
                 },
             )
             await session.flush()
             return _view(row)
 
+    # ---- proposals (ADR-016): a proposed fact is never context until a human accepts it
+
+    async def propose_fact(
+        self,
+        environment: str,
+        *,
+        subject: str,
+        role: str,
+        statement: str,
+        actor: Actor,
+        kind: str | None = None,
+        expected: str | None = None,
+        source_ref: str | None = None,
+        session: AsyncSession | None = None,
+    ) -> FactView:
+        """Store a fact as ``proposed``. Any actor may propose; it informs nobody until a human
+        accepts it. Pass ``session`` to make it part of the caller's transaction."""
+        row = self._build_row(
+            environment,
+            subject=subject,
+            role=role,
+            statement=statement,
+            actor=actor,
+            kind=kind,
+            expected=expected,
+            valid_until=None,
+            status=FactStatus.PROPOSED,
+            source_ref=source_ref,
+        )
+        if session is not None:
+            return await self._store_proposal(session, row, actor)
+        async with self._sessions() as own, own.begin():
+            return await self._store_proposal(own, row, actor)
+
+    async def _store_proposal(
+        self, session: AsyncSession, row: AssetFactRow, actor: Actor
+    ) -> FactView:
+        taken = (
+            (
+                await session.execute(
+                    select(AssetFactRow).where(
+                        AssetFactRow.environment == row.environment,
+                        AssetFactRow.subject_kind == row.subject_kind,
+                        AssetFactRow.subject == row.subject,
+                        AssetFactRow.status == FactStatus.PROPOSED.value,
+                    )
+                )
+            )
+            .scalars()
+            .first()
+        )
+        if taken is not None:
+            raise KnowledgeError(
+                f"a proposal for {row.subject_kind} {row.subject!r} is already waiting "
+                f"(fact {fact_ref(taken.id)}); accept or reject it first"
+            )
+        session.add(row)
+        audit.record(
+            session,
+            actor=actor,
+            action="fact.propose",
+            outcome="ok",
+            object_ref=f"asset_fact:{fact_ref(row.id)}",
+            detail={
+                "environment": row.environment,
+                "subject_kind": row.subject_kind,
+                "subject": row.subject,
+                "role": row.role,
+                "source_ref": row.source_ref,
+            },
+        )
+        await session.flush()
+        return _view(row)
+
+    @staticmethod
+    def _require_human(actor: Actor, what: str) -> None:
+        if actor.type != "human":
+            raise KnowledgeError(f"only a human may {what} a proposed fact (got {actor})")
+
+    async def _proposed(self, session: AsyncSession, environment: str, fact: str) -> AssetFactRow:
+        row = await self._resolve(session, environment, fact)
+        if row.status != FactStatus.PROPOSED:
+            raise KnowledgeError(f"fact {fact_ref(row.id)} is {row.status}, not proposed")
+        return row
+
+    async def accept_fact(self, environment: str, fact: str, actor: Actor) -> FactView:
+        """A human turns a proposal into an active fact: the author becomes the accepting
+        human (``proposed_by`` stays) and the fact dates from now."""
+        self._require_human(actor, "accept")
+        async with self._sessions() as session, session.begin():
+            row = await self._proposed(session, environment, fact)
+            now = datetime.now(UTC)
+            row.status = FactStatus.ACTIVE.value
+            row.author_type, row.author_id = actor.type, actor.id
+            row.decided_by, row.decided_at = str(actor), now
+            row.created_at = now
+            audit.record(
+                session,
+                actor=actor,
+                action="fact.accept",
+                outcome="ok",
+                object_ref=f"asset_fact:{fact_ref(row.id)}",
+                detail={
+                    "environment": environment,
+                    "subject_kind": row.subject_kind,
+                    "subject": row.subject,
+                    "proposed_by": row.proposed_by,
+                    "source_ref": row.source_ref,
+                },
+            )
+            return _view(row)
+
+    async def reject_fact(self, environment: str, fact: str, actor: Actor, reason: str) -> FactView:
+        """A human declines a proposal. The row stays, with who decided and why."""
+        self._require_human(actor, "reject")
+        reason = " ".join(reason.split())
+        if not reason:
+            raise KnowledgeError("a reason is required to reject a proposal")
+        if len(reason) > MAX_REASON:
+            raise KnowledgeError(f"the reason is longer than {MAX_REASON} characters")
+        async with self._sessions() as session, session.begin():
+            row = await self._proposed(session, environment, fact)
+            row.status = FactStatus.REJECTED.value
+            row.decided_by, row.decided_at = str(actor), datetime.now(UTC)
+            row.decision_reason = reason
+            audit.record(
+                session,
+                actor=actor,
+                action="fact.reject",
+                outcome="ok",
+                object_ref=f"asset_fact:{fact_ref(row.id)}",
+                detail={
+                    "environment": environment,
+                    "subject_kind": row.subject_kind,
+                    "subject": row.subject,
+                    "proposed_by": row.proposed_by,
+                    "reason": reason,
+                },
+            )
+            return _view(row)
+
+    async def covered_subjects(self, environment: str) -> set[tuple[str, str]]:
+        """(subject_kind, subject) that already have a fact: active, proposed, or rejected (a
+        human said no, so it is not proposed again)."""
+        async with self._sessions() as session:
+            rows = (
+                (
+                    await session.execute(
+                        select(AssetFactRow).where(
+                            AssetFactRow.environment == environment,
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        now = datetime.now(UTC)
+        return {
+            (r.subject_kind, r.subject)
+            for r in rows
+            if r.status != FactStatus.ACTIVE or _active(r, now)
+        }
+
     async def revoke_fact(self, environment: str, fact: str, actor: Actor) -> FactView:
         """Revoke by 8-hex short id or full id. The row stays; who and when are recorded."""
         async with self._sessions() as session, session.begin():
             row = await self._resolve(session, environment, fact)
+            if row.status != FactStatus.ACTIVE:
+                raise KnowledgeError(
+                    f"fact {fact_ref(row.id)} is {row.status}, not active "
+                    "(decide a proposal with accept/reject)"
+                )
             if row.revoked_at is not None:
                 raise KnowledgeError(f"fact {fact_ref(row.id)} is already revoked")
             row.revoked_at = datetime.now(UTC)
@@ -336,20 +593,29 @@ class KnowledgeService:
         async with self._sessions() as session:
             return _view(await self._resolve(session, environment, fact))
 
-    async def list_facts(self, environment: str, include_revoked: bool = False) -> list[FactView]:
+    async def list_facts(
+        self,
+        environment: str,
+        include_revoked: bool = False,
+        status: str | None = None,
+    ) -> list[FactView]:
+        """Facts of an environment, newest first. Default (``status`` None or ``active``): active
+        facts only, revoked ones when ``include_revoked``. ``proposed`` / ``rejected`` list those;
+        ``all`` lists every row, revoked included."""
+        wanted = status or FactStatus.ACTIVE.value
+        if wanted not in {*(s.value for s in FactStatus), "all"}:
+            raise KnowledgeError(f"unknown status {status!r}; use proposed, active, rejected, all")
         async with self._sessions() as session:
-            rows = (
-                (
-                    await session.execute(
-                        select(AssetFactRow)
-                        .where(AssetFactRow.environment == environment)
-                        .order_by(AssetFactRow.created_at.desc())
-                    )
-                )
-                .scalars()
-                .all()
+            stmt = (
+                select(AssetFactRow)
+                .where(AssetFactRow.environment == environment)
+                .order_by(AssetFactRow.created_at.desc())
             )
-        return [_view(r) for r in rows if include_revoked or r.revoked_at is None]
+            if wanted != "all":
+                stmt = stmt.where(AssetFactRow.status == wanted)
+            rows = (await session.execute(stmt)).scalars().all()
+        keep_revoked = include_revoked or wanted == "all"
+        return [_view(r) for r in rows if keep_revoked or r.revoked_at is None]
 
     async def facts_by_refs(self, environment: str, refs: Iterable[str]) -> list[FactView]:
         """Facts by short id, revoked or expired ones included (a report shows what was known)."""
@@ -568,8 +834,7 @@ class KnowledgeService:
         index = await self._index(environment, when)
         if index is None:
             return []
-        entities = extract_entities(text, index.known_hosts, index.known_accounts)
-        return index.match(entities)
+        return index.match(index.entities_in_text(text))
 
 
 def _clean_names(names: Iterable[str]) -> list[str]:

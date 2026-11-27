@@ -15,6 +15,7 @@ from ogar.db.session import SessionFactory
 from ogar.domain.models import Operation
 from ogar.guard.scope import cluster_in_scope
 from ogar.hunt.service import EnvOverview, HuntService
+from ogar.knowledge.reviews import ReviewService
 from ogar.knowledge.service import KnowledgeService
 from ogar.llm.client import LLMClient
 from ogar.services.network import NetworkService
@@ -35,12 +36,18 @@ class Deps:
     actuator: Actuator | None = None
     #: environment knowledge (assets, analyst facts); built from ``sessions`` when not given
     knowledge: KnowledgeService = field(default=None)  # type: ignore[assignment]
+    #: analyst reviews of findings (ADR-016); built from ``knowledge`` when not given
+    reviews: ReviewService = field(default=None)  # type: ignore[assignment]
     #: test hook for the embeddings endpoint
     embedding_transport: Any = None
 
     def __post_init__(self) -> None:
         if self.knowledge is None:
             self.knowledge = KnowledgeService(self.sessions, self.settings.classification.default)
+        if self.reviews is None:
+            self.reviews = ReviewService(
+                self.sessions, self.knowledge, self.settings.classification.default
+            )
 
     async def env_overview(self, operation: Operation) -> EnvOverview:
         """The environment graph as the prompts see it, with the SOURCES line when the

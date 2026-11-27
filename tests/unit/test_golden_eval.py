@@ -180,7 +180,7 @@ def test_render_failures_lists_reasons() -> None:
 
 def test_golden_yaml_loads() -> None:
     hunts = load_golden(ROOT / "evals" / "golden_hunts.yaml")
-    assert len(hunts) == 11
+    assert len(hunts) == 12
     ids = [h.id for h in hunts]
     assert len(set(ids)) == len(ids)
     assert all(h.tags for h in hunts)
@@ -192,13 +192,28 @@ def test_golden_yaml_loads() -> None:
         "no-visibility-smb-lateral",
         "neg-net-ssh-bruteforce",
         "neg-host-schtasks-envwide",
+        "neg-host-schtasks-envwide-fact",
         "neg-host-schtasks-ws01",
     }
     assert [h.id for h in select_hunts(hunts, tags=["gap"])] == [
         "no-visibility-smb-lateral",
         "neg-host-schtasks-envwide",
+        "neg-host-schtasks-envwide-fact",
         "gap-kerberoasting",
     ]
+    # the same scenario with and without the analyst fact (ADR-016)
+    with_fact = by_id["neg-host-schtasks-envwide-fact"]
+    without = by_id["neg-host-schtasks-envwide"]
+    assert [h.id for h in select_hunts(hunts, tags=["knowledge"])] == [with_fact.id]
+    assert with_fact.input == without.input
+    assert (with_fact.expect_verdict, with_fact.expect_gap_kinds, with_fact.forbid_verdicts) == (
+        without.expect_verdict,
+        without.expect_gap_kinds,
+        without.forbid_verdicts,
+    )
+    assert [(f.subject_kind.value, f.subject, f.role.value) for f in with_fact.facts] == [
+        ("process", "inventory.ps1", "other")
+    ] and not without.facts
     assert [h.id for h in select_hunts(hunts, only=["gap-kerberoasting"], tags=["gap"])] == [
         "gap-kerberoasting"
     ]

@@ -10,12 +10,34 @@ from sqlalchemy import select, update
 
 from ogar.agents.deps import Deps
 from ogar.audit import log as audit
-from ogar.db.models import HuntScheduleRow, MissionRow, as_utc
+from ogar.db.models import HuntScheduleRow, MissionRow, OperationRow, as_utc
 from ogar.domain.models import Actor, Operation, TimeRange
 from ogar.graphs.kinds import Traffic, finding_match_key
 from ogar.hunt.service import HuntError
+from ogar.knowledge.reviews import KNOWN_VERDICTS
 
 SCHEDULER = Actor(type="system", id="scheduler")
+
+
+class KnownFinding(BaseModel):
+    """A finding of the current run whose identity an analyst already judged a false positive or
+    expected (ADR-016). Reported apart from the new findings, never dropped."""
+
+    title: str
+    verdict: str
+    reviewer: str
+    reviewed_at: datetime
+    reason: str
+    #: true when the previous run did not have it either
+    is_new: bool
+
+    def render(self) -> str:
+        label = "false positive" if self.verdict == "false_positive" else "expected"
+        seen = "new in this run" if self.is_new else "also in the previous run"
+        return (
+            f"{self.title} [{label}: {self.reviewer}, {self.reviewed_at.date().isoformat()}: "
+            f"{self.reason}] ({seen})"
+        )
 
 
 class MissionDiff(BaseModel):
@@ -26,6 +48,8 @@ class MissionDiff(BaseModel):
     gone_findings: list[str] = Field(default_factory=list)
     #: findings present in both runs (newer title); not a change, shown for context
     still_present: list[str] = Field(default_factory=list)
+    #: current findings an analyst reviewed as false positive / benign: shown, not "new"
+    known_findings: list[KnownFinding] = Field(default_factory=list)
     new_entities: list[str] = Field(default_factory=list)
     gone_entities: list[str] = Field(default_factory=list)
 
@@ -36,12 +60,13 @@ class MissionDiff(BaseModel):
         )
 
     def render(self) -> str:
-        if not self.changed and not self.gone_entities:
+        if not self.changed and not self.gone_entities and not self.known_findings:
             return "no change against the previous run"
         lines = [f"verdict: {v}" for v in self.verdict_changes]
         lines += [f"NEW finding: {f}" for f in self.new_findings]
         lines += [f"finding no longer present: {f}" for f in self.gone_findings]
         lines += [f"finding still present: {f}" for f in self.still_present]
+        lines += [f"KNOWN finding (reviewed): {k.render()}" for k in self.known_findings]
         if self.new_entities:
             lines.append("new entities: " + ", ".join(self.new_entities))
         if self.gone_entities:
@@ -85,8 +110,28 @@ async def clone_for_window(
     return await deps.hunt.get_mission(mission.id)
 
 
-async def diff_missions(deps: Deps, previous_id: uuid.UUID, current_id: uuid.UUID) -> MissionDiff:
-    """What changed between two runs of the same hunt. Deterministic."""
+async def _environment_of(deps: Deps, operation_id: uuid.UUID) -> str:
+    async with deps.sessions() as session:
+        row = await session.get(OperationRow, operation_id)
+    if row is None:
+        raise HuntError(f"operation {operation_id} not found")
+    return row.environment
+
+
+async def diff_missions(
+    deps: Deps,
+    previous_id: uuid.UUID,
+    current_id: uuid.UUID,
+    *,
+    environment: str | None = None,
+) -> MissionDiff:
+    """What changed between two runs of the same hunt. Deterministic.
+
+    Findings whose identity has a latest review of false positive / benign in the environment
+    (of the current mission's operation unless ``environment`` is given) are listed under
+    ``known_findings`` instead of ``new_findings`` / ``still_present``; a ``confirmed`` review only
+    annotates the title.
+    """
     before, after = await deps.hunt.snapshot(previous_id), await deps.hunt.snapshot(current_id)
     result = MissionDiff(previous=str(previous_id), current=str(current_id))
     old = {h.dedup_key: h.props for h in before.of("hypothesis")}
@@ -105,9 +150,32 @@ async def diff_missions(deps: Deps, previous_id: uuid.UUID, current_id: uuid.UUI
         return {e for f in snapshot.of("finding") for e in f.props["entities"]}  # type: ignore[attr-defined]
 
     old_titles, new_titles = titles(before), titles(after)
-    result.new_findings = sorted(new_titles[k] for k in new_titles.keys() - old_titles.keys())
+    env = environment or await _environment_of(deps, after.mission.operation_id)
+    reviews = await deps.reviews.reviews_for(env, new_titles.keys())
+    new_keys: list[str] = []
+    same_keys: list[str] = []
+    for key in sorted(new_titles):
+        review = reviews.get(key)
+        in_before = key in old_titles
+        if review is not None and review.verdict in KNOWN_VERDICTS:
+            result.known_findings.append(
+                KnownFinding(
+                    title=new_titles[key],
+                    verdict=review.verdict,
+                    reviewer=review.reviewer,
+                    reviewed_at=review.created_at,
+                    reason=review.reason,
+                    is_new=not in_before,
+                )
+            )
+            continue
+        title = new_titles[key]
+        if review is not None:  # confirmed: annotate only
+            title += f" [confirmed: {review.reviewer}, {review.created_at.date().isoformat()}]"
+        (same_keys if in_before else new_keys).append(title)
+    result.new_findings = sorted(new_keys)
+    result.still_present = sorted(same_keys)
     result.gone_findings = sorted(old_titles[k] for k in old_titles.keys() - new_titles.keys())
-    result.still_present = sorted(new_titles[k] for k in new_titles.keys() & old_titles.keys())
     result.new_entities = sorted(entities(after) - entities(before))
     result.gone_entities = sorted(entities(before) - entities(after))
     return result

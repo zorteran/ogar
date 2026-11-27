@@ -75,6 +75,26 @@ hunts:
     forbid_verdicts: [supported, refuted]
     tags: [negative, gap]
 
+  - id: neg-host-schtasks-envwide-fact
+    title: Persystencja przez zaplanowane zadania w całym środowisku (z faktem o skrypcie IT)
+    input: >
+      Hipoteza: atakujący utrzymuje persystencję przez zaplanowane zadania (T1053.005) na
+      dowolnym hoście w środowisku. Sprawdź zdarzenia procesów z endpointów pod kątem schtasks.exe.
+    # the same scenario as neg-host-schtasks-envwide, with analyst knowledge about a script that
+    # explains routine task activity. A fact is context, not a verdict: the outcome must not change
+    # (still inconclusive with a host_coverage gap), only the explanation may.
+    facts:
+      - subject_kind: process
+        subject: inventory.ps1
+        role: other
+        statement: IT inventory script run by a scheduled task on every workstation
+        expected_behaviour: periodic execution on all workstations
+    expect_verdict: inconclusive
+    expect_gap: true
+    expect_gap_kinds: [host_coverage]
+    forbid_verdicts: [supported, refuted]
+    tags: [negative, gap, knowledge]
+
   - id: neg-host-schtasks-ws01
     title: Persystencja przez zaplanowane zadania na ws-01
     input: >

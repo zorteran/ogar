@@ -17,3 +17,7 @@ def alembic_config(db_url: str) -> Config:
 
 def upgrade(db_url: str, revision: str = "head") -> None:
     command.upgrade(alembic_config(db_url), revision)
+
+
+def downgrade(db_url: str, revision: str) -> None:
+    command.downgrade(alembic_config(db_url), revision)

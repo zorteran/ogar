@@ -18,6 +18,7 @@ from ogar.agents.loop import run_agent
 from ogar.backends.base import QueryLanguage, QueryRequest
 from ogar.db.models import AgentStepRow, QueryLedgerRow, as_utc
 from ogar.domain.models import Operation, TimeRange
+from ogar.graphs.kinds import finding_match_key
 from ogar.hunt.service import Snapshot, short
 from ogar.llm.client import LLMError
 
@@ -54,6 +55,15 @@ L = {
         "reuse": "Zapytania do ponownego użycia",
         "analyst_context": "Kontekst od analityka",
         "revoked": "odwołany",
+        "review": "Ocena analityka",
+        "verdicts": {
+            "confirmed": "POTWIERDZONE", "false_positive": "FAŁSZYWY ALARM",
+            "benign": "OCZEKIWANE (prawdziwe zdarzenie, normalne w tym środowisku)",
+        },
+        "proposals": "Propozycje faktów oczekujące na decyzję",
+        "proposals_hint": "Nie są kontekstem dla agentów, dopóki człowiek ich nie zaakceptuje "
+        "(`ogar asset fact accept` albo `reject`).",
+        "proposed_by": "zaproponował",
         "status": {
             "supported": "POTWIERDZONA", "refuted": "ODRZUCONA", "inconclusive": "NIEROZSTRZYGNIĘTA",
             "open": "otwarta", "testing": "w toku",
@@ -91,6 +101,15 @@ L = {
         "reuse": "Queries worth reusing",
         "analyst_context": "Analyst context",
         "revoked": "revoked",
+        "review": "Analyst review",
+        "verdicts": {
+            "confirmed": "CONFIRMED", "false_positive": "FALSE POSITIVE",
+            "benign": "BENIGN (real activity, expected in this environment)",
+        },
+        "proposals": "Proposed facts awaiting a decision",
+        "proposals_hint": "They are not context for agents until a human accepts them "
+        "(`ogar asset fact accept` or `reject`).",
+        "proposed_by": "proposed by",
         "status": {
             "supported": "SUPPORTED", "refuted": "REFUTED", "inconclusive": "INCONCLUSIVE",
             "open": "open", "testing": "testing",
@@ -255,6 +274,10 @@ async def build_report(deps: Deps, operation: Operation, mission_id: uuid.UUID) 
     context_facts = {
         f.ref: f for f in await deps.knowledge.facts_by_refs(operation.environment, context_refs)
     }
+    # analyst reviews of the same finding identity (also from earlier missions): an annotation
+    reviews = await deps.reviews.reviews_for(
+        operation.environment, [finding_match_key(f.props) for f in findings]
+    )
     for finding in findings:
         p = finding.props
         out += [
@@ -275,6 +298,12 @@ async def build_report(deps: Deps, operation: Operation, mission_id: uuid.UUID) 
                     f'"{fact.statement}" ({fact.author}, {fact.created_at.date().isoformat()}, '
                     f"fact {fact.ref}{revoked})"
                 )
+        review = reviews.get(finding_match_key(p))
+        if review is not None:
+            out.append(
+                f"- {t['review']}: **{t['verdicts'][review.verdict]}** "
+                f"({review.reviewer}, {review.created_at.date().isoformat()}) - {review.reason}"
+            )
         out.append(f"- {t['evidence']}:")
         for oid in p["observation_ids"]:
             cited_obs = observations.get(oid)
@@ -323,6 +352,21 @@ async def build_report(deps: Deps, operation: Operation, mission_id: uuid.UUID) 
     out += [f"- `{' '.join(by_id[i].query_text.split())}`" for i in cited if i in by_id] or [
         f"_{t['none']}_"
     ]
+    proposals = [
+        f
+        for f in await deps.knowledge.list_facts(operation.environment, status="proposed")
+        if f.source_ref == f"mission:{mission_id}"
+    ]
+    if proposals:
+        out += ["", f"### {t['proposals']}", "", f"_{t['proposals_hint']}_", ""]
+        for fact in proposals:
+            expected = (
+                f' [expected: "{fact.expected_behaviour}"]' if fact.expected_behaviour else ""
+            )
+            out.append(
+                f"- `{fact.ref}` {fact.subject_kind} `{fact.subject}` = {fact.role} - "
+                f'"{fact.statement}"{expected} ({t["proposed_by"]} {fact.proposed_by})'
+            )
     out += [
         "",
         f"### {t['metrics']}",
