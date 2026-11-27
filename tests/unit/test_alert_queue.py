@@ -552,7 +552,9 @@ async def test_api_lists_groups_and_runs_both_job_kinds(
         "mission_id", "error",
     }  # fmt: skip
     assert result["skipped"][0]["reason"] == "run_budget"
-    assert set(result) == {"busy", "sync", "triaged", "skipped", "day_used", "day_max"}
+    assert set(result) == {
+        "busy", "sync", "triaged", "skipped", "day_used", "day_max", "proposed_facts",
+    }  # fmt: skip
     assert result["day_used"] == 2 and result["day_max"] == 20
 
     triaged = (await client.get(f"{base}/alerts", params={"state": "triaged"})).json()

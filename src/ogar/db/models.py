@@ -441,6 +441,8 @@ class AssetFactRow(Base):
     decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     #: why a proposal was rejected
     decision_reason: Mapped[str | None] = mapped_column(String(500))
+    #: ATT&CK technique ids the fact explains (ADR-023); null/empty = context only
+    explains_techniques: Mapped[list[str] | None] = mapped_column(JsonType, nullable=True)
 
 
 class FindingReviewRow(Base):

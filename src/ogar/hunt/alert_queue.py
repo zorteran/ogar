@@ -45,6 +45,8 @@ from ogar.graphs.kinds import (
 from ogar.hunt.alerts import AlertError, alert_fields, alert_mission_input
 from ogar.hunt.lease import QueueBusyError, queue_lease
 from ogar.hunt.service import short
+from ogar.knowledge.assessment import assess
+from ogar.knowledge.recurrence import propose_recurring
 
 log = logging.getLogger("ogar.hunt.alert_queue")
 
@@ -119,6 +121,8 @@ class QueueRun(BaseModel):
     #: missions started in the last 24 hours, including this run; the daily cap
     day_used: int = 0
     day_max: int = 0
+    #: refs of the facts the recurrence scan proposed after the run (ADR-023)
+    proposed_facts: list[str] = Field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -504,8 +508,12 @@ async def sync(
 def decide(
     hypotheses: list[dict[str, Any]], *, forced_close: bool = False, errors: list[str] | None = None
 ) -> tuple[AlertVerdict, str]:
-    """Verdict of a closed mission, by code. Any supported hypothesis means a true positive;
-    all concluded and all refuted a false positive; anything else is for a human."""
+    """Verdict of a closed mission, by code (ADR-022, ADR-023).
+
+    A supported hypothesis means real activity: ``true_positive``, unless every supported
+    hypothesis carries ``assessment == "explained"`` (set by the caller from
+    ``ogar.knowledge.assessment``), then ``explained`` - real and expected. All hypotheses
+    refuted: ``false_positive``. Anything else is for a human."""
     errors = errors or []
 
     def reason(h: dict[str, Any]) -> str:
@@ -515,7 +523,10 @@ def decide(
 
     supported = [h for h in hypotheses if h.get("status") == "supported"]
     if supported:
-        return "true_positive", reason(supported[0])
+        open_ones = [h for h in supported if h.get("assessment") != "explained"]
+        if not open_ones:
+            return "explained", reason(supported[0])
+        return "true_positive", reason(open_ones[0])
     if (
         hypotheses
         and all(h.get("status") == "refuted" for h in hypotheses)
@@ -623,7 +634,18 @@ async def _triage(
         await roles.run_intake(deps, operation, mission_id)
         run: MissionRun = await run_mission(deps, operation, mission_id)
         await build_report(deps, operation, mission_id)
-        hypotheses = [h.props for h in (await deps.hunt.snapshot(mission_id)).of("hypothesis")]
+        snapshot = await deps.hunt.snapshot(mission_id)
+        judged = await assess(
+            deps.knowledge,
+            deps.reviews,
+            operation.environment,
+            hypotheses=[(str(h.id), h.props) for h in snapshot.of("hypothesis")],
+            findings=[(str(f.id), f.props) for f in snapshot.of("finding")],
+        )
+        hypotheses = [
+            {**h.props, "assessment": judged.hypotheses[str(h.id)].assessment}
+            for h in snapshot.of("hypothesis")
+        ]
         verdict, reason = decide(hypotheses, forced_close=run.forced_close, errors=run.errors)
         props = await _patch(
             deps,
@@ -805,7 +827,26 @@ async def triage_next(
                 )
     except QueueBusyError:
         return QueueRun(busy=True, day_max=cfg.max_per_day)
+    run.proposed_facts = await _propose_recurring(deps, operation)
     return run
+
+
+async def _propose_recurring(deps: Deps, operation: Operation) -> list[str]:
+    """ADR-023: after a run, propose facts for what keeps coming back. Never fails the run."""
+    try:
+        knowledge = deps.settings.knowledge
+        found = await propose_recurring(
+            deps.sessions,
+            deps.knowledge,
+            deps.reviews,
+            operation,
+            min_findings=knowledge.recurrence_min_findings,
+            min_days=knowledge.recurrence_min_days,
+        )
+    except Exception:
+        log.warning("recurrence scan failed for operation %s", operation.id, exc_info=True)
+        return []
+    return [f.ref for f in found.proposed]
 
 
 def _skip(rec: GroupRecord, reason: str) -> Skipped:

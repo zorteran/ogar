@@ -8,6 +8,25 @@ Testy: 277 jednostkowych/kontraktowych/architektury + 22 integracyjne; ruff i my
 Legenda weryfikacji: **LAB** = sprawdzone na labie z prawdziwym modelem i prawdziwymi usługami;
 **TEST** = tylko testy automatyczne (mock LLM / atrapa API).
 
+## Werdykt na dwóch osiach, fakty wyjaśniające (ADR-023) — 2026-11-27
+
+- Fakt ma opcjonalne `explains_techniques` (migracja 0012; id sprawdzane z lokalnym STIX, wielkie
+  litery, posortowane, bez duplikatów, maks. 20): API `POST/GET .../facts`, `ogar asset fact add
+  --explains T1021.006` (powtarzalne), szkic faktu z oceny ustalenia.
+- `technique_covered` / `explaining_facts` w `graphs/kinds.py`: `T1021` obejmuje `T1021.006`,
+  nigdy odwrotnie; ustalenie jest wyjaśnione, gdy fakt obejmuje KAŻDĄ jego technikę; ustalenie bez
+  technik nigdy. Ustalenie dostaje `explained_by` (obok `context_facts`), łączone przy deduplikacji.
+- Ocena hipotezy (`malicious` / `explained` / `unassessed`, tylko dla `supported`) liczona przy
+  odczycie z aktywnych faktów i ostatnich ocen analityka (`knowledge/assessment.py`): w
+  `GET /api/missions/{id}` i `hunt-nodes` (pola `assessment`, `explained_by`), w `summary`
+  (`assessments`) i w raporcie obok werdyktu. Odwołany fakt przestaje wyjaśniać od razu.
+- Kolejka alertów: czwarty werdykt `explained`; filtr `verdict=explained`,
+  `GET .../alerts/counts`; `QueueRun.proposed_facts`.
+- `knowledge/recurrence.py`, `ogar knowledge propose-recurring -o <operacja>` i wywołanie po
+  przebiegu kolejki: para (encja, zestaw technik) w >= 3 potwierdzonych ustaleniach z >= 2 dni
+  (bez oceny `confirmed`) daje propozycję faktu (`system:recurrence`); bez modelu.
+- **TEST:** `tests/unit/test_explaining_facts.py`; nie sprawdzone na labie z prawdziwym modelem.
+
 ## Trudniejsze ataki i łańcuch na klonie GOAD — 2026-11-27
 
 - `ogar emulation scenario --keep-artifacts`: krok łańcucha bez sprzątania (np. zaplanowane

@@ -7,9 +7,9 @@ model registered here, and computes the dedup key in code (never taken from an a
 from __future__ import annotations
 
 import ipaddress
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from enum import StrEnum
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 
 from pydantic import (
     BaseModel,
@@ -271,7 +271,7 @@ def asset_profile_key(entity: str, label: str) -> str:
 
 AlertGroupKind = Literal["detection_engine", "sensor", "log_rule"]
 AlertGroupState = Literal["new", "triaging", "triaged", "failed"]
-AlertVerdict = Literal["true_positive", "false_positive", "needs_review"]
+AlertVerdict = Literal["true_positive", "explained", "false_positive", "needs_review"]
 
 
 def alert_group_key(kind: str, signature: str, entity: str) -> str:
@@ -486,6 +486,9 @@ class Finding(Props):
     entities: list[str] = Field(default_factory=list)
     #: short ids of analyst-supplied asset facts matching ``entities`` (context, not a verdict)
     context_facts: list[str] = Field(default_factory=list)
+    #: short ids of the facts that explain it (ADR-023): active at record time, matched to
+    #: ``entities`` and covering every technique. Re-checked at read time.
+    explained_by: list[str] = Field(default_factory=list)
 
     def dedup_key(self) -> str:
         return _digest(self.title)
@@ -659,3 +662,108 @@ def hypothesis_fact_context(
     mine = [f for f in findings if f.get("hypothesis_id") == hypothesis_id]
     refs = sorted({ref for f in mine for ref in f.get("context_facts") or []})
     return refs, bool(mine) and all(f.get("context_facts") for f in mine)
+
+
+# ------------------------------------------------------------------ explanation (ADR-023)
+
+Assessment = Literal["malicious", "explained", "unassessed"]
+#: verdicts of an analyst review that make a finding "explained" (ADR-016)
+EXPLAINING_REVIEWS = frozenset({"benign", "false_positive"})
+
+
+def _tech(value: Any) -> str:
+    return str(value).strip().upper()
+
+
+def technique_covered(technique: str, explains: Iterable[str]) -> bool:
+    """``technique`` is covered by a fact's list when it equals an entry or is a sub-technique
+    of one (``T1021`` covers ``T1021.006``; never the reverse)."""
+    wanted = _tech(technique)
+    if not wanted:
+        return False
+    for entry in explains:
+        entry = _tech(entry)
+        if entry and (wanted == entry or ("." in wanted and wanted.split(".", 1)[0] == entry)):
+            return True
+    return False
+
+
+def covers_all(techniques: Iterable[str], explains: Iterable[str]) -> bool:
+    """Every technique is covered by ``explains``; false for an empty ``techniques``."""
+    wanted = [_tech(t) for t in techniques if _tech(t)]
+    listed = list(explains)
+    return bool(wanted) and bool(listed) and all(technique_covered(t, listed) for t in wanted)
+
+
+class _ExplainingFact(Protocol):
+    @property
+    def fact_id(self) -> str: ...
+
+    @property
+    def explains_techniques(self) -> list[str]: ...
+
+
+def explaining_facts(
+    finding_techniques: Iterable[str], matched_facts: Iterable[_ExplainingFact]
+) -> list[str]:
+    """Refs of the facts whose list covers EVERY technique of the finding. A finding without
+    techniques is never explained; a fact without ``explains_techniques`` never explains."""
+    techniques = [t for t in finding_techniques if _tech(t)]
+    if not techniques:
+        return []
+    out: list[str] = []
+    for fact in matched_facts:
+        if covers_all(techniques, fact.explains_techniques or []) and fact.fact_id not in out:
+            out.append(fact.fact_id)
+    return out
+
+
+def finding_explained_by(
+    finding: Mapping[str, Any], active_facts: Mapping[str, Sequence[str]]
+) -> list[str]:
+    """The facts that explain this finding NOW: pinned at record time (``explained_by``), still
+    active (a key of ``active_facts``, which maps ref -> ``explains_techniques``), and still
+    covering every technique of the finding (a merged finding may have gained techniques)."""
+    techniques = finding.get("technique_ids") or []
+    return sorted(
+        {
+            ref
+            for ref in finding.get("explained_by") or []
+            if ref in active_facts and covers_all(techniques, active_facts[ref])
+        }
+    )
+
+
+def hypothesis_assessment(
+    status: str,
+    findings: Iterable[Mapping[str, Any]],
+    *,
+    active_facts: Mapping[str, Sequence[str]],
+    reviews: Mapping[str, str],
+) -> Assessment | None:
+    """The second axis of a verdict (ADR-023), computed at read time and never stored.
+
+    ``None`` unless the hypothesis is ``supported``. ``malicious`` when the analyst's latest
+    review of any finding is ``confirmed`` (it beats every fact); ``explained`` when every
+    finding is explained (reviewed ``benign`` / ``false_positive``, or by an active fact that
+    covers all its techniques); otherwise ``unassessed`` - also for a hypothesis without
+    findings. ``reviews`` maps ``finding_match_key`` to the latest review verdict."""
+    if status != "supported":
+        return None
+    mine = list(findings)
+    verdicts = [reviews.get(finding_match_key(f)) for f in mine]
+    if "confirmed" in verdicts:
+        return "malicious"
+    if mine and all(
+        v in EXPLAINING_REVIEWS or finding_explained_by(f, active_facts)
+        for f, v in zip(mine, verdicts, strict=True)
+    ):
+        return "explained"
+    return "unassessed"
+
+
+def hypothesis_explained_by(
+    findings: Iterable[Mapping[str, Any]], active_facts: Mapping[str, Sequence[str]]
+) -> list[str]:
+    """Refs of the active facts that explain at least one finding of the hypothesis."""
+    return sorted({ref for f in findings for ref in finding_explained_by(f, active_facts)})

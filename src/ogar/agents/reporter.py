@@ -20,6 +20,7 @@ from ogar.db.models import AgentStepRow, QueryLedgerRow, as_utc
 from ogar.domain.models import Operation, TimeRange
 from ogar.graphs.kinds import finding_match_key, hypothesis_fact_context
 from ogar.hunt.service import Snapshot, short
+from ogar.knowledge.assessment import assess
 from ogar.llm.client import LLMError
 
 L = {
@@ -42,7 +43,15 @@ L = {
         "known_context_some": "Znany kontekst: część ustaleń tej hipotezy obejmuje obiekty opisane "
         "faktami analityków",
         "known_context_note": "Werdykt mówi, czy przewidziana aktywność wystąpiła, a nie czy jest "
-        "złośliwa. Fakt niczego nie rozstrzyga: porównaj ustalenia z oczekiwanym zachowaniem.",
+        "złośliwa. Sam kontekst niczego nie rozstrzyga (wyjaśnia dopiero fakt z listą technik, "
+        "patrz Ocena): porównaj ustalenia z oczekiwanym zachowaniem.",
+        "assessment": "Ocena",
+        "assessments": {
+            "malicious": "ZŁOŚLIWA (analityk ocenił ustalenie jako potwierdzone)",
+            "explained": "WYJAŚNIONA (aktywność prawdziwa, ale oczekiwana w tym środowisku)",
+            "unassessed": "NIEOCENIONA (wymaga decyzji analityka)",
+        },
+        "explained_by": "Wyjaśniają fakty",
         "intents": "Wykonane intencje",
         "playbooks": "playbooki",
         "queries": "Zapytania",
@@ -95,8 +104,15 @@ L = {
         "known_context_some": "Known context: some findings of this hypothesis include entities "
         "described by analyst facts",
         "known_context_note": "The verdict says whether the predicted activity occurred, not "
-        "whether it is malicious. A fact decides nothing: compare the findings with the expected "
-        "behaviour.",
+        "whether it is malicious. Context alone decides nothing (only a fact with a technique "
+        "list explains, see Assessment): compare the findings with the expected behaviour.",
+        "assessment": "Assessment",
+        "assessments": {
+            "malicious": "MALICIOUS (an analyst confirmed a finding)",
+            "explained": "EXPLAINED (real activity, expected in this environment)",
+            "unassessed": "UNASSESSED (needs an analyst's decision)",
+        },
+        "explained_by": "Explained by facts",
         "intents": "Intents executed",
         "playbooks": "playbooks",
         "queries": "Queries",
@@ -265,6 +281,14 @@ async def build_report(deps: Deps, operation: Operation, mission_id: uuid.UUID) 
     context_facts = {
         f.ref: f for f in await deps.knowledge.facts_by_refs(operation.environment, context_refs)
     }
+    # ADR-023: the second axis of the verdict, computed from active facts and analyst reviews
+    judged = await assess(
+        deps.knowledge,
+        deps.reviews,
+        operation.environment,
+        hypotheses=[(str(h.id), h.props) for h in snapshot.of("hypothesis")],
+        findings=[(str(f.id), f.props) for f in findings],
+    )
     for hyp in snapshot.of("hypothesis"):
         p = hyp.props
         out += [
@@ -289,6 +313,12 @@ async def build_report(deps: Deps, operation: Operation, mission_id: uuid.UUID) 
                 for f in known
             )
             out += [f"**{label}:** {listed}. {t['known_context_note']}", ""]
+        verdict = judged.hypotheses[str(hyp.id)]
+        if verdict.assessment is not None:
+            line = f"**{t['assessment']}:** {t['assessments'][verdict.assessment]}"
+            if verdict.explained_by:
+                line += f". {t['explained_by']}: {', '.join(verdict.explained_by)}"
+            out += [line, ""]
         mine = [i for i in intents if i.props["hypothesis_id"] == str(hyp.id)]
         if mine:
             out.append(f"**{t['intents']}:**")

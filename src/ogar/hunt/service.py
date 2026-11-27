@@ -1133,6 +1133,7 @@ class HuntService:
         actor: Actor,
         intent_id: uuid.UUID | None = None,
         context_facts: list[str] | None = None,
+        explained_by: list[str] | None = None,
     ) -> uuid.UUID:
         if not observation_refs:
             raise HuntError(
@@ -1159,6 +1160,7 @@ class HuntService:
                 hypothesis_id=hypothesis_id,
                 entities=[e.strip() for e in entities if e.strip()][:20],
                 context_facts=list(dict.fromkeys(context_facts or []))[:20],
+                explained_by=list(dict.fromkeys(explained_by or []))[:20],
             )
             # Several workers reach the same conclusion in different words. Findings about
             # (mostly) the same entities are one finding: merge instead of duplicating.
@@ -1175,6 +1177,9 @@ class HuntService:
                 merged.context_facts = sorted(
                     set(merged.context_facts) | set(finding.context_facts)
                 )[:20]
+                merged.explained_by = sorted(set(merged.explained_by) | set(finding.explained_by))[
+                    :20
+                ]
                 merged.technique_ids = sorted(set(merged.technique_ids) | set(techniques))
                 order = ["info", "low", "medium", "high", "critical"]
                 merged.severity = max(merged.severity, severity, key=order.index)

@@ -62,7 +62,8 @@ from ogar.graphs.kinds import GLOBAL_SCOPE, Graph, finding_match_key
 from ogar.hunt import alert_queue, recurring
 from ogar.hunt.lease import MissionBusyError
 from ogar.hunt.service import HuntError, short
-from ogar.knowledge.models import AssetKind, AssetView, FactDraft, FactView
+from ogar.knowledge.assessment import assess
+from ogar.knowledge.models import MAX_EXPLAINS, AssetKind, AssetView, FactDraft, FactView
 from ogar.knowledge.reviews import ReviewError, ReviewResult, ReviewView
 from ogar.knowledge.service import KnowledgeError
 from ogar.services import accounts, auth, operations, secretbox, sources
@@ -166,6 +167,54 @@ async def _attach_reviews(deps: Deps, op: Operation, nodes: list[dict[str, Any]]
     for node in findings:
         review = reviews.get(finding_match_key(node["props"]))
         node["review"] = review.model_dump(mode="json") if review else None
+
+
+async def _operation_findings(deps: Deps, op: Operation) -> list[GraphNodeRow]:
+    async with deps.sessions() as session:
+        return list(
+            (
+                await session.execute(
+                    select(GraphNodeRow).where(
+                        GraphNodeRow.graph == Graph.HUNT.value,
+                        GraphNodeRow.kind == "finding",
+                        GraphNodeRow.mission_id.in_(
+                            select(MissionRow.id).where(MissionRow.operation_id == op.id)
+                        ),
+                    )
+                )
+            ).scalars()
+        )
+
+
+async def _attach_assessments(
+    deps: Deps,
+    op: Operation,
+    nodes: list[dict[str, Any]],
+    findings: list[GraphNodeRow] | None = None,
+) -> None:
+    """ADR-023, computed now and never stored: each hypothesis node gets ``assessment``
+    (``malicious`` | ``explained`` | ``unassessed``, null unless it is supported) and
+    ``explained_by`` (refs of the active facts that explain its findings); each finding node
+    gets ``explained_by`` (the active facts that explain it). ``findings`` are the rows to judge
+    hypotheses by when ``nodes`` does not hold them (a list of hypotheses only)."""
+    hypotheses = [n for n in nodes if n["kind"] == "hypothesis"]
+    shown = [n for n in nodes if n["kind"] == "finding"]
+    if not hypotheses and not shown:
+        return
+    pool = [(n["id"], n["props"]) for n in shown]
+    if hypotheses and findings is not None:
+        pool = [(str(r.id), r.props) for r in findings]
+    result = await assess(
+        deps.knowledge,
+        deps.reviews,
+        op.environment,
+        hypotheses=[(n["id"], n["props"]) for n in hypotheses],
+        findings=pool,
+    )
+    for node in hypotheses:
+        node.update(result.hypotheses[node["id"]].model_dump(mode="json"))
+    for node in shown:
+        node["explained_by"] = result.findings.get(node["id"], [])
 
 
 # ------------------------------------------------------------------ health / operations
@@ -660,7 +709,9 @@ async def mission_state(request: Request, mission_id: uuid.UUID) -> dict[str, An
             a.target_node_id: await store.get_node(session, a.target_node_id) for a in anchors
         }
     nodes = [_node(n) for ns in snapshot.nodes.values() for n in ns]
-    await _attach_reviews(deps, (await _operation(deps, snapshot.mission.operation_id)), nodes)
+    mission_op = await _operation(deps, snapshot.mission.operation_id)
+    await _attach_reviews(deps, mission_op, nodes)
+    await _attach_assessments(deps, mission_op, nodes)
     return {
         "mission": {k: v for k, v in _row(snapshot.mission).items() if k != "report_md"},
         "nodes": nodes,
@@ -953,6 +1004,8 @@ class FactBody(BaseModel):
     expected_behaviour: str | None = Field(default=None, max_length=300)
     kind: Literal["host", "ip", "cidr", "account", "process", "domain"] | None = None
     valid_until: datetime | None = None
+    #: ATT&CK ids the fact explains (ADR-023); checked against the local bundle
+    explains_techniques: list[str] = Field(default_factory=list, max_length=MAX_EXPLAINS)
 
 
 class RejectBody(BaseModel):
@@ -1002,6 +1055,7 @@ async def add_fact(
             kind=body.kind,
             expected=body.expected_behaviour,
             valid_until=body.valid_until,
+            explains_techniques=body.explains_techniques,
         )
     except KnowledgeError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -1247,6 +1301,7 @@ async def operation_summary(request: Request, operation_id: uuid.UUID) -> dict[s
         "gaps": {},
         "leads": {},
         "detections": {},
+        "assessments": {},
     }
 
     def bump(bucket: dict[str, int], key: str) -> None:
@@ -1255,7 +1310,12 @@ async def operation_summary(request: Request, operation_id: uuid.UUID) -> dict[s
     async with deps.sessions() as session:
         nodes = (
             await session.execute(
-                select(GraphNodeRow.mission_id, GraphNodeRow.kind, GraphNodeRow.props).where(
+                select(
+                    GraphNodeRow.mission_id,
+                    GraphNodeRow.kind,
+                    GraphNodeRow.props,
+                    GraphNodeRow.id,
+                ).where(
                     GraphNodeRow.graph == Graph.HUNT.value,
                     GraphNodeRow.mission_id.in_(
                         select(MissionRow.id).where(MissionRow.operation_id == op.id)
@@ -1304,7 +1364,7 @@ async def operation_summary(request: Request, operation_id: uuid.UUID) -> dict[s
                 ).where(AgentStepRow.operation_id == operation_id)
             )
         ).one()
-    for mission_id, kind, props in nodes:
+    for mission_id, kind, props, _ in nodes:
         key = {
             "hypothesis": ("hypotheses", props.get("status", "open")),
             "finding": ("findings", props.get("severity", "info")),
@@ -1316,9 +1376,30 @@ async def operation_summary(request: Request, operation_id: uuid.UUID) -> dict[s
         if mission_id is not None:
             mine = per_mission.setdefault(
                 str(mission_id),
-                {"hypotheses": {}, "findings": {}, "gaps": {}, "leads": {}, "detections": {}},
+                {
+                    "hypotheses": {},
+                    "findings": {},
+                    "gaps": {},
+                    "leads": {},
+                    "detections": {},
+                    "assessments": {},
+                },
             )
             bump(mine[key[0]], key[1])
+    # ADR-023: supported hypotheses by assessment, computed now from facts and reviews
+    judged = await assess(
+        deps.knowledge,
+        deps.reviews,
+        op.environment,
+        hypotheses=[(str(i), p) for _, k, p, i in nodes if k == "hypothesis"],
+        findings=[(str(i), p) for _, k, p, i in nodes if k == "finding"],
+    )
+    for mission_id, kind, _, node_id in nodes:
+        verdict = judged.hypotheses[str(node_id)].assessment if kind == "hypothesis" else None
+        if verdict is not None:
+            bump(totals["assessments"], verdict)
+            if mission_id is not None:
+                bump(per_mission[str(mission_id)]["assessments"], verdict)
     return {
         "classification": op.classification,
         "missions": {status: count for status, count in missions},
@@ -1368,6 +1449,9 @@ async def operation_hunt_nodes(
             _node(r) | {"mission_id": str(r.mission_id) if r.mission_id else None} for r in rows
         ]
     await _attach_reviews(deps, op, found)
+    await _attach_assessments(
+        deps, op, found, await _operation_findings(deps, op) if kind == "hypothesis" else None
+    )
     return found
 
 
@@ -1411,6 +1495,25 @@ async def start_job(
     return job.public()
 
 
+ALERT_VERDICTS = ("true_positive", "explained", "false_positive", "needs_review")
+
+
+@app.get("/api/operations/{operation_id}/alerts/counts")
+async def alert_group_counts(request: Request, operation_id: uuid.UUID) -> dict[str, Any]:
+    """How many alert groups there are in each state and with each verdict (all four verdicts
+    are always present, zero included; ``none`` = no verdict yet)."""
+    await _authorize(request)
+    deps = _deps(request)
+    op = await _operation(deps, operation_id)
+    groups = await alert_queue.list_groups(deps.sessions, op)
+    by_state = {s: 0 for s in ("new", "triaging", "triaged", "failed")}
+    by_verdict = {v: 0 for v in (*ALERT_VERDICTS, "none")}
+    for g in groups:
+        by_state[g.props.state] += 1
+        by_verdict[g.props.verdict or "none"] += 1
+    return {"total": len(groups), "by_state": by_state, "by_verdict": by_verdict}
+
+
 @app.get("/api/operations/{operation_id}/alerts")
 async def list_alert_groups(
     request: Request,
@@ -1427,10 +1530,8 @@ async def list_alert_groups(
     state, verdict = state or None, verdict or None  # a blank filter means "any"
     if state not in (None, "new", "triaging", "triaged", "failed"):
         raise HTTPException(status_code=422, detail="state: new, triaging, triaged or failed")
-    if verdict not in (None, "true_positive", "false_positive", "needs_review"):
-        raise HTTPException(
-            status_code=422, detail="verdict: true_positive, false_positive or needs_review"
-        )
+    if verdict not in (None, *ALERT_VERDICTS):
+        raise HTTPException(status_code=422, detail=f"verdict: {', '.join(ALERT_VERDICTS)}")
     found = await alert_queue.list_groups(
         deps.sessions, op, state=state, verdict=verdict, limit=limit
     )
@@ -1516,6 +1617,7 @@ async def operation_findings(
             _node(r) | {"mission_id": str(r.mission_id) if r.mission_id else None} for r in rows
         ]
     await _attach_reviews(deps, op, found)
+    await _attach_assessments(deps, op, found)
     if review == "none":
         found = [n for n in found if n["review"] is None]
     elif review != "any":

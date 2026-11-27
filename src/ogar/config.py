@@ -423,6 +423,11 @@ class KnowledgeConfig(BaseModel):
     #: at mission close the reporter may propose facts about entities that only appeared in
     #: refuted hypotheses; proposals are inert until a human accepts them (ADR-016)
     propose_facts: bool = True
+    #: ADR-023: an (entity, technique set) pair that comes back in this many supported findings,
+    #: on at least ``recurrence_min_days`` distinct days, gets a fact proposal (never active by
+    #: itself; a human decides)
+    recurrence_min_findings: int = Field(default=3, ge=2)
+    recurrence_min_days: int = Field(default=2, ge=1)
 
 
 class PlaybooksConfig(BaseModel):

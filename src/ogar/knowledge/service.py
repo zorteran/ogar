@@ -17,6 +17,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ogar.attack.stix_loader import TechniqueStatus, validate_technique_id
 from ogar.audit import log as audit
 from ogar.db.models import AssetFactRow, AssetRow, as_utc
 from ogar.db.session import SessionFactory
@@ -24,6 +25,7 @@ from ogar.domain.models import Actor
 from ogar.graphs.kinds import normalise_host
 from ogar.knowledge.models import (
     MAX_EXPECTED,
+    MAX_EXPLAINS,
     MAX_STATEMENT,
     AssetInput,
     AssetKind,
@@ -87,6 +89,7 @@ def _view(row: AssetFactRow) -> FactView:
         decided_by=row.decided_by,
         decided_at=as_utc(row.decided_at) if row.decided_at else None,
         decision_reason=row.decision_reason,
+        explains_techniques=list(row.explains_techniques or []),
     )
 
 
@@ -259,6 +262,7 @@ def _matched(fact: AssetFactRow, entity: str, via: str) -> MatchedFact:
         subject=fact.subject,
         subject_kind=fact.subject_kind,
         via=via,
+        explains_techniques=list(fact.explains_techniques or []),
     )
 
 
@@ -290,6 +294,7 @@ class KnowledgeService:
         valid_until: datetime | str | None,
         status: FactStatus,
         source_ref: str | None = None,
+        explains: list[str] | None = None,
     ) -> AssetFactRow:
         try:
             role_value = Role(role).value
@@ -326,7 +331,34 @@ class KnowledgeService:
             status=status.value,
             proposed_by=str(actor) if status is FactStatus.PROPOSED else None,
             source_ref=source_ref,
+            explains_techniques=explains or None,
         )
+
+    async def normalise_explains(
+        self, ids: Iterable[str] | None, session: AsyncSession | None = None
+    ) -> list[str]:
+        """Upper-case, sorted, deduplicated ATT&CK ids, each checked against the local STIX
+        bundle (ADR-023). An unknown, malformed, revoked or deprecated id is an error."""
+        wanted = sorted({str(t).strip().upper() for t in ids or [] if str(t).strip()})
+        if len(wanted) > MAX_EXPLAINS:
+            raise KnowledgeError(f"a fact may explain at most {MAX_EXPLAINS} techniques")
+        if not wanted:
+            return []
+
+        async def check(db: AsyncSession) -> None:
+            for tid in wanted:
+                status = await validate_technique_id(db, tid)
+                if status is not TechniqueStatus.VALID:
+                    raise KnowledgeError(
+                        f"technique id {tid!r} is {status.value} in the local ATT&CK bundle"
+                    )
+
+        if session is not None:
+            await check(session)
+        else:
+            async with self._sessions() as own:
+                await check(own)
+        return wanted
 
     async def add_fact(
         self,
@@ -339,7 +371,9 @@ class KnowledgeService:
         kind: str | None = None,
         expected: str | None = None,
         valid_until: datetime | str | None = None,
+        explains_techniques: Iterable[str] | None = None,
     ) -> FactView:
+        explains = await self.normalise_explains(explains_techniques)
         row = self._build_row(
             environment,
             subject=subject,
@@ -350,6 +384,7 @@ class KnowledgeService:
             expected=expected,
             valid_until=valid_until,
             status=FactStatus.ACTIVE,
+            explains=explains,
         )
         async with self._sessions() as session, session.begin():
             session.add(row)
@@ -365,6 +400,7 @@ class KnowledgeService:
                     "subject": row.subject,
                     "role": row.role,
                     "valid_until": row.valid_until.isoformat() if row.valid_until else None,
+                    "explains_techniques": row.explains_techniques or [],
                 },
             )
             await session.flush()
@@ -384,9 +420,11 @@ class KnowledgeService:
         expected: str | None = None,
         source_ref: str | None = None,
         session: AsyncSession | None = None,
+        explains_techniques: Iterable[str] | None = None,
     ) -> FactView:
         """Store a fact as ``proposed``. Any actor may propose; it informs nobody until a human
         accepts it. Pass ``session`` to make it part of the caller's transaction."""
+        explains = await self.normalise_explains(explains_techniques, session)
         row = self._build_row(
             environment,
             subject=subject,
@@ -398,6 +436,7 @@ class KnowledgeService:
             valid_until=None,
             status=FactStatus.PROPOSED,
             source_ref=source_ref,
+            explains=explains,
         )
         if session is not None:
             return await self._store_proposal(session, row, actor)
@@ -439,6 +478,7 @@ class KnowledgeService:
                 "subject": row.subject,
                 "role": row.role,
                 "source_ref": row.source_ref,
+                "explains_techniques": row.explains_techniques or [],
             },
         )
         await session.flush()
@@ -616,6 +656,32 @@ class KnowledgeService:
             rows = (await session.execute(stmt)).scalars().all()
         keep_revoked = include_revoked or wanted == "all"
         return [_view(r) for r in rows if keep_revoked or r.revoked_at is None]
+
+    async def active_explains(
+        self, environment: str, refs: Iterable[str], at: datetime | None = None
+    ) -> dict[str, list[str]]:
+        """Of the facts named by ``refs``, the ones active now (accepted, not revoked, not
+        expired), as ``ref -> explains_techniques``. A fact that is revoked, expired, proposed or
+        rejected is absent, so it explains nothing (ADR-023)."""
+        wanted = {r.strip().lower() for r in refs if r.strip()}
+        if not wanted:
+            return {}
+        when = as_utc(at) if at else datetime.now(UTC)
+        async with self._sessions() as session:
+            rows = (
+                (
+                    await session.execute(
+                        select(AssetFactRow).where(AssetFactRow.environment == environment)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        return {
+            fact_ref(r.id): list(r.explains_techniques or [])
+            for r in rows
+            if fact_ref(r.id) in wanted and _active(r, when)
+        }
 
     async def facts_by_refs(self, environment: str, refs: Iterable[str]) -> list[FactView]:
         """Facts by short id, revoked or expired ones included (a report shows what was known)."""

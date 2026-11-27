@@ -40,7 +40,7 @@ from ogar.dco.asset_profile import (
     normalize_entity,
 )
 from ogar.domain.models import Actor, Operation, QueryContext, TimeRange
-from ogar.graphs.kinds import AssetProfile
+from ogar.graphs.kinds import AssetProfile, explaining_facts
 from ogar.guard import esql_inspect
 from ogar.guard.scope import cluster_in_scope
 from ogar.hunt.service import HuntError, short
@@ -1471,6 +1471,9 @@ def build_worker_tools(ctx: WorkerContext, profile: str) -> list[Tool]:
         except Exception:
             log.warning("known-assets lookup failed for a finding", exc_info=True)
             matched = []
+        # ...and which of them explain it: every technique of the finding covered by the fact's
+        # explains_techniques (ADR-023). Needs valid, normalised technique ids.
+        techniques = [t.strip().upper() for t in args.technique_ids if t.strip()]
         try:
             node_id = await hunt.record_finding(
                 ctx.mission_id,
@@ -1483,6 +1486,7 @@ def build_worker_tools(ctx: WorkerContext, profile: str) -> list[Tool]:
                 actor=ctx.actor,
                 intent_id=ctx.intent_id,
                 context_facts=[m.fact_id for m in matched],
+                explained_by=explaining_facts(techniques, matched),
             )
         except HuntError as exc:
             raise ToolError(str(exc)) from exc

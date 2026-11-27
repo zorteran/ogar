@@ -101,6 +101,7 @@ from ogar.hunt.service import HuntError, short
 from ogar.knowledge.importer import import_facts_csv
 from ogar.knowledge.inventory import sync_assets_from_env
 from ogar.knowledge.models import AssetKind, FactDraft, Role
+from ogar.knowledge.recurrence import propose_recurring
 from ogar.knowledge.reviews import (
     VERDICTS,
     ReviewError,
@@ -169,6 +170,8 @@ app.add_typer(user_app, name="user")
 app.add_typer(asset_app, name="asset")
 asset_app.add_typer(fact_app, name="fact")
 finding_app = typer.Typer(no_args_is_help=True, help="Analyst review of findings (ADR-016)")
+knowledge_app = typer.Typer(no_args_is_help=True, help="Environment knowledge maintenance")
+app.add_typer(knowledge_app, name="knowledge")
 app.add_typer(finding_app, name="finding")
 
 ConfigOpt = Annotated[Path | None, typer.Option("--config", help="Path to config.yaml")]
@@ -2196,6 +2199,12 @@ def _echo_queue(run: alert_queue.QueueRun) -> None:
     for sk in run.skipped:
         typer.echo(f"  {sk.ref}  skipped ({sk.reason}): {sk.signature} @ {sk.entity}")
     typer.echo(f"triaged {len(run.triaged)}; {run.day_used}/{run.day_max} in the last 24 h")
+    if run.proposed_facts:
+        typer.echo(
+            f"proposed {len(run.proposed_facts)} fact(s) from recurrence: "
+            + ", ".join(run.proposed_facts)
+            + " (ogar asset fact list --status proposed)"
+        )
 
 
 @alerts_app.command("sync")
@@ -2685,6 +2694,7 @@ def _fact_line(fact: Any) -> str:
         + (f" ({fact.source_ref})" if fact.source_ref else "")
         + (f"; {fact.status} by {fact.decided_by}" if fact.decided_by else "")
         + (f': "{fact.decision_reason}"' if fact.decision_reason else "")
+        + (f"; explains {', '.join(fact.explains_techniques)}" if fact.explains_techniques else "")
     )
 
 
@@ -2709,6 +2719,14 @@ def fact_add(
             "give process or domain explicitly)",
         ),
     ] = None,
+    explains: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--explains",
+            help="ATT&CK technique id this fact explains, e.g. T1021.006 (repeatable); a finding "
+            "whose every technique is covered is 'explained' on that host (ADR-023)",
+        ),
+    ] = None,
     env: EnvOpt = None,
     config: ConfigOpt = None,
 ) -> None:
@@ -2726,6 +2744,7 @@ def fact_add(
             kind=kind,
             expected=expected,
             valid_until=until,
+            explains_techniques=explains,
         )
         typer.echo(f"fact {fact.ref} added to {environment!r}\n{_fact_line(fact)}")
 
@@ -2873,6 +2892,41 @@ def asset_import(csv_path: Path, env: EnvOpt = None, config: ConfigOpt = None) -
             raise typer.Exit(code=1)
 
     _run(lambda: _knowledge(settings, go))
+
+
+@knowledge_app.command("propose-recurring")
+def knowledge_propose_recurring(operation: OperationOpt, config: ConfigOpt = None) -> None:
+    """Propose facts for (entity, technique set) pairs that keep coming back in supported
+    findings (ADR-023). Deterministic; proposals are inert until a human accepts them."""
+    settings = load_settings(config)
+
+    async def go() -> None:
+        async with _db(settings) as sessions:
+            async with sessions() as session:
+                op = await operations.get_operation(session, operation)
+            knowledge = KnowledgeService(sessions, settings.classification.default)
+            reviews = ReviewService(sessions, knowledge, settings.classification.default)
+            result = await propose_recurring(
+                sessions,
+                knowledge,
+                reviews,
+                op,
+                min_findings=settings.knowledge.recurrence_min_findings,
+                min_days=settings.knowledge.recurrence_min_days,
+            )
+        typer.echo(
+            f"{result.candidates} recurring pair(s); proposed {len(result.proposed)}, "
+            f"skipped {len(result.skipped)}"
+        )
+        for fact in result.proposed:
+            typer.echo(_fact_line(fact))
+        for skipped in result.skipped:
+            typer.echo(
+                f"  skipped {skipped.subject_kind} {skipped.subject} "
+                f"({', '.join(skipped.techniques)}): {skipped.reason}"
+            )
+
+    _run(go)
 
 
 # ------------------------------------------------------------------ finding review (ADR-016)

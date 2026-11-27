@@ -198,6 +198,7 @@ class ReviewService:
                             actor=actor,
                             source_ref=f"finding:{key}",
                             session=session,
+                            explains_techniques=draft.explains_techniques,
                         )
                     )
                 except ValueError as exc:  # KnowledgeError: the whole review is rolled back

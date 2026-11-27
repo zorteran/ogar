@@ -66,6 +66,7 @@ class Origin(StrEnum):
 
 MAX_STATEMENT = 500
 MAX_EXPECTED = 300
+MAX_EXPLAINS = 20
 
 
 class MatchedFact(BaseModel):
@@ -82,6 +83,8 @@ class MatchedFact(BaseModel):
     subject_kind: str
     #: exact | asset (name<->IP link through an asset) | cidr | suffix (domain facts)
     via: str = "exact"
+    #: ATT&CK ids the fact explains (ADR-023); empty = context only
+    explains_techniques: list[str] = Field(default_factory=list)
 
 
 class FactView(BaseModel):
@@ -105,6 +108,8 @@ class FactView(BaseModel):
     decided_by: str | None = None
     decided_at: datetime | None = None
     decision_reason: str | None = None
+    #: ATT&CK ids the fact explains (ADR-023); empty = context only
+    explains_techniques: list[str] = Field(default_factory=list)
 
     @property
     def active(self) -> bool:
@@ -119,6 +124,7 @@ class FactDraft(BaseModel):
     role: Role = Role.OTHER
     statement: str = Field(min_length=1, max_length=MAX_STATEMENT)
     expected_behaviour: str | None = Field(default=None, max_length=MAX_EXPECTED)
+    explains_techniques: list[str] = Field(default_factory=list, max_length=MAX_EXPLAINS)
 
 
 class AssetView(BaseModel):
