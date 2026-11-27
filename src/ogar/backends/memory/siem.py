@@ -473,7 +473,9 @@ class MemorySiemBackend:
         """``a = COUNT(*), b = MIN(f), c = MAX(f) [BY field]``."""
         texts = [t.text for t in cmd.tokens]
         upper = [t.upper() for t in texts]
-        by = need(texts[upper.index("BY") + 1]) if "BY" in upper else None
+        by_fields = (
+            [need(t) for t in texts[upper.index("BY") + 1 :] if t != ","] if "BY" in upper else []
+        )
         spec = texts[: upper.index("BY")] if "BY" in upper else texts
         aggs: list[tuple[str, str, str | None]] = []
         i = 0
@@ -500,10 +502,13 @@ class MemorySiemBackend:
             return out
 
         names = [a[0] for a in aggs]
-        if by is None:
+        if not by_fields:
             return [reduce(rows)], names
-        groups: dict[Any, list[Doc]] = {}
+        groups: dict[tuple[Any, ...], list[Doc]] = {}
         for doc in rows:
-            groups.setdefault(doc.get(by), []).append(doc)
+            groups.setdefault(tuple(doc.get(b) for b in by_fields), []).append(doc)
         ordered = sorted(groups.items(), key=lambda kv: (-len(kv[1]), str(kv[0])))
-        return [reduce(group) | {by: key} for key, group in ordered], [*names, by]
+        return [reduce(group) | dict(zip(by_fields, key, strict=True)) for key, group in ordered], [
+            *names,
+            *by_fields,
+        ]

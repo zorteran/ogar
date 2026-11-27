@@ -12,16 +12,18 @@ from sqlalchemy import select
 from ogar.agents import prompts
 from ogar.agents.deps import Deps
 from ogar.agents.loop import Tool, ToolError, run_agent
+from ogar.analytics.query_builder import BuildError, Filter, render_kql
 from ogar.analytics.render import with_hint
 from ogar.backends.base import QueryLanguage, QueryRequest
 from ogar.db.models import QueryLedgerRow
 from ogar.detection import artifacts, consistency
-from ogar.detection.backtest import backtest_query
+from ogar.detection.backtest import ThresholdBacktestError, backtest_query, backtest_threshold
 from ogar.detection.models import (
     Backtest,
     Built,
     ElasticRuleSpec,
     SuricataRuleSpec,
+    ThresholdRuleSpec,
     Validation,
 )
 from ogar.detection.suricata import SuricataRunner, SuricataUnavailableError, make_runner
@@ -164,7 +166,7 @@ async def engineer_detection(
     sid = cfg.suricata_sid_base + int(uid[:6], 16) % 900_000
     sigma_feedback_given = False  # the model gets ONE retry on an inconsistent Sigma
     built: list[Built] = []
-    specs: list[ElasticRuleSpec | SuricataRuleSpec] = []
+    specs: list[ElasticRuleSpec | SuricataRuleSpec | ThresholdRuleSpec] = []
 
     async def check_techniques(ids: list[str]) -> list[str]:
         try:
@@ -286,6 +288,80 @@ async def engineer_detection(
         specs.append(args)
         return f"accepted: backtest {backtest.total_hits} hit(s), {backtest.other_hits} unrelated"
 
+    async def propose_threshold(args: ThresholdRuleSpec) -> str:
+        techniques = await check_techniques(args.technique_ids)
+        try:
+            known = await deps.query.fields_for(operation, source_name)
+            kql = render_kql(
+                args.dataset,
+                [Filter(field=f.field, op=f.op, values=f.values) for f in args.filters],
+                known,
+            )
+            backtest = await backtest_threshold(
+                deps.events, deps.query, ctx, args, entities=fp["entities"],
+                days=cfg.backtest_days, source=source_name, targets=targets, fields=known,
+            )  # fmt: skip
+        except (BuildError, ThresholdBacktestError, SourceError) as exc:
+            raise ToolError(str(exc)) from exc
+        if not backtest.fires_on_attack:
+            raise ToolError(
+                f"backtest: {backtest.total_hits} (day, group) pair(s) reached the threshold "
+                "but none of them involves the finding's entities "
+                f"({', '.join(fp['entities'])}). The rule does not detect the activity found. "
+                "Adjust min_count, distinct_at_least, the filters or group_by (a group_by field "
+                "must carry the entity, e.g. source.ip) and call again."
+            )
+        validation = Validation(
+            ok=True,
+            checks=[
+                "KQL written by the program from structured filters; fields and types checked",
+                f"backtest on {len(backtest.by_day)} day(s): grouped query per day, "
+                "threshold applied by the program",
+            ],
+            skipped=["sigma: not generated for threshold rules"],
+        )
+        if args.window_minutes < 1440:
+            validation.notes.append(
+                "the backtest counts per 24-hour day of the window while the rule counts within "
+                f"{args.window_minutes} minutes: a group that reaches the threshold only across "
+                "a whole day will not fire"
+            )
+        slug = artifacts.slugify(args.name)
+        pivots = await _pivots(deps, operation, kql, QueryLanguage.DSL, source_name, targets)
+        guide = artifacts.triage_guide(
+            title=args.name, description=args.description, technique_ids=techniques,
+            triage_steps=args.triage_steps, false_positives=args.false_positives, pivots=pivots,
+            evidence=_evidence_lines(observations, ledger), language=deps.settings.language,
+        )  # fmt: skip
+        rule = artifacts.kibana_threshold_rule(
+            args,
+            kql=kql,
+            rule_id=str(uuid.UUID(uid)),
+            index_patterns=targets,
+            threat=await _threat(deps, techniques),
+            note=guide,
+        )
+        files = {
+            f"rules/{slug}.toml": artifacts.rule_toml(rule),
+            f"triage/{slug}.md": guide,
+            f"tests/{slug}.backtest.json": backtest.model_dump_json(indent=2),
+        }
+        built.append(
+            Built(
+                kind="elastic",
+                slug=slug,
+                files=files,
+                kibana_rule=rule,
+                validation=validation,
+                backtest=backtest,
+            )
+        )
+        specs.append(args)
+        return (
+            f"accepted: backtest {backtest.total_hits} (day, group) hit(s), "
+            f"{backtest.other_hits} unrelated"
+        )
+
     async def propose_suricata(args: SuricataRuleSpec) -> str:
         techniques = await check_techniques(args.technique_ids)
         rule, problems = artifacts.normalise_suricata(args, sid)
@@ -401,6 +477,14 @@ async def engineer_detection(
             terminal=True,
         ),
         Tool(
+            "propose_threshold_rule",
+            "Propose a Kibana threshold rule (count / distinct count per group in a window); "
+            "no query text, the program writes it.",
+            ThresholdRuleSpec,
+            propose_threshold,
+            terminal=True,
+        ),
+        Tool(
             "propose_suricata_rule",
             "Propose a Suricata signature.",
             SuricataRuleSpec,
@@ -414,7 +498,13 @@ async def engineer_detection(
         llm_params=deps.settings.llm.params_for("detection_engineer"),
         system=system,
         user=user,
-        tools=[t for t in all_tools if kind == "auto" or kind in t.name],
+        tools=[
+            t
+            for t in all_tools
+            if kind == "auto"
+            or kind in t.name
+            or (kind == "elastic" and t.name == "propose_threshold_rule")
+        ],
         max_steps=8,
         context_budget=deps.settings.llm.context_budget,
         recorder=deps.recorder(
@@ -491,7 +581,8 @@ def _language_line(blocked: list[str]) -> str:
     return (
         "RULE LANGUAGE: write the rule in EQL (language=eql). ES|QL cross-cluster search is "
         f"blocked by licence on {', '.join(blocked)}, which this rule's index patterns include; "
-        "an ES|QL rule is rejected."
+        "an ES|QL rule is rejected. Rules that COUNT (many events or distinct values per source "
+        "in a window) must use propose_threshold_rule; sequences use EQL."
     )
 
 
