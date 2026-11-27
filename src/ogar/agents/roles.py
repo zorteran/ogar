@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import re
 import uuid
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -19,6 +19,8 @@ from ogar.graphs.kinds import GLOBAL_SCOPE, Graph, Intent, Traffic
 from ogar.graphs.store import find_node
 from ogar.hunt.service import CLOSED, HuntError, Snapshot, short
 from ogar.knowledge.context import render_known_assets
+from ogar.playbooks import load_playbooks, render_playbooks
+from ogar.playbooks import select as select_playbooks
 
 log = logging.getLogger("ogar.roles")
 
@@ -349,6 +351,41 @@ async def run_planner(
 # ------------------------------------------------------------------ worker
 
 
+async def _playbook_block(
+    deps: Deps, operation: Operation, ctx: WorkerContext, hyp_props: dict[str, Any], intent: Intent
+) -> tuple[str, list[str]]:
+    """Playbooks for this worker, chosen and rendered by code: (prompt block, names)."""
+    cfg = deps.settings.playbooks
+    technique_ids = list(hyp_props.get("technique_ids") or [])
+    if not cfg.enabled or cfg.max_per_intent < 1 or not technique_ids:
+        return "", []
+    loaded = load_playbooks(cfg.path)
+    # datasets that exist for this worker: the hypothesis' own list, else what discovery found
+    datasets = list(hyp_props.get("data_sources") or []) or [
+        str(s.get("dataset", "")) for s in (await deps.env_overview(operation)).sources
+    ]
+    chosen = select_playbooks(
+        loaded.playbooks, technique_ids, [d for d in datasets if d], intent.profile,
+        cfg.max_per_intent,
+    )  # fmt: skip
+    if not chosen:
+        return "", []
+    fields_by_dataset: dict[str, set[str]] = {}
+    for dataset in {q.args.dataset for pb in chosen for q in pb.queries}:
+        if dataset.lower() not in {d.lower() for d in datasets}:
+            continue
+        try:
+            source = await ctx.pick_source(dataset, None)
+        except ToolError:
+            source = ctx.primary
+        try:
+            fields_by_dataset[dataset.lower()] = set(await ctx.fields(source))
+        except ToolError:
+            fields_by_dataset[dataset.lower()] = set()
+    text, used = render_playbooks(chosen, datasets, fields_by_dataset)
+    return text, [pb.name for pb in used]
+
+
 async def run_worker(
     deps: Deps, operation: Operation, mission_id: uuid.UUID, intent_id: uuid.UUID, intent: Intent
 ) -> AgentResult:
@@ -395,12 +432,15 @@ async def run_worker(
         "\n\n".join([prompts.load("worker"), await _backend_fragment(deps, operation)])
         + deps.language_directive()
     )
+    playbook_text, playbook_names = await _playbook_block(deps, operation, ctx, hyp.props, intent)
+    if playbook_names:
+        await deps.hunt.record_playbooks(mission_id, intent_id, playbook_names, ctx.actor)
     result = await run_agent(
         deps.llm,
         model=deps.settings.llm.model_for("worker"),
         llm_params=deps.settings.llm.params_for("worker"),
         system=system,
-        user=user,
+        user=f"{user}\n\n{playbook_text}" if playbook_text else user,
         tools=build_worker_tools(ctx, intent.profile),
         max_steps=deps.settings.engine.max_worker_steps,
         context_budget=deps.settings.llm.context_budget,

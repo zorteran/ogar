@@ -425,6 +425,16 @@ class KnowledgeConfig(BaseModel):
     propose_facts: bool = True
 
 
+class PlaybooksConfig(BaseModel):
+    """Hunt playbooks: analyst-written knowledge the program puts into a worker's prompt."""
+
+    enabled: bool = True
+    #: directory of user playbooks (<name>/SKILL.md); a user playbook replaces a bundled one
+    path: Path | None = None
+    #: how many playbooks one intent's worker may be given
+    max_per_intent: int = Field(default=2, ge=0, le=5)
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="OGAR_", env_nested_delimiter="__", extra="forbid")
 
@@ -449,6 +459,7 @@ class Settings(BaseSettings):
     classification: ClassificationConfig = Field(default_factory=ClassificationConfig)
     knowledge: KnowledgeConfig = Field(default_factory=KnowledgeConfig)
     inventory: InventoryConfig = Field(default_factory=InventoryConfig)
+    playbooks: PlaybooksConfig = Field(default_factory=PlaybooksConfig)
 
     @model_validator(mode="after")
     def _sources_and_environments(self) -> Settings:

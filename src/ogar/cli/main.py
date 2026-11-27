@@ -2846,5 +2846,101 @@ def finding_review(
     _run(lambda: _reviews(settings, go))
 
 
+playbook_app = typer.Typer(no_args_is_help=True, help="Hunt playbooks (knowledge for workers)")
+app.add_typer(playbook_app, name="playbook")
+
+
+@playbook_app.command("list")
+def playbook_list(config: ConfigOpt = None) -> None:
+    """List bundled and user playbooks."""
+    from ogar.playbooks import load_playbooks
+
+    settings = load_settings(config)
+    loaded = load_playbooks(settings.playbooks.path)
+    for pb in loaded.playbooks:
+        typer.echo(
+            f"{pb.name}\t{','.join(pb.techniques)}\t{','.join(pb.datasets)}\t"
+            f"{pb.profile}\t{pb.origin}"
+        )
+    for message in loaded.errors:
+        typer.secho(f"rejected: {message}", fg=typer.colors.RED, err=True)
+    if not settings.playbooks.enabled:
+        typer.echo("note: playbooks.enabled is false; workers are not given any playbook")
+
+
+@playbook_app.command("show")
+def playbook_show(name: str, config: ConfigOpt = None) -> None:
+    """Show one playbook."""
+    from ogar.playbooks import load_playbooks
+
+    loaded = load_playbooks(load_settings(config).playbooks.path)
+    pb = next((p for p in loaded.playbooks if p.name == name), None)
+    if pb is None:
+        raise _fail(f"no playbook named {name!r}; see `ogar playbook list`")
+    typer.echo(f"name: {pb.name} ({pb.origin}, {pb.path})")
+    typer.echo(f"description: {pb.description}")
+    typer.echo(f"techniques: {', '.join(pb.techniques)}")
+    typer.echo(f"datasets: {', '.join(pb.datasets)}")
+    typer.echo(f"profile: {pb.profile}")
+    typer.echo("")
+    typer.echo(pb.body)
+
+
+@playbook_app.command("check")
+def playbook_check(
+    path: Annotated[
+        Path | None,
+        typer.Argument(help="Directory of playbooks; default: bundled + playbooks.path"),
+    ] = None,
+    config: ConfigOpt = None,
+) -> None:
+    """Validate playbooks: format, limits, query blocks and technique ids (needs the threat
+    graph in the database; without it only that check is skipped). Exit code 1 if any is invalid."""
+    from ogar.graphs.kinds import GLOBAL_SCOPE, Graph
+    from ogar.playbooks.loader import LIBRARY, load_directory
+
+    settings = load_settings(config)
+    if path is not None:
+        found, errors = load_directory(path, "user")
+    else:
+        found, errors = load_directory(LIBRARY, "bundled")
+        if settings.playbooks.path is not None:
+            user, user_errors = load_directory(settings.playbooks.path, "user")
+            found, errors = found + user, errors + user_errors
+
+    async def technique_problems() -> list[str]:
+        problems = []
+        async with _db(settings) as sessions, sessions() as session:
+            loaded = (
+                await session.execute(
+                    select(GraphNodeRow.id)
+                    .where(
+                        GraphNodeRow.graph == Graph.THREAT.value,
+                        GraphNodeRow.scope == GLOBAL_SCOPE,
+                        GraphNodeRow.kind == "technique",
+                    )
+                    .limit(1)
+                )
+            ).first()
+            if loaded is None:
+                raise LookupError("the threat graph is empty (run `ogar attack load`)")
+            for pb in found:
+                for tid in pb.techniques:
+                    status = await stix_loader.validate_technique_id(session, tid)
+                    if status is not stix_loader.TechniqueStatus.VALID:
+                        problems.append(f"{pb.path}: technique {tid} is {status.value}")
+        return problems
+
+    try:
+        errors += _run(technique_problems)
+    except Exception as exc:  # no database / no bundle: skip only this check
+        typer.secho(f"technique ids not checked: {exc}", fg=typer.colors.YELLOW, err=True)
+    for message in errors:
+        typer.secho(f"INVALID {message}", fg=typer.colors.RED, err=True)
+    typer.echo(f"{len(found)} playbook(s) parsed, {len(errors)} problem(s)")
+    if errors:
+        raise typer.Exit(code=1)
+
+
 if __name__ == "__main__":
     app()
