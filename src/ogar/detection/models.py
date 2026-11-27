@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 Severity = Literal["low", "medium", "high", "critical"]
 RISK = {"low": 21, "medium": 47, "high": 73, "critical": 99}
@@ -31,6 +31,77 @@ class ElasticRuleSpec(BaseModel):
     false_positives: list[str] = Field(default_factory=list, description="Known benign causes.")
     triage_steps: list[str] = Field(description="3-6 concrete steps for the analyst.")
     sigma: SigmaSpec | None = Field(default=None, description="Portable Sigma form, if natural.")
+
+
+THRESHOLD_OPS = ("eq", "ne", "gt", "gte", "lt", "lte", "exists", "missing")
+
+
+class ThresholdFilter(BaseModel):
+    """One structured condition (same shape as the ``find_events`` filters), AND-ed with the rest."""
+
+    field: str = Field(description="Exact field name, e.g. 'destination.port'.")
+    op: str = Field(
+        default="eq",
+        description="eq / ne; gt, gte, lt, lte (numbers); exists, missing (no values).",
+    )
+    values: list[str] = Field(
+        default_factory=list,
+        max_length=20,
+        description="One or more values, any of them matches. IP fields also take a CIDR. "
+        "Plain text: no quotes, no wildcards, no escaping.",
+    )
+
+    @field_validator("op")
+    @classmethod
+    def _op_allowed(cls, op: str) -> str:
+        if op not in THRESHOLD_OPS:
+            raise ValueError(
+                f"op '{op}' is not supported in a threshold rule (text matching such as "
+                "contains/starts_with/ends_with is case-sensitive in KQL and would not be the "
+                f"rule that was tested); use one of: {', '.join(THRESHOLD_OPS)}"
+            )
+        return op
+
+
+class ThresholdRuleSpec(BaseModel):
+    """A Kibana threshold rule: the model supplies structure, the program writes the KQL."""
+
+    name: str = Field(description="Short rule name.")
+    description: str = Field(description="What the rule detects and why it matters.")
+    dataset: str = Field(description="event.dataset value, e.g. 'zeek.connection'.")
+    filters: list[ThresholdFilter] = Field(
+        default_factory=list, max_length=6, description="Conditions; all must hold."
+    )
+    group_by: list[str] = Field(
+        min_length=1, max_length=3, description="Count per value of these fields (e.g. source.ip)."
+    )
+    min_count: int = Field(ge=1, description="Fire when a group has at least this many events.")
+    distinct_field: str | None = Field(
+        default=None, description="Optional: count distinct values of this field per group."
+    )
+    distinct_at_least: int | None = Field(
+        default=None, ge=2, description="With distinct_field: minimum distinct values."
+    )
+    window_minutes: int = Field(
+        default=60, ge=5, le=1440, description="Lookback window of the rule in minutes."
+    )
+    severity: Severity
+    technique_ids: list[str] = Field(default_factory=list)
+    false_positives: list[str] = Field(default_factory=list, description="Known benign causes.")
+    triage_steps: list[str] = Field(description="3-6 concrete steps for the analyst.")
+
+    @model_validator(mode="after")
+    def _distinct_pair(self) -> ThresholdRuleSpec:
+        if (self.distinct_field is None) != (self.distinct_at_least is None):
+            raise ValueError("distinct_field and distinct_at_least must be given together")
+        if len(set(self.group_by)) != len(self.group_by):
+            raise ValueError("group_by fields must be different")
+        if self.distinct_field is not None:
+            if self.distinct_field in self.group_by:
+                raise ValueError("distinct_field must not also be a group_by field")
+            if len(self.group_by) > 2:
+                raise ValueError("with distinct_field at most 2 group_by fields are allowed")
+        return self
 
 
 class SuricataRuleSpec(BaseModel):

@@ -17,7 +17,13 @@ from sigma.exceptions import SigmaError
 from sigma.pipelines.elasticsearch.windows import ecs_windows
 from sigma.rule import SigmaRule
 
-from ogar.detection.models import RISK, ElasticRuleSpec, SigmaSpec, SuricataRuleSpec
+from ogar.detection.models import (
+    RISK,
+    ElasticRuleSpec,
+    SigmaSpec,
+    SuricataRuleSpec,
+    ThresholdRuleSpec,
+)
 
 ATTACK_URL = "https://attack.mitre.org"
 
@@ -107,6 +113,47 @@ def kibana_rule(
     if spec.language == "eql":
         rule["index"] = index_patterns
     return rule
+
+
+def kibana_threshold_rule(
+    spec: ThresholdRuleSpec,
+    *,
+    kql: str,
+    rule_id: str,
+    index_patterns: list[str],
+    threat: list[dict[str, Any]],
+    note: str,
+) -> dict[str, Any]:
+    """Detection Engine API payload of a threshold rule (KQL). Always created disabled."""
+    cardinality = (
+        [{"field": spec.distinct_field, "value": spec.distinct_at_least}]
+        if spec.distinct_field and spec.distinct_at_least
+        else []
+    )
+    return {
+        "rule_id": rule_id,
+        "name": spec.name,
+        "description": spec.description,
+        "type": "threshold",
+        "language": "kuery",
+        "query": kql,
+        "index": index_patterns,
+        "threshold": {
+            "field": list(spec.group_by),
+            "value": spec.min_count,
+            "cardinality": cardinality,
+        },
+        "severity": spec.severity,
+        "risk_score": RISK[spec.severity],
+        "enabled": False,
+        "interval": "5m",
+        "from": f"now-{spec.window_minutes}m",
+        "author": ["OGAR"],
+        "tags": ["OGAR", "Hunt-derived"],
+        "false_positives": spec.false_positives,
+        "threat": threat,
+        "note": note,
+    }
 
 
 def rule_toml(rule: dict[str, Any]) -> str:

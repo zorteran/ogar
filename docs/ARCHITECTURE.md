@@ -159,7 +159,7 @@ obecny na dwóch źródłach to **jeden** węzeł `data_source` z listą `source
 | `mission_intake` | wejście (tekst, technika, CTI, alert, anomalia) → 1–2 hipotezy; sprawdza telemetrię w environment graph; dostaje wspomnienia z pamięci huntów | `propose_hypothesis`, `done` |
 | `planner` | jedyny producent intencji; rozstrzyga hipotezy; zamyka misję | `assign_intent`, `conclude_hypothesis`, `todo_add`, `todo_done`, `close_mission`, `done` |
 | `worker` | jedna intencja, profil `network` / `pcap` / `host` / `cti` (ADR-007) | zapytania i analityka przez guard, `pivot_community_id`, `record_*`, `finish` |
-| `detection_engineer` | finding → reguła + walidacja + backtest + triage guide | `propose_elastic_rule`, `propose_suricata_rule` |
+| `detection_engineer` | finding → reguła + walidacja + backtest + triage guide | `propose_elastic_rule`, `propose_threshold_rule`, `propose_suricata_rule` |
 | `extractor` | raport CTI → TTP z dosłownym cytatem | `report_ttp`, `search_techniques`, `done` |
 | `reporter` | tylko akapit podsumowania; treść raportów składa program | — |
 | `mainagent` | czat HITL w misji: odpowiedzi ze stanu, hipoteza, wskazówka, decyzja o tropie | `add_hypothesis`, `add_hint`, `set_lead`, `answer` |
@@ -178,6 +178,18 @@ Reguły egzekwowane w `hunt/service.py`, niezależnie od tego, co „wymyśli" m
   dowolny kierunek) albo część hostów nie wysyła telemetrii endpointowej (inwentarz hostów lub
   `hypothesis.hosts`, ADR-011) — zostaje `inconclusive` + `gap`;
 - limit intencji na hipotezę i budżet zapytań per intent/misja.
+
+Reguły progowe (`propose_threshold_rule`): tam, gdzie ES|QL jest zablokowany (zdalne klastry bez
+licencji), a EQL nie umie liczyć, inżynier detekcji dostarcza wyłącznie strukturę — `dataset`, filtry
+(`eq/ne/gt/gte/lt/lte/exists/missing`, bez `contains`: wildcardy KQL rozróżniają wielkość liter, a
+backtest nie), `group_by`, `min_count`, opcjonalnie `distinct_field` + `distinct_at_least` i
+`window_minutes`. Zapytanie KQL pisze program (`render_kql`), payload Kibany ma `type: threshold`,
+`language: kuery` i blok `threshold` (zawsze `enabled: false`). Backtest to jedno zapytanie grupujące
+na dobę okna (ścieżka ES|QL albo search — wybiera `EventService`); progi stosuje kod: sumuje liczniki,
+liczy różne wartości i uznaje parę (doba, grupa) za trafienie, a „na finding" — gdy któraś wartość
+`group_by` pasuje do encji findingu. Backtest liczy w dobach, reguła w `window_minutes`, więc grupa,
+która przekracza próg dopiero w skali doby, nie odpali — walidacja zapisuje to w `notes`. Sigma nie
+powstaje dla reguł progowych.
 
 ## 5a. Sieć ↔ host
 

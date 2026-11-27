@@ -708,3 +708,85 @@ def render_dsl(
             search["fields"].append(INDEX_COLUMN)
         search["sort"] = [{real(sort_field): direction}]
     return json.dumps(envelope, sort_keys=True, separators=(",", ":"))
+
+
+# ------------------------------------------------------------------ KQL (Kibana rules)
+
+#: ops with an exact, case-sensitive KQL equivalent (wildcards would not be the backtest's rule)
+KQL_OPS = ("eq", "ne", "gt", "gte", "lt", "lte", "exists", "missing")
+_KQL_COMPARE = {"gt": ">", "gte": ">=", "lt": "<", "lte": "<="}
+
+
+def _kql_quote(value: str) -> str:
+    """A KQL quoted value: only backslash and double quote are escaped; inside quotes ``*`` is
+    literal (no wildcard) and the words and/or/not are plain text. Control characters are
+    rejected."""
+    return _quote(value)
+
+
+def _kql_literals(family: str, field: str, values: Sequence[str]) -> list[str]:
+    if family == "string":
+        return [_kql_quote(v) for v in values]
+    if family == "number":
+        return [repr(n) if isinstance(n, float) else str(n) for n in _parse_numbers(field, values)]
+    if family == "ip":
+        plain, cidrs = _parse_ips(field, values)
+        return [_kql_quote(v) for v in (*plain, *cidrs)]
+    if family == "date":
+        return [_kql_quote(v) for v in _parse_dates(field, values)]
+    return _parse_bools(field, values)
+
+
+def _kql_filter(
+    flt: Filter, fields: Mapping[str, FieldInfo], populated: Collection[str] | None
+) -> str:
+    info, family = _precheck(flt, fields, populated)
+    name, op = flt.field, flt.op
+    if op not in KQL_OPS:
+        raise BuildError(
+            f"Op '{op}' is not supported in a threshold rule (KQL wildcards are case-sensitive, "
+            "the backtest is not); use eq/ne/gt/gte/lt/lte/exists/missing."
+        )
+    if op == "exists":
+        return f"{name}: *"
+    if op == "missing":
+        return f"not {name}: *"
+    if family == "string" and set(info.types) <= _TEXT_ONLY:
+        raise BuildError(
+            f"Field '{name}' is text-only; {op} needs a keyword field (e.g. a '.keyword' subfield)."
+        )
+    if family == "string" and op in _COMPARE:
+        raise BuildError(f"Field '{name}' is a string; use eq/ne.")
+    if family == "ip" and op not in ("eq", "ne"):
+        raise BuildError(_IP_ONLY_EQ.format(f=name))
+    if family == "date" and op not in _COMPARE:
+        raise BuildError(f"Field '{name}' is a date; use gt/gte/lt/lte/exists/missing.")
+    if family == "boolean" and op not in ("eq", "ne"):
+        raise BuildError(f"Field '{name}' is boolean; use eq/ne with true or false.")
+    lits = _kql_literals(family, name, flt.values)
+    if op in _KQL_COMPARE:
+        parts = [f"{name} {_KQL_COMPARE[op]} {x}" for x in lits]
+        return parts[0] if len(parts) == 1 else "(" + " or ".join(parts) + ")"
+    body = f"{name}: {lits[0] if len(lits) == 1 else '(' + ' or '.join(lits) + ')'}"
+    return body if op == "eq" else f"not {body}"
+
+
+def render_kql(
+    dataset: str | None,
+    filters: Sequence[Filter],
+    fields: Mapping[str, FieldInfo],
+    populated: Collection[str] | None = None,
+) -> str:
+    """KQL text (Kibana ``language: kuery``) for a dataset and AND-ed structured filters.
+
+    Same field/type checks as the other renderers; only ops with an exact, case-sensitive KQL
+    equivalent are accepted (no contains/starts_with/ends_with)."""
+    if dataset is not None and not _DATASET_RE.match(dataset):
+        raise BuildError(f"Invalid dataset '{dataset}'.")
+    parts: list[str] = []
+    if dataset is not None:
+        parts.append(f'event.dataset: "{dataset}"')
+    parts += [_kql_filter(f, fields, populated) for f in filters]
+    if not parts:
+        raise BuildError("At least one filter or a dataset is needed.")
+    return " and ".join(parts)
