@@ -20,6 +20,7 @@ SCREENS = (
     "sources",
     "dashboard",
     "missions",
+    "alerts",
     "mission",
     "ledger",
     "actions",

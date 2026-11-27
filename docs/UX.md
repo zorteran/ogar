@@ -48,6 +48,7 @@ Wszystko poniżej poziomu „Operacje" dzieje się w kontekście jednej operacji
 | Źródła | `#/sources` | źródła instancji pogrupowane wg środowiska: adres, klucz i CA (zapisany / brak), Kibana, Arkime, wersja i autor zmiany; dodaj, edytuj, wyłącz, sprawdź połączenie (sekcja 5c) |
 | Pulpit operacji | `#/o/<op>` | faza i checklista, zakres per źródło (okno ruchome „ostatnie N dni” albo dwie daty, dozwolone akcje, „Zmień zakres”) i historia zakresu, liczniki (hipotezy wg werdyktu, ustalenia wg wagi, luki wg rodzaju, ledger wg statusu), akcje oczekujące, sondy i klastry ze stanem, pokrycie hostów, ostatnie zdarzenia |
 | Misje | `#/o/<op>/missions?tab=findings&review=` | zakładki: **Misje** (tabela z licznikami werdyktów, ustaleń i luk; nowa misja) i **Ustalenia do oceny** (kolejka ustaleń całej operacji z filtrem oceny; przy zakładce liczba nieocenionych) |
+| Alerty | `#/o/<op>/alerts?st=&v=&k=&q=&g=<ref>` | kolejka triage alertów (ADR-022, sekcja 5d); skrót `g w` |
 | Misja | `#/o/<op>/m/<id>?tab=…&n=<węzeł>` | zakładki: **Hunt** (drzewo hipoteza → intencja → obserwacja, ustalenia, luki, tropy), **Graf** (SVG), **Ledger**, **Ślad** agentów, **Raport**, **Czat**; szuflada węzła z dowodem |
 | Ledger | `#/o/<op>/ledger?status=&source=&mission=&incomplete=&q=&row=` | każde zapytanie: status, źródło, niepełne klastry, powód odrzucenia, dowód, link do Kibany |
 | Akcje | `#/o/<op>/actions?a=<id>` | kolejka bramki: oczekujące na górze, pełne parametry, wynik, zatwierdź / odrzuć |
@@ -274,6 +275,50 @@ operacji.
   i dopiero „Zapisz zakres” wysyła `PUT …/scope`; bez zmian zapis jest nieaktywny. Pod spodem
   panel „Historia zakresu” (`GET …/scope-history`): kto, kiedy, powód, dodane i usunięte.
   Okno w historii podaje serwer po angielsku („last 7 days”).
+
+### 5d. Alerty: kolejka triage (ADR-022)
+
+Ekran **Alerty** (`js/views/alerts.js`, wspólne elementy w `js/alerts.js`) pokazuje grupy alertów
+(jedna sygnatura na jednym hoście lub adresie) ze stałej kolejki. Stoi zaraz po Misjach w szynie;
+przy pozycji jest licznik grup w stanie „nowa” spośród rodzajów, które kolejka ocenia sama
+(reguły SIEM i sensory), odświeżany razem z resztą szyny (przy zmianie operacji i po każdym
+zakończonym zadaniu). Nad tabelą stała uwaga: OGAR tylko czyta alerty, werdykt nic nie zmienia w
+SIEM-ie, kolejka ma budżet na przebieg i na dobę.
+
+- **Przyciski** (rola `analyst`): „Odśwież z SIEM” (`alert_sync`, tylko odczyt) i „Oceń kolejne”
+  (`alert_triage` bez limitu; budżet stosuje serwer). Oba idą przez `startJob`, więc postęp i
+  wynik są w panelu „Zadania”, a po zakończeniu lista się przeładowuje (to samo odświeżenie, co
+  po innych zadaniach). Ocena prosi o potwierdzenie, bo uruchamia misje z modelem (około dwóch
+  minut każda) i zużywa budżet dzienny; odświeżenie nie pyta.
+- **Filtry** (w adresie): stan (wszystkie / nowa / w trakcie / oceniona / błąd), werdykt
+  (prawdziwy / fałszywy / do sprawdzenia), rodzaj grupy i tekst po sygnaturze, hoście i refie.
+  Domyślnie widać reguły SIEM i sensory; **reguły z logów** (nazwa reguły w zwykłych logach,
+  np. znaczniki Sysmon, ich bywa dużo) są za osobnym chipem z licznikiem i z uwagą, że kolejka
+  zostawia je człowiekowi. Liczniki chipów uwzględniają pozostałe filtry.
+- **Tabela:** waga (także „nieznana”), sygnatura, host/adres, liczba, ostatnio (względnie, pełna
+  data w podpowiedzi), techniki, stan, werdykt (prawdziwy — czerwony, fałszywy — zielony, do
+  sprawdzenia — bursztynowy; uzasadnienie w podpowiedzi), link do misji. Sortowanie jak w
+  innych tabelach. API zwraca do 1000 grup; przy limicie jest notatka.
+- **Szuflada** (`?g=<ref>`): wszystko z wiersza, uzasadnienie werdyktu jako zwykły tekst,
+  pierwszy i ostatni alert, czas oceny, zapytanie synchronizacji (link do ledgera), tekst błędu
+  dla stanu „błąd”, „Oceń tę grupę” (analyst; `alert_triage` z `group`) i „Otwórz misję”.
+- **Stan pusty** wyjaśnia, że grupy pojawią się po „Odśwież z SIEM”, o ile w zakresie operacji
+  jest indeks alertów albo dane z sondy.
+- **Panel zadań:** odświeżenie — liczby (grupy, nowe, zaktualizowane, wróciły do kolejki,
+  zapytania) i ewentualne błędy odczytu; ocena — budżet „dzień: użyte / maks.”, ewentualne
+  odświeżenie, tabela ocenionych grup (werdykt, link do misji, błędy), pominięte pogrupowane wg
+  powodu (budżet dzienny, budżet przebiegu, waga poniżej progu, grupa z logów); `busy` — wiersz
+  „inny przebieg kolejki trwa”.
+- **Pulpit:** jednolinijkowa notatka „Alerty: N nowych, M prawdziwych do przejrzenia” z linkiem
+  na ekran; znika, gdy operacja nie ma grup alertów.
+- **Sprawdzono** w przeglądarce na operacji `pilot-goad` (GOAD, tylko odczyt): lista, filtry i
+  liczniki, szuflada oceny zakończonej, przejście do misji i do ledgera, filtr tekstowy, skrót
+  `g w`, motyw jasny i język angielski, odświeżenie z SIEM (w chwili próby kolejkę trzymał inny
+  przebieg, więc wynik to ścieżka `busy`). Wyniki udanego odświeżenia i oceny — z podstawionych
+  obiektów zadań. Przycisków oceny nie uruchamiano (misje z modelem, budżet dzienny).
+- **Uwaga do API:** `ledger_id` grupy to tylko pierwsze 8 znaków identyfikatora, a
+  `GET /api/ledger/{id}` wymaga pełnego UUID; ekran Ledger znajduje wiersz po prefiksie wśród
+  1000 najnowszych, więc bardzo stare zapytanie synchronizacji może się nie znaleźć.
 
 ## 6. Dostępność
 

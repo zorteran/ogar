@@ -42,8 +42,15 @@ export function view(ctx) {
     ([rows, missions]) => {
       const titles = Object.fromEntries(missions.map((m) => [m.id, m.title]));
       const selected = q.row ? rows.find((r) => r.id === q.row) : null;
+      const prefix = /^[0-9a-f]{8}$/i.test(q.row || "");
       if (selected) ctx.drawer(ledgerDrawer(ctx, selected, titles, close));
-      else if (q.row) {
+      else if (prefix) {
+        // alert groups name their sync query by the 8-character ref only: find the row among the newest
+        const open = (row) => (row ? ctx.drawer(ledgerDrawer(ctx, row, titles, close)) : ctx.drawer(ui.drawer({ title: t("state.not_found"), onClose: close, body: ui.note(t("ledger.row_missing"), "amber", "warning") })));
+        const known = rows.find((r) => r.id.startsWith(q.row.toLowerCase()));
+        if (known) open(known);
+        else api.get(`${base}/ledger?limit=1000`).then((all) => open(all.find((r) => r.id.startsWith(q.row.toLowerCase())))).catch(() => open(null));
+      } else if (q.row) {
         api.get(`/api/ledger/${q.row}`).then((row) => ctx.drawer(ledgerDrawer(ctx, row, titles, close))).catch(() => ctx.drawer(ui.drawer({ title: t("state.not_found"), onClose: close, body: ui.note(t("ledger.row_missing"), "amber", "warning") })));
       }
       return [
