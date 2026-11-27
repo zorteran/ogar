@@ -8,6 +8,56 @@ Testy: 277 jednostkowych/kontraktowych/architektury + 22 integracyjne; ruff i my
 Legenda weryfikacji: **LAB** = sprawdzone na labie z prawdziwym modelem i prawdziwymi usługami;
 **TEST** = tylko testy automatyczne (mock LLM / atrapa API).
 
+## Praca codzienna z UI, profil zasobu, operacje, reguły progowe — 2026-11-27
+
+Decyzje: [ADR-017](adr/ADR-017-koszt-misji.md), [ADR-018](adr/ADR-018-profil-zasobu.md).
+
+**Uruchamianie pracy z UI (kierunek D)**
+
+- API zadań w tle: `POST /api/operations/{id}/jobs` (`ioc_sweep`, `baseline`, `detection`),
+  lista i szczegóły zadania, zdarzenia `job.started`/`job.finished`, wiersze audytu na starcie
+  i końcu, najwyżej 2 zadania naraz na operację. Rejestr jest w pamięci procesu (restart gubi
+  listę, nie skutki). `POST …/detections/{kandydat}/publish` tworzy wyłącznie żądanie akcji
+  czekające na zatwierdzenie. `GET …/findings?review=…` — ustalenia operacji z ostatnią oceną.
+- UI: „Uruchom sweep IOC" (Wywiad), „Oblicz baseline" (Pulpit), „Utwórz detekcję" (panel
+  ustalenia), „Publikuj…" (Detekcje), lista zadań w górnym pasku z wynikami, zakładka „Ustalenia
+  do oceny" na ekranie Misji z filtrem wg oceny. Wybór źródła tylko przy wielu źródłach.
+- **LAB (przeglądarka):** prawdziwy sweep IOC (6 wskaźników, 14 zapytań, 8 trafień) i baseline
+  uruchomione przez API, wyniki obejrzane w panelu zadań; okna dialogowe, zakładka ustaleń,
+  błąd zadania przy braku klucza SIEM. **TEST:** zadanie detekcji, publikacja, limit 409,
+  rola viewer w nowych elementach.
+- `GET …/detections` zwraca 502 z powodem zamiast 500, gdy SIEM jest niedostępny.
+
+**Profil zasobu (kierunek I)** — ADR-018
+
+- `dco/asset_profile.py`, narzędzie workera `asset_profile`, CLI `ogar baseline asset-compute |
+  asset-show | asset-diff`. Bez profilu referencyjnego narzędzie nie nazywa niczego nowym.
+- **LAB:** referencja `ws-07` z okna sprzed incydentu, porównanie z całym oknem operacji:
+  nowe procesy `OneDriveUpdater.exe` ×61 i `whoami.exe`, nowy proces nadrzędny
+  `powershell.exe`, nowy cel `203.0.113.7` ×60 — dokładnie podłożony scenariusz, bez udziału
+  modelu. **TEST:** narzędzie workera w misji, wiele źródeł, droga `_search`.
+
+**Zespół i operacje (kierunek E, bez logowania zewnętrznego)**
+
+- Jedna misja — jeden proces prowadzący (`hunt/lease.py`, blokada doradcza PostgreSQL).
+  **LAB (Postgres w testcontainers):** drugi silnik dostaje odmowę, zwolnienie po wyjściu.
+- `GET /metrics` w formacie Prometheusa: misje, zapytania wg wyniku, akcje, użycie modelu wg
+  roli, fakty, zadania; same agregaty, bez treści w etykietach. **LAB:** 57 serii na labie.
+- `scripts/backup.sh`, `scripts/restore.sh` (baza + dowody, sumy kontrolne, odtwarzanie tylko
+  do pustej bazy). **LAB:** kopia labu (118 tys. węzłów, 2234 obiekty dowodów) odtworzona do
+  pustej bazy tymczasowej; liczby wierszy zgodne, wyzwalacz audytu działa po odtworzeniu.
+- **Niezrobione:** logowanie przez OIDC/LDAP — wymaga decyzji właściciela (jaki dostawca
+  tożsamości jest w sieci docelowej).
+
+**Reguły progowe (kierunek F)**
+
+- Trzecie narzędzie inżyniera detekcji, `propose_threshold_rule`: model podaje strukturę
+  (dataset, filtry, grupowanie, próg, opcjonalnie liczbę różnych wartości, okno), program pisze
+  KQL (`render_kql`) i regułę Kibany typu `threshold`, a backtest liczy tę samą strukturę przez
+  `EventService` na obu drogach, dzień po dniu. To jedyny sposób na regułę „więcej niż N" na
+  sondach, gdzie ES|QL jest zablokowany (EQL nie agreguje). Operatory tekstowe są odrzucane, bo
+  KQL rozróżnia wielkość liter, a backtest nie — nie byłaby to ta sama reguła.
+
 ## Domknięcie kierunków A–C próbami na żywo — 2026-11-27
 
 Cztery pozycje oznaczone wcześniej jako niesprawdzone. Trzy z nich znalazły błędy.
