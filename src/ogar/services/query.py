@@ -177,6 +177,18 @@ class QueryService:
         covered = operation.scope.source_names(env.primary)
         return [s for s in covered if s in env.sources and s in self._backends]
 
+    def unreachable_sources(self, operation: Operation) -> dict[str, str]:
+        """Sources the operation scope names that :meth:`sources_for` leaves out, with the
+        reason. For callers that must report a source they could not ask."""
+        env = self.environment_of(operation)
+        out: dict[str, str] = {}
+        for name in operation.scope.source_names(env.primary):
+            if name not in env.sources:
+                out[name] = f"not a member of environment {env.name!r}"
+            elif name not in self._backends:
+                out[name] = "no backend on this instance"
+        return out
+
     def primary_of(self, operation: Operation) -> str:
         """Primary source of the operation's environment (the default when unconfigured)."""
         env = self._environments.get(operation.environment)

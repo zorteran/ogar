@@ -14,15 +14,18 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 
 from ogar.agents.deps import Deps
-from ogar.backends.base import QueryLanguage
+from ogar.analytics.query_builder import BuildError, EventQuery, Filter
+from ogar.backends.base import BackendError
 from ogar.db.models import ActionRequestRow, GraphNodeRow, MissionRow, as_utc
 from ogar.domain.models import Actor, Operation, QueryContext
 from ogar.graphs import store
 from ogar.graphs.kinds import DetectionCandidate, DetectionFeedback, Graph
 from ogar.hunt.service import short
+from ogar.services.query import SourceError
 
 REVIEWER = Actor(type="system", id="detection-review")
 STAGES = ("requirements", "build", "tuning", "runbook", "production")
+ALERT_ROWS = 1000
 ALERT_RULE_FIELDS = ("kibana.alert.rule.name", "rule.name")
 
 
@@ -39,6 +42,8 @@ class RuleReview(BaseModel):
     backtest_fp_ratio: float
     emulation: str  # detected | missed | not_run | none
     published: str  # executed | pending | none
+    #: the source the rule is written for, when it is not the primary one
+    source: str | None = None
     alerts: int | None = None  # None = alerts index not in scope
     true_positives: int = 0
     false_positives: int = 0
@@ -52,17 +57,33 @@ class ReviewSummary(BaseModel):
     indicators: dict[str, Any] = Field(default_factory=dict)
 
 
-async def _alert_counts(deps: Deps, operation: Operation) -> dict[str, int] | None:
-    known = await deps.query.fields_for(operation)
+async def _alert_counts(
+    deps: Deps, operation: Operation, source: str | None = None
+) -> dict[str, int] | None:
+    """Alerts per rule name on ONE source (None = the primary); None when its alert field is not
+    in scope there or the source cannot be asked. Counts of two sources are never added."""
+    name = source or deps.query.primary_of(operation)
+    try:
+        targets = ", ".join(deps.query.targets_for(operation, name))
+        known = await deps.query.fields_for(operation, name)
+    except (SourceError, BackendError):
+        return None
     field = next((f for f in ALERT_RULE_FIELDS if f in known), None)
     if field is None:
         return None
-    outcome = await deps.query.run(
-        QueryContext(operation=operation, actor=REVIEWER),
-        language=QueryLanguage.ESQL,
-        text=f"FROM {', '.join(operation.scope.index_patterns)} | WHERE {field} IS NOT NULL "
-        f"| STATS count = COUNT(*) BY {field} | SORT count DESC",
-    )
+    try:
+        outcome, _ = await deps.events.events(
+            QueryContext(operation=operation, actor=REVIEWER),
+            EventQuery(
+                filters=[Filter(field=field, op="exists")], group_by=[field], limit=ALERT_ROWS
+            ),
+            f"FROM {targets} | WHERE {field} IS NOT NULL "
+            f"| STATS count = COUNT(*) BY {field} | SORT count DESC",
+            source=name,
+            targets=targets,
+        )
+    except BuildError:
+        return None
     if not outcome.ok or outcome.evidence_ref is None:
         return None
     columns, rows = deps.query.load_rows(outcome.evidence_ref)
@@ -110,7 +131,11 @@ async def review(deps: Deps, operation: Operation) -> ReviewSummary:
                 )
             ).scalars()
         )
-    alerts = await _alert_counts(deps, operation)
+    primary = deps.query.primary_of(operation)
+    candidates = [n for n in nodes if n.kind == "detection_candidate"]
+    # one alert count per source a rule was written for (the primary always, as before)
+    wanted = list(dict.fromkeys([primary, *(n.props.get("source") or primary for n in candidates)]))
+    alerts_by_source = {name: await _alert_counts(deps, operation, name) for name in wanted}
     by_kind: dict[str, list[GraphNodeRow]] = {}
     for node in nodes:
         by_kind.setdefault(node.kind, []).append(node)
@@ -145,6 +170,8 @@ async def review(deps: Deps, operation: Operation) -> ReviewSummary:
                     (datetime.fromisoformat(prod) - start).total_seconds() / 3600, 2
                 )
         files = list(p["artifact_refs"])
+        rule_source = p.get("source") or primary
+        alerts = alerts_by_source[rule_source]
         summary.rules.append(
             RuleReview(
                 candidate=short(cand.id),
@@ -157,6 +184,7 @@ async def review(deps: Deps, operation: Operation) -> ReviewSummary:
                 has_triage_guide=any(f.startswith("triage/") for f in files),
                 backtest_hits=int(p["backtest"].get("total_hits") or 0),
                 backtest_fp_ratio=float(p["backtest"].get("fp_ratio") or 0.0),
+                source=rule_source if rule_source != primary else None,
                 emulation=emulations[-1].props["verdict"] if emulations else "none",
                 published="executed"
                 if "executed" in published
@@ -192,8 +220,12 @@ async def review(deps: Deps, operation: Operation) -> ReviewSummary:
         "pct_in_repository": pct(sum(r.published == "executed" for r in rules)),
         "mean_hours_hypothesis_to_candidate": round(sum(lead) / len(lead), 2) if lead else None,
         "mean_fp_rate_from_feedback": round(sum(rated) / len(rated), 3) if rated else None,
-        "alerts_visible": alerts is not None,
+        "alerts_visible": all(c is not None for c in alerts_by_source.values()),
     }
+    if len(alerts_by_source) > 1:  # per source, only when rules for other sources exist
+        summary.indicators["alerts_visible_by_source"] = {
+            name: counts is not None for name, counts in alerts_by_source.items()
+        }
     return summary
 
 

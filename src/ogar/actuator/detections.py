@@ -334,11 +334,13 @@ async def kibana_rule_create(
     if space not in settings.detection.kibana_spaces_allowlist:
         raise ValueError(f"Kibana space {space!r} is not on the allowlist")
     rule = json.loads(FilesystemEvidenceStore(settings.evidence.root).get(params["rule_sha256"]))
-    try:
-        primary: str | None = settings.primary_source(operation.environment)
-    except KeyError:
-        primary = None
-    writer = create_kibana_rule_writer(settings, primary)
+    source: str | None = params.get("source")  # requests from before sources: the primary
+    if source is None:
+        try:
+            source = settings.primary_source(operation.environment)
+        except KeyError:
+            source = None
+    writer = create_kibana_rule_writer(settings, source)
     try:
         result: dict[str, Any] = await writer.create_rule(space, rule)
         return result

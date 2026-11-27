@@ -25,10 +25,19 @@ class KibanaRuleWriter:
         transport: httpx.AsyncBaseTransport | None = None,
         source: str | None = None,
     ):
-        cfg = settings.source(source or settings.primary_source()).siem.elastic
+        name = source or settings.primary_source()
+        try:
+            cfg = settings.source(name).siem.elastic
+        except KeyError as exc:
+            raise BackendError(f"source {name!r} is not configured") from exc
         key = settings.detection.kibana_write_api_key
-        if not cfg.kibana_url or key is None:
-            raise BackendError("kibana_url and detection.kibana_write_api_key are required")
+        if not cfg.kibana_url:
+            raise BackendError(
+                f"source {name!r} has no Kibana configured (kibana_url): rules cannot be "
+                "created there"
+            )
+        if key is None:
+            raise BackendError("detection.kibana_write_api_key is required")
         self._spaces = set(settings.detection.kibana_spaces_allowlist)
         verify = tls_verify(cfg.ca_path, cfg.verify_tls)
         warn_if_unverified(cfg.kibana_url, verify)

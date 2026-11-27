@@ -17,6 +17,7 @@ from ogar.guard.scope import cluster_in_scope
 from ogar.hunt.service import EnvOverview, HuntService
 from ogar.knowledge.service import KnowledgeService
 from ogar.llm.client import LLMClient
+from ogar.services.events import EventService
 from ogar.services.network import NetworkService
 from ogar.services.query import QueryService, SourceError
 
@@ -41,6 +42,12 @@ class Deps:
     def __post_init__(self) -> None:
         if self.knowledge is None:
             self.knowledge = KnowledgeService(self.sessions, self.settings.classification.default)
+
+    @property
+    def events(self) -> EventService:
+        """Structured event queries on the path that works for their targets (ADR-015).
+        Stateless, so built from the current parts on every access."""
+        return EventService(self.query, self.settings, self.hunt.esql_blocked_aliases)
 
     async def env_overview(self, operation: Operation) -> EnvOverview:
         """The environment graph as the prompts see it, with the SOURCES line when the
