@@ -114,6 +114,7 @@ source_modules = [
     "ogar.backends.http",
     "ogar.backends.memory",
     "ogar.backends.registry",
+    "ogar.backends.search_envelope",
     "ogar.cli",
     "ogar.config",
     "ogar.coverage",

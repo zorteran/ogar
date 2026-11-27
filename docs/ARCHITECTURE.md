@@ -41,7 +41,7 @@ CLI / API (FastAPI) ──► services ──► Guard ──► SiemBackend / N
 | `ogar.db` | SQLAlchemy 2 (async), migracje Alembic 0001–0004 |
 | `ogar.guard` | inspekcja ES|QL i PPL, allowlista komend, sprawdzanie zakresu |
 | `ogar.services.query` / `.network` | potok guarda dla SIEM i dla Arkime — jedyne wejścia do backendów |
-| `ogar.backends` | interfejsy, `memory`, `elastic`, `opensearch` (PPL), `arkime`; wspólny read-only transport |
+| `ogar.backends` | interfejsy, `memory`, `elastic`, `opensearch` (PPL + koperta `_search`), `arkime`; wspólny read-only transport; `search_envelope` — wykonanie koperty wspólne dla Elastica i OpenSearch |
 | `ogar.evidence` | store content-addressed (sha256), deterministyczne streszczenia |
 | `ogar.graphs` | kindy węzłów/krawędzi (env, threat, hunt), store z upsertem po kluczu dedup |
 | `ogar.attack` | loader ATT&CK STIX (techniki, taktyki, komponenty danych), walidacja technique ID |
@@ -119,6 +119,13 @@ jeden w `audit_log`.
   głównego, `Scope.sources` = wzorce pozostałych (`{źródło: [wzorce]}`). Operacja zapisana przed
   tą zmianą ma tylko `index_patterns`, czyli „tylko źródło główne”.
 - Jedno zapytanie trafia do jednego źródła; OGAR nigdy nie scala wyników z dwóch połączeń.
+- **OpenSearch** nie ma ES|QL: tekst wolny to PPL, ale narzędzia strukturalne workera (find_events,
+  beacon_stats, dns_stats, timeline_around, pivot, baseline, IOC sweep…) idą zawsze przez kopertę
+  `_search` (ADR-015, `EventService.uses_search`). Koperta daje na OpenSearch 2.19 te same wiersze
+  co na Elasticsearch (test `tests/integration/test_dsl_parity_opensearch.py`, ~70 przypadków).
+  Ograniczenia: brak statusu per klaster (`remote_clusters()` puste), brak narzędzia na wolny PPL
+  (`esql_query` zwraca tam komunikat „not available on this backend”), narzędzia z tekstowym
+  warunkiem ES|QL (`beacon_stats.where`, część sekcji baseline) są pomijane z tą informacją.
   `QueryService` trzyma backend per źródło wszystkich skonfigurowanych środowisk; cache pól,
   cache zdalnych klastrów i ledger są per źródło (kolumna `query_ledger.source`). Budżet zapytań
   (per intent / misja) liczy się łącznie dla wszystkich źródeł — podział na źródła go nie

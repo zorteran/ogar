@@ -46,6 +46,7 @@ from ogar.guard.scope import cluster_in_scope
 from ogar.hunt.service import HuntError, short
 from ogar.knowledge.context import with_known_assets
 from ogar.knowledge.models import MatchedFact
+from ogar.services.events import NO_ESQL_BACKEND
 from ogar.services.network import NetOutcome, NetworkService, session_ref
 from ogar.services.query import QueryOutcome, SourceError
 
@@ -738,6 +739,14 @@ def build_worker_tools(ctx: WorkerContext, profile: str) -> list[Tool]:
         except esql_inspect.EsqlSyntaxError:
             named = ""  # the guard rejects it with the syntax error
         if named and await ctx.uses_search(src, named):
+            if (
+                await ctx.deps.events.esql_unavailable_on(ctx.query_ctx, src, named)
+                == NO_ESQL_BACKEND
+            ):
+                raise ToolError(
+                    "ES|QL is not available on this backend. Use find_events and the analytic "
+                    "tools - they work here."
+                )
             raise ToolError(
                 "ES|QL is not available on the remote cluster(s) this query names (licence). "
                 "Use find_events and the analytic tools - they work there - or name only "
@@ -850,9 +859,15 @@ def build_worker_tools(ctx: WorkerContext, profile: str) -> list[Tool]:
         )
         if args.where:  # a free-text condition exists only in ES|QL
             if await ctx.uses_search(src, targets):
+                where = await ctx.deps.events.esql_unavailable_on(ctx.query_ctx, src, targets)
+                place = (
+                    where
+                    if where == NO_ESQL_BACKEND
+                    else "the remote cluster(s) in scope (licence)"
+                )
                 raise ToolError(
-                    "`where` is ES|QL, which is not available on the remote cluster(s) in "
-                    "scope (licence); call beacon_stats without `where`"
+                    f"`where` is ES|QL, which is not available on {place}; "
+                    "call beacon_stats without `where`"
                 )
             outcome = await ctx.esql(text, analytic=True, source=src)
         else:

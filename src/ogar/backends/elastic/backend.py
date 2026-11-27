@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-import copy
-import json
 from contextlib import suppress
 from typing import Any, cast
 from urllib.parse import quote
 
 import httpx
 
+from ogar.backends import search_envelope as envelope
 from ogar.backends.base import (
     DATASET_SAMPLE_SIZE,
     LOCAL_CLUSTER,
@@ -45,7 +44,6 @@ from ogar.config import ElasticConfig
 from ogar.domain.models import TimeRange
 from ogar.guard import esql_inspect
 
-INDEX_COLUMN = "_index"
 _NON_LEAF_TYPES = {"object", "nested"}
 _AGG_SIZE = 500
 _NAMESPACES = ("zeek", "suricata")
@@ -82,30 +80,6 @@ def parse_clusters(data: dict[str, Any]) -> list[ClusterResult]:
 
 def _iso(ts: Any) -> str:
     return str(ts.isoformat())
-
-
-def _agg_value(agg: dict[str, Any] | None) -> Any:
-    """Value of a min/max aggregation; dates as their formatted string."""
-    if not agg:
-        return None
-    return agg.get("value_as_string", agg.get("value"))
-
-
-def _unwrap(value: Any) -> Any:
-    """``fields`` entries are lists; a single value becomes a scalar, none becomes None."""
-    if isinstance(value, list):
-        if not value:
-            return None
-        if len(value) == 1:
-            return value[0]
-        # as ES|QL returns a multi-valued field (from doc values): strings without duplicates
-        # and sorted, numbers sorted; ``fields`` gives them in document order
-        if all(isinstance(v, str) for v in value):
-            return sorted(set(value))
-        if all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in value):
-            return sorted(value)
-        return value
-    return value
 
 
 def _flatten(obj: dict[str, Any], prefix: str = "") -> dict[str, Any]:
@@ -153,15 +127,7 @@ class ElasticBackend:
     # ------------------------------------------------------------------ plumbing
 
     def _time_filter(self, time_range: TimeRange) -> dict[str, Any]:
-        return {
-            "range": {
-                self._cfg.timestamp_field: {
-                    "gte": _iso(time_range.start),
-                    "lt": _iso(time_range.end),
-                    "format": "strict_date_optional_time",
-                }
-            }
-        }
+        return envelope.time_filter(self._cfg.timestamp_field, time_range)
 
     async def _es_json(
         self,
@@ -310,35 +276,7 @@ class ElasticBackend:
                 "size": 0 if dry else min(request.max_rows, 10_000),
                 "timestamp_field": self._cfg.timestamp_field,
             }
-        if request.language is QueryLanguage.DSL:
-            path, search, _ = self._dsl_parts(request)
-            if dry:
-                search = {
-                    k: v for k, v in search.items() if k not in ("aggs", "size", "track_total_hits")
-                } | {"size": 0, "terminate_after": 1, "track_total_hits": False}
-            return path, search
         raise BackendError(f"language {request.language.value} is not supported")
-
-    def _dsl_parts(self, request: QueryRequest) -> tuple[str, dict[str, Any], dict[str, Any]]:
-        """(path, search body with the program's time filter, parsed envelope)."""
-        if not request.target:
-            raise BackendError("DSL needs an index target")
-        try:
-            envelope = json.loads(request.text)
-            search = copy.deepcopy(envelope["search"])
-            inner = search.get("query") or {"match_all": {}}
-        except (ValueError, KeyError, TypeError, AttributeError):
-            raise BackendError("DSL query is not a valid search envelope") from None
-        if not isinstance(search, dict) or not isinstance(envelope, dict):
-            raise BackendError("DSL query is not a valid search envelope")
-        # the time window comes from the program, never from the query text
-        search["query"] = {"bool": {"filter": [self._time_filter(request.time_range), inner]}}
-        # `_index` is a hit property, not a document field: it is read from the hit itself
-        if "fields" in search:
-            search["fields"] = [f for f in search["fields"] if f != INDEX_COLUMN]
-            if not search["fields"]:
-                del search["fields"]
-        return f"/{request.target}/_search", search, envelope
 
     @staticmethod
     def _targets_remote(text: str) -> bool:
@@ -347,7 +285,12 @@ class ElasticBackend:
         except esql_inspect.EsqlSyntaxError:
             return False
 
+    async def _post(self, path: str, body: dict[str, Any], timeout_s: float) -> httpx.Response:
+        return await self._es.request("POST", path, json=body, timeout_s=timeout_s)
+
     async def validate(self, request: QueryRequest) -> ValidationResult:
+        if request.language is QueryLanguage.DSL:
+            return await envelope.validate(self._post, request, self._cfg.timestamp_field)
         path, body = self._body(request, dry=True)
         response = await self._es.request("POST", path, json=body, timeout_s=request.timeout_s)
         if response.status_code == 400:
@@ -358,7 +301,9 @@ class ElasticBackend:
 
     async def execute(self, request: QueryRequest) -> QueryResult:
         if request.language is QueryLanguage.DSL:
-            return await self._execute_dsl(request)
+            return await envelope.execute(
+                self._post, request, self._cfg.timestamp_field, clusters=parse_clusters
+            )
         path, body = self._body(request, dry=False)
         data = await self._es_json("POST", path, json=body, timeout_s=request.timeout_s)
         if request.language is QueryLanguage.ESQL:
@@ -371,110 +316,6 @@ class ElasticBackend:
                 clusters=parse_clusters(data),
             )
         return self._eql_result(data, request.max_rows)
-
-    async def _execute_dsl(self, request: QueryRequest) -> QueryResult:
-        path, search, envelope = self._dsl_parts(request)
-        aggs = search.get("aggs") or {}
-        if "groups" in aggs:
-            return await self._dsl_groups(request, path, search, envelope.get("buckets") or {})
-        if aggs:
-            data = await self._es_json("POST", path, json=search, timeout_s=request.timeout_s)
-            total = int(data.get("hits", {}).get("total", {}).get("value", 0))
-            agg = data.get("aggregations", {})
-            return QueryResult(
-                columns=[
-                    Column(name="first_seen", type="date"),
-                    Column(name="last_seen", type="date"),
-                    Column(name="count", type="long"),
-                ],
-                rows=[[_agg_value(agg.get("first_seen")), _agg_value(agg.get("last_seen")), total]],
-                took_ms=int(data.get("took", 0)),
-                clusters=parse_clusters(data),
-            )
-        wanted = int(search.get("size", 10))
-        search["size"] = min(wanted, request.max_rows)
-        data = await self._es_json("POST", path, json=search, timeout_s=request.timeout_s)
-        asked = envelope.get("search", {}).get("fields", [])
-        names = [f["field"] if isinstance(f, dict) else str(f) for f in asked]
-        hits = data.get("hits", {})
-        rows = []
-        for hit in hits.get("hits", []):
-            values = hit.get("fields") or {}
-            # `alias:index` for a hit from a remote cluster
-            rows.append(
-                [hit.get("_index") if n == INDEX_COLUMN else _unwrap(values.get(n)) for n in names]
-            )
-        total = int(hits.get("total", {}).get("value", len(rows)))
-        return QueryResult(
-            columns=[Column(name=n, type="unknown") for n in names],
-            rows=rows,
-            took_ms=int(data.get("took", 0)),
-            # rows cut by the query's own small limit are an answer; reaching the row cap with
-            # more matches left is a truncated one (analytics ask for "everything")
-            truncated=(total > len(rows) >= request.max_rows) or bool(data.get("timed_out")),
-            clusters=parse_clusters(data),
-        )
-
-    async def _dsl_groups(
-        self,
-        request: QueryRequest,
-        path: str,
-        search: dict[str, Any],
-        spec: dict[str, Any],
-    ) -> QueryResult:
-        by: list[str] = list(spec.get("by") or [])
-        composite = search["aggs"]["groups"]["composite"]
-        buckets: list[dict[str, Any]] = []
-        clusters: dict[str, ClusterResult] = {}
-        took = 0
-        exhausted = False
-        while len(buckets) <= request.max_rows and not exhausted:
-            data = await self._es_json("POST", path, json=search, timeout_s=request.timeout_s)
-            took += int(data.get("took", 0))
-            for item in parse_clusters(data):
-                seen = clusters.get(item.alias)
-                if seen is None or (seen.status == "successful" and item.status != "successful"):
-                    clusters[item.alias] = item
-            groups = data.get("aggregations", {}).get("groups", {})
-            page = groups.get("buckets", [])
-            buckets.extend(page)
-            after = groups.get("after_key")
-            if not page or after is None:
-                exhausted = True
-            else:
-                composite["after"] = after
-        truncated = len(buckets) > request.max_rows
-        buckets = buckets[: request.max_rows]
-
-        def key_of(bucket: dict[str, Any]) -> tuple[tuple[bool, str], ...]:
-            key = bucket.get("key", {})
-            return tuple((key.get(f) is not None, str(key.get(f))) for f in by)
-
-        desc = spec.get("order", "desc") != "asc"
-        buckets.sort(
-            key=lambda b: (-int(b["doc_count"]) if desc else int(b["doc_count"]), key_of(b))
-        )
-        buckets = buckets[: int(spec.get("limit", len(buckets)))]
-        return QueryResult(
-            columns=[
-                Column(name="count", type="long"),
-                Column(name="first_seen", type="date"),
-                Column(name="last_seen", type="date"),
-                *(Column(name=f, type="unknown") for f in by),
-            ],
-            rows=[
-                [
-                    int(b["doc_count"]),
-                    _agg_value(b.get("first_seen")),
-                    _agg_value(b.get("last_seen")),
-                    *(b.get("key", {}).get(f) for f in by),
-                ]
-                for b in buckets
-            ],
-            took_ms=took,
-            truncated=truncated,
-            clusters=[clusters[a] for a in sorted(clusters)],
-        )
 
     @staticmethod
     def _eql_result(data: dict[str, Any], max_rows: int) -> QueryResult:

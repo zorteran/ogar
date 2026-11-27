@@ -30,6 +30,10 @@ BlockedAliases = Callable[[Operation, str | None], Awaitable[list[str]]]
 PopulatedFields = Callable[[str], Awaitable[Sequence[str]]]
 
 
+#: what ``esql_unavailable_on`` returns for a backend that has no ES|QL at all
+NO_ESQL_BACKEND = "this backend"
+
+
 def remote_aliases(targets: str | Sequence[str]) -> set[str]:
     """Aliases of the remote clusters named by ``alias:index`` targets."""
     parts = targets.split(",") if isinstance(targets, str) else targets
@@ -64,6 +68,18 @@ class EventService:
         except KeyError:
             return "auto"
 
+    async def esql_unavailable_on(
+        self, ctx: QueryContext, source: str, targets: str | Sequence[str]
+    ) -> str:
+        """Where ES|QL cannot be used for this call, for a message: the remote clusters where
+        discovery saw it refused, else the backend as a whole ("this backend"), as on OpenSearch
+        which has no ES|QL. Empty when it can."""
+        caps = await self._query.backend_capabilities(source)
+        if QueryLanguage.ESQL not in caps.languages:
+            return NO_ESQL_BACKEND
+        blocked = await self.blocked_clusters(ctx.operation, source, targets)
+        return ", ".join(blocked or sorted(remote_aliases(targets)))
+
     async def blocked_clusters(
         self, operation: Operation, source: str, targets: str | Sequence[str]
     ) -> list[str]:
@@ -87,14 +103,17 @@ class EventService:
     ) -> bool:
         """Must this call go through plain search instead of ES|QL? Decided by code: the
         source's ``remote_query`` setting, then what discovery (or an earlier licence refusal
-        recorded in ``refused``) says about ES|QL on the remote clusters the call targets."""
+        recorded in ``refused``) says about ES|QL on the remote clusters the call targets.
+        A backend that has no ES|QL at all but runs the envelope (OpenSearch) always searches."""
+        caps = await self._query.backend_capabilities(source)
+        if QueryLanguage.DSL not in caps.languages:
+            return False
+        if QueryLanguage.ESQL not in caps.languages:
+            return True
         if not remote_aliases(targets):
             return False
         mode = self.remote_mode(source)
         if mode == "esql":
-            return False
-        caps = await self._query.backend_capabilities(source)
-        if QueryLanguage.DSL not in caps.languages:
             return False
         if mode == "search" or (refused is not None and source in refused):
             return True

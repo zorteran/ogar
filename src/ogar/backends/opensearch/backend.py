@@ -12,6 +12,7 @@ from typing import Any
 
 import httpx
 
+from ogar.backends import search_envelope as envelope
 from ogar.backends.base import (
     DATASET_SAMPLE_SIZE,
     MAX_SAMPLED_DATASETS,
@@ -63,6 +64,48 @@ class OpenSearchBackend:
             extra_headers=headers,
             transport=transport,
         )
+        self._caps: Capabilities | None = None
+
+    async def _post(self, path: str, body: dict[str, Any], timeout_s: float) -> httpx.Response:
+        return await self._http.request("POST", path, json=body, timeout_s=timeout_s)
+
+    async def _recount(
+        self,
+        path: str,
+        search: dict[str, Any],
+        by: list[str],
+        keys: list[dict[str, Any]],
+        timeout_s: float,
+    ) -> list[int]:
+        """Exact documents per composite bucket.
+
+        OpenSearch's ``composite`` counts a document once per *value occurrence* for numeric,
+        boolean and date doc values, so ``sizes: [7, 7, 300]`` puts the document twice into the
+        bucket of 7 (Elasticsearch counts it once). One ``filters`` aggregation over the page's
+        keys, with the query of the search, gives the document count the other engine reports.
+        """
+
+        def clause(key: dict[str, Any]) -> dict[str, Any]:
+            return {
+                "bool": {
+                    "filter": [
+                        {"term": {f: {"value": key[f]}}} for f in by if key.get(f) is not None
+                    ],
+                    "must_not": [{"exists": {"field": f}} for f in by if key.get(f) is None],
+                }
+            }
+
+        body = {
+            "size": 0,
+            "track_total_hits": False,
+            "query": search["query"],
+            "aggs": {
+                "c": {"filters": {"filters": {str(i): clause(k) for i, k in enumerate(keys)}}}
+            },
+        }
+        data = await self._json("POST", path, json=body, timeout_s=timeout_s)
+        found = data.get("aggregations", {}).get("c", {}).get("buckets", {})
+        return [int(found[str(i)]["doc_count"]) for i in range(len(keys))]
 
     async def _json(self, method: str, path: str, **kw: Any) -> dict[str, Any]:
         response = await self._http.request(method, path, **kw)
@@ -72,13 +115,16 @@ class OpenSearchBackend:
         return data
 
     async def capabilities(self) -> Capabilities:
-        info = await self._json("GET", "/")
-        return Capabilities(
-            backend=self.name,
-            version=str(info.get("version", {}).get("number")),
-            languages=(QueryLanguage.PPL,),
-            dry_run=True,
-        )
+        if self._caps is None:
+            info = await self._json("GET", "/")
+            self._caps = Capabilities(
+                backend=self.name,
+                version=str(info.get("version", {}).get("number")),
+                # PPL for free text; the search envelope (ADR-015) for the structured tools
+                languages=(QueryLanguage.PPL, QueryLanguage.DSL),
+                dry_run=True,
+            )
+        return self._caps
 
     async def remote_clusters(self) -> list[RemoteClusterInfo]:
         """Not implemented: OpenSearch cross-cluster search (``cluster:index``) exists, but PPL
@@ -119,6 +165,8 @@ class OpenSearchBackend:
         return " | ".join(parts)
 
     async def validate(self, request: QueryRequest) -> ValidationResult:
+        if request.language is QueryLanguage.DSL:
+            return await envelope.validate(self._post, request, self._cfg.timestamp_field)
         response = await self._http.request(
             "POST", "/_plugins/_ppl/_explain", json={"query": self._query(request, limit=None)}
         )
@@ -131,6 +179,10 @@ class OpenSearchBackend:
         return ValidationResult(ok=True)
 
     async def execute(self, request: QueryRequest) -> QueryResult:
+        if request.language is QueryLanguage.DSL:
+            return await envelope.execute(
+                self._post, request, self._cfg.timestamp_field, recount=self._recount
+            )
         response = await self._http.request(
             "POST",
             "/_plugins/_ppl",
