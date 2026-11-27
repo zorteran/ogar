@@ -1092,3 +1092,19 @@ def test_cli_finding_review_and_fact_decisions(tmp_path: Any) -> None:
     )  # fmt: skip
     assert "fact drafts offered (none created" in offered.output
     assert "no facts" in run(cli, ["asset", "fact", "list", "--status", "rejected", *cfg]).output
+
+
+def test_hypothesis_fact_context_is_a_label_computed_from_pinned_facts() -> None:
+    from ogar.graphs.kinds import hypothesis_fact_context
+
+    findings = [
+        {"hypothesis_id": "h1", "context_facts": ["bbbb", "aaaa"]},
+        {"hypothesis_id": "h1", "context_facts": ["aaaa"]},
+        {"hypothesis_id": "h2", "context_facts": []},
+        {"hypothesis_id": "h3", "context_facts": ["cccc"]},
+        {"hypothesis_id": "h3"},
+    ]
+    assert hypothesis_fact_context("h1", findings) == (["aaaa", "bbbb"], True)
+    assert hypothesis_fact_context("h2", findings) == ([], False)
+    assert hypothesis_fact_context("h3", findings) == (["cccc"], False)  # only some findings
+    assert hypothesis_fact_context("h4", findings) == ([], False)  # no findings at all

@@ -109,10 +109,17 @@ function hypothesisCard(ctx, m, hyp, selected) {
   const p = hyp.props;
   const gaps = m.gapsOf(hyp);
   const intents = m.kids(hyp);
+  // analyst facts pinned to this hypothesis' findings: a label for the reader, never a verdict
+  const mine = m.of("finding").filter((f) => f.props.hypothesis_id === hyp.id);
+  const withFacts = mine.filter((f) => (f.props.context_facts || []).length);
+  const known = p.status === "supported" && withFacts.length
+    ? h("span", { class: "badge tone-amber", title: t(withFacts.length === mine.length ? "mission.known_context_all" : "mission.known_context_some") }, icon("knowledge"), t("mission.known_context"))
+    : null;
   return h("article", { class: ["hyp", `verdict-${p.status}`], "aria-label": `${tk("kind", "hypothesis")} ${hyp.ref}` },
     h("header", { class: "hyp-head", ...navAttrs(ctx, hyp, selected) },
       h("div", { class: "row wrapping" }, ui.badge("verdict", p.status), h("span", { class: "mono faint" }, hyp.ref), techniques(ctx, p.technique_ids),
         gaps.length ? h("span", { class: "badge tone-violet", title: t("mission.gaps_limit") }, icon("eyeoff"), tn("n.gaps", gaps.length)) : null,
+        known,
         h("span", { class: "spacer" }), ui.actor(hyp.created_by)),
       h("p", { class: "hyp-statement" }, p.statement)),
     p.conclusion_reason ? h("div", { class: "hyp-reason" }, h("h4", {}, t("mission.reason")), h("p", { class: "wrap" }, p.conclusion_reason)) : null,

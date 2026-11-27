@@ -7,7 +7,7 @@ model registered here, and computes the dedup key in code (never taken from an a
 from __future__ import annotations
 
 import ipaddress
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from enum import StrEnum
 from typing import Any, Literal
 
@@ -595,3 +595,15 @@ EDGE_KINDS = frozenset(
         "promotes_to",
     }
 )  # fmt: skip
+
+
+def hypothesis_fact_context(
+    hypothesis_id: str, findings: Iterable[Mapping[str, Any]]
+) -> tuple[list[str], bool]:
+    """Analyst facts the findings of one hypothesis touch: ``(fact refs, every finding has one)``.
+
+    Computed from what the program pinned to each finding (``context_facts``); shown as a label
+    next to the verdict. It is context for the reader and never an input to the verdict."""
+    mine = [f for f in findings if f.get("hypothesis_id") == hypothesis_id]
+    refs = sorted({ref for f in mine for ref in f.get("context_facts") or []})
+    return refs, bool(mine) and all(f.get("context_facts") for f in mine)

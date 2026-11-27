@@ -128,7 +128,12 @@ class LdapDirectory:
                         dn, groups = self._entry(conn, user_dn, BASE, "(objectClass=*)")
                     else:  # bound by UPN: find the entry that is "me"
                         base = cfg.user_search_base or _base_from_upn(user_dn)
-                        flt = f"(userPrincipalName={escape_filter_chars(user_dn)})"
+                        # Active Directory accepts user@domain also when the account has no
+                        # userPrincipalName attribute (the implicit UPN is sAMAccountName@domain)
+                        flt = (
+                            f"(|(userPrincipalName={escape_filter_chars(user_dn)})"
+                            f"(sAMAccountName={escape_filter_chars(username)}))"
+                        )
                         dn, groups = self._entry(conn, base, SUBTREE, flt)
                 except LookupError:
                     return None

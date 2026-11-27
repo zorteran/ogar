@@ -30,6 +30,20 @@ podpięcia LDAP/AD).
   w testach jednostkowych tego nie pokazywała. Poprawione; pilnuje tego test integracyjny.
   **Niesprawdzone:** prawdziwe Active Directory (UPN, `sAMAccountName`, grupy zagnieżdżone),
   udane połączenie LDAPS z zaufanym certyfikatem (lab ma tylko samopodpisany).
+- **LAB (Active Directory — GOAD, DC `sevenkingdoms.local`, Windows Server):** logowanie przez
+  API OGAR-a kont domenowych w obu trybach (UPN `{username}@domena` oraz wyszukanie po
+  `sAMAccountName` kontem do odczytu), rola z grup (`Lannister` → analityk, `Domain Admins` →
+  admin, najwyższa wygrywa), złe i puste hasło, nieznany użytkownik, wzorce i wstrzyknięcia
+  w nazwie — odrzucone. **LDAPS i StartTLS z weryfikacją certyfikatu** wobec CA domeny: działa;
+  bez CA albo po adresie IP — odmowa. **Błąd znaleziony na AD:** konta bez atrybutu
+  `userPrincipalName` (logowanie niejawnym UPN) nie były odnajdywane po zalogowaniu — wpis jest
+  teraz szukany po UPN albo `sAMAccountName`. Po próbie maszyna wyłączona i cofnięta do stanu
+  sprzed testu. **Niesprawdzone:** grupy zagnieżdżone i grupa podstawowa (nie są w `memberOf`),
+  las z wieloma domenami.
+- **Etykieta „znany kontekst" przy werdykcie** (uzupełnienie ADR-016): fakt nadal nie zmienia
+  werdyktu, ale przy hipotezie „potwierdzonej", której ustalenia mają przypięte aktywne fakty,
+  raport i UI pokazują, które to fakty. Liczy to program. **LAB:** raport misji o skanowaniu
+  przebudowany — etykieta wskazuje fakt o stacji administratora 192.0.2.200.
 - **Emulacja: katalog Atomic Red Team i runner SSH — z TEST na LAB.**
   `scripts/fetch_offline_bundle.sh --with-atomics | --atomics-only` pobiera same definicje testów
   (YAML, bez binariów; commit zapisany w `atomics/COMMIT`). OGAR wczytał 1938 testów z 353

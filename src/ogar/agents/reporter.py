@@ -18,7 +18,7 @@ from ogar.agents.loop import run_agent
 from ogar.backends.base import QueryLanguage, QueryRequest
 from ogar.db.models import AgentStepRow, QueryLedgerRow, as_utc
 from ogar.domain.models import Operation, TimeRange
-from ogar.graphs.kinds import finding_match_key
+from ogar.graphs.kinds import finding_match_key, hypothesis_fact_context
 from ogar.hunt.service import Snapshot, short
 from ogar.llm.client import LLMError
 
@@ -37,6 +37,12 @@ L = {
         "technique": "Techniki",
         "verdict": "Werdykt",
         "reason": "Uzasadnienie",
+        "known_context_all": "Znany kontekst: każde ustalenie tej hipotezy obejmuje obiekt opisany "
+        "faktem analityka",
+        "known_context_some": "Znany kontekst: część ustaleń tej hipotezy obejmuje obiekty opisane "
+        "faktami analityków",
+        "known_context_note": "Werdykt mówi, czy przewidziana aktywność wystąpiła, a nie czy jest "
+        "złośliwa. Fakt niczego nie rozstrzyga: porównaj ustalenia z oczekiwanym zachowaniem.",
         "intents": "Wykonane intencje",
         "queries": "Zapytania",
         "findings": "Ustalenia (findings)",
@@ -83,6 +89,13 @@ L = {
         "technique": "Techniques",
         "verdict": "Verdict",
         "reason": "Reason",
+        "known_context_all": "Known context: every finding of this hypothesis includes an entity "
+        "described by an analyst fact",
+        "known_context_some": "Known context: some findings of this hypothesis include entities "
+        "described by analyst facts",
+        "known_context_note": "The verdict says whether the predicted activity occurred, not "
+        "whether it is malicious. A fact decides nothing: compare the findings with the expected "
+        "behaviour.",
         "intents": "Intents executed",
         "queries": "Queries",
         "findings": "Findings",
@@ -245,6 +258,11 @@ async def build_report(deps: Deps, operation: Operation, mission_id: uuid.UUID) 
             f"{t['telemetry']}: {', '.join(p['data_sources']) or t['none']}",
         ]
     out += ["", f"## {t['execute']}", ""]
+    findings = snapshot.of("finding")
+    context_refs = {r for f in findings for r in f.props.get("context_facts", [])}
+    context_facts = {
+        f.ref: f for f in await deps.knowledge.facts_by_refs(operation.environment, context_refs)
+    }
     for hyp in snapshot.of("hypothesis"):
         p = hyp.props
         out += [
@@ -255,6 +273,20 @@ async def build_report(deps: Deps, operation: Operation, mission_id: uuid.UUID) 
             f"**{t['reason']}:** {p.get('conclusion_reason') or t['none']}",
             "",
         ]
+        # a label next to the verdict, computed by the program: which analyst facts the
+        # hypothesis' findings touch. It never changes the verdict (ADR-013, ADR-016).
+        refs, covered = hypothesis_fact_context(str(hyp.id), [f.props for f in findings])
+        known = [
+            context_facts[r] for r in refs if r in context_facts and not context_facts[r].revoked_at
+        ]
+        if p["status"] == "supported" and known:
+            label = t["known_context_all"] if covered else t["known_context_some"]
+            listed = "; ".join(
+                f'{f.subject} - "{f.statement}" ({f.author}, '
+                f"{f.created_at.date().isoformat()}, fact {f.ref})"
+                for f in known
+            )
+            out += [f"**{label}:** {listed}. {t['known_context_note']}", ""]
         mine = [i for i in intents if i.props["hypothesis_id"] == str(hyp.id)]
         if mine:
             out.append(f"**{t['intents']}:**")
@@ -274,13 +306,8 @@ async def build_report(deps: Deps, operation: Operation, mission_id: uuid.UUID) 
                 )
         out.append("")
     out += [f"## {t['act']}", "", f"### {t['findings']}", ""]
-    findings = snapshot.of("finding")
     if not findings:
         out += [f"_{t['none']}_", ""]
-    context_refs = {r for f in findings for r in f.props.get("context_facts", [])}
-    context_facts = {
-        f.ref: f for f in await deps.knowledge.facts_by_refs(operation.environment, context_refs)
-    }
     # analyst reviews of the same finding identity (also from earlier missions): an annotation
     reviews = await deps.reviews.reviews_for(
         operation.environment, [finding_match_key(f.props) for f in findings]

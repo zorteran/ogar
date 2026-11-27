@@ -72,3 +72,17 @@ wytłumaczyć własnego ustalenia.
 - Tożsamość ustalenia zależy od encji, które zapisał model; dwa przebiegi z różnym zestawem encji
   to dwa różne ustalenia i ocena się nie przeniesie. Lepiej nie rozpoznać niż rozpoznać błędnie.
 - Golden hunty dostają przypadki z faktem (`knowledge`): ten sam scenariusz bez faktu i z faktem.
+
+## Uzupełnienie 2026-11-27: etykieta „znany kontekst" przy werdykcie
+
+Eksperyment parowany (ta sama hipoteza z faktem i bez, po 3 przebiegi) pokazał, że fakt dociera do
+modelu i jest cytowany, ale werdykt hipotezy się nie zmienia: „potwierdzona" znaczy „przewidziana
+aktywność wystąpiła", nie „jest złośliwa". Decyzja właściciela: **tak zostaje** — o tym, czy
+aktywność zgodna z faktem jest niewinna, nie rozstrzyga model.
+
+Żeby raport nie wprowadzał w błąd, przy werdykcie „potwierdzona" program dopisuje etykietę
+**znany kontekst**, gdy ustalenia hipotezy mają przypięte aktywne fakty: które fakty (podmiot,
+treść, autor, data) i czy dotyczy to każdego ustalenia, czy części. Etykietę liczy kod z tego, co
+sam przypiął do ustaleń (`hypothesis_fact_context`); mówi „te ustalenia obejmują obiekty opisane
+faktami", nie „wyjaśnione". Jest w raporcie i na karcie hipotezy w UI. Fakt odwołany etykiety nie
+daje.
