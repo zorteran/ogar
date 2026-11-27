@@ -280,3 +280,16 @@ async def test_findings_listing_filters_by_review(
     assert fp["review"]["created_at"]
     assert len((await client.get(url, params={"review": "any", "limit": 1})).json()) == 1
     assert (await client.get(url, params={"review": "bogus"})).status_code == 422
+
+
+async def test_metrics_exposition(client: httpx.AsyncClient, operation: Operation) -> None:
+    response = await client.get("/metrics")
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/plain; version=0.0.4")
+    text = response.text
+    assert "# TYPE ogar_missions gauge" in text and "# TYPE ogar_queries_total counter" in text
+    assert "ogar_operations 1" in text and "ogar_build_info{version=" in text
+    # aggregates only: no operation name, host or query text may leak into a label
+    assert operation.name not in text
+    for line in text.splitlines():
+        assert line.startswith("#") or line.rsplit(" ", 1)[1].replace(".", "", 1).isdigit(), line

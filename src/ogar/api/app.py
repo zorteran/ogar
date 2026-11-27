@@ -32,6 +32,7 @@ from ogar.agents.deps import Deps
 from ogar.agents.engine import run_mission
 from ogar.agents.reporter import build_report, mission_usage
 from ogar.api import jobs
+from ogar.api import metrics as metrics_module
 from ogar.backends.base import QueryLanguage, QueryRequest
 from ogar.config import get_settings
 from ogar.coverage import engine as coverage_engine
@@ -170,6 +171,19 @@ async def healthz(request: Request) -> dict[str, str]:
     async with _deps(request).sessions() as session:
         await session.execute(text("SELECT 1"))
     return {"status": "ok"}
+
+
+@app.get("/metrics", response_class=PlainTextResponse)
+async def metrics(request: Request) -> PlainTextResponse:
+    """Prometheus exposition (pull only). Same access rule as reading the API: with token auth
+    the scraper needs a viewer token."""
+    await _authorize(request)
+    by_status: dict[str, int] = {}
+    for job in _registry(request).all():
+        by_status[job.status] = by_status.get(job.status, 0) + 1
+    async with _deps(request).sessions() as session:
+        body = await metrics_module.render(session, by_status)
+    return PlainTextResponse(body, media_type=metrics_module.CONTENT_TYPE)
 
 
 @app.get("/api/operations")

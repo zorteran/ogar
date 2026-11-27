@@ -122,6 +122,9 @@ class JobRegistry:
     def get(self, job_id: uuid.UUID) -> Job | None:
         return self._jobs.get(job_id)
 
+    def all(self) -> list[Job]:
+        return list(self._jobs.values())
+
     def for_operation(self, operation_id: uuid.UUID) -> list[Job]:
         """Newest first."""
         found = [j for j in self._jobs.values() if j.operation_id == operation_id]

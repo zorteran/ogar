@@ -227,3 +227,59 @@ jest idempotentny i weryfikuje sumy kontrolne przed zapisem.
 ## Hunty cykliczne
 
 `docker compose --profile scheduler up -d` albo cron/timer wołający `ogar schedule run-due`.
+
+## Kopia zapasowa i odtwarzanie
+
+Stan instancji to dwie rzeczy: baza PostgreSQL i katalog dowodów (`evidence.root`). Konfiguracja
+i klucze API żyją poza nimi (plik + zmienne środowiskowe) i nie trafiają do kopii.
+
+```bash
+scripts/backup.sh /srv/backups --config config.yaml
+# PostgreSQL w kontenerze: pg_dump musi być w wersji serwera
+PG_DUMP="docker exec -i ogar-postgres-1 pg_dump" scripts/backup.sh /srv/backups
+```
+
+Powstaje katalog `ogar-backup-<czas UTC>/` z `db.dump` (format custom), `evidence.tar`
+i `MANIFEST` (sumy sha256, rewizja schematu, liczby wierszy głównych tabel). Baza i dowody są
+kopiowane po kolei, nie atomowo: najlepiej robić kopię, gdy nie biegnie żadna misja. Dowód
+zapisany w trakcie zrzutu znajdzie się w archiwum bez wiersza w bazie — magazyn jest adresowany
+treścią, więc to nieszkodliwe; liczby w `MANIFEST` mogą się wtedy różnić o kilka wierszy.
+
+Odtwarzanie wyłącznie do **pustej** bazy i pustego katalogu (skrypt odmawia inaczej i niczego nie
+kasuje):
+
+```bash
+scripts/restore.sh /srv/backups/ogar-backup-20261127T092036Z \
+  --db-url postgresql://ogar:...@db:5432/ogar --evidence-root /srv/ogar/evidence
+uv run ogar db upgrade        # kopia ze starszej wersji zostanie zmigrowana w przód
+```
+
+Skrypt sprawdza sumy z `MANIFEST` przed odtworzeniem. Tabela audytu wraca razem z wyzwalaczem
+„tylko dopisywanie". Kopia zawiera wszystko, co instancja widziała (wyniki zapytań, PCAP-y
+w dowodach) — obowiązuje ją klauzula najwyższa z użytych w operacjach.
+
+## Metryki
+
+`GET /metrics` zwraca metryki w formacie tekstowym Prometheusa. Tylko odczyt na żądanie — OGAR
+niczego nigdzie nie wysyła. Dostęp jak do odczytu API: przy `api.auth: token` scraper potrzebuje
+tokenu z rolą `viewer` (`ogar user add prometheus --role viewer`).
+
+| Metryka | Znaczenie |
+|---|---|
+| `ogar_missions{status}` | misje wg stanu |
+| `ogar_queries_total{backend,language,status}` | wiersze ledgera: każde zapytanie, które dotarło do guarda, wg wyniku (`rejected_*` = odrzucone) |
+| `ogar_action_requests{status}` | akcje zapisu; `pending` = czekają na decyzję człowieka |
+| `ogar_llm_calls_total{role}`, `ogar_llm_tokens_total{role,kind}`, `ogar_llm_seconds_total{role}` | użycie modelu wg roli; `kind`: `prompt`, `prompt_cached`, `completion` |
+| `ogar_facts{status}` | fakty; `proposed` = czekają na analityka |
+| `ogar_jobs{status}` | zadania uruchomione z UI, pamiętane przez ten proces |
+
+Wartości są agregatami z bazy (poprawne po restarcie, takie same na każdej replice); etykiety nie
+niosą nazw operacji, hostów ani treści zapytań.
+
+## Kilka procesów naraz
+
+Misję prowadzi jeden proces. Próba uruchomienia tej samej misji drugi raz (API i `ogar mission
+resume`, dwie repliki API) kończy się komunikatem „mission … is already being run by another
+process" i nie zmienia stanu misji. Blokada to blokada doradcza PostgreSQL trzymana na połączeniu:
+znika razem z procesem, więc awaria nie zostawia misji zablokowanej. Decyzje o akcjach, pobieranie
+intencji przez workery i hunty cykliczne były zabezpieczone wcześniej (blokady wierszy).
