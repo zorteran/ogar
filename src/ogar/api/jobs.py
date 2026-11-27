@@ -263,6 +263,7 @@ async def _record(
     detail: dict[str, Any],
     event: str,
     actor: Actor,
+    status: str | None = None,
 ) -> None:
     async with deps.sessions() as session, session.begin():
         audit.record(
@@ -279,7 +280,7 @@ async def _record(
             kind=event,
             actor=actor,
             operation_id=job.operation_id,
-            payload={"job_id": str(job.id), "job_kind": job.kind, "status": job.status},
+            payload={"job_id": str(job.id), "job_kind": job.kind, "status": status or job.status},
         )
 
 
@@ -291,27 +292,32 @@ def _short_result(result: dict[str, Any]) -> dict[str, Any]:
 async def _execute(
     deps: Deps, op: Operation, job: Job, body: JobRequest, registry: JobRegistry, actor: Actor
 ) -> None:
+    result: dict[str, Any] | None = None
+    error: str | None = None
     try:
-        job.result = await RUNNERS[job.kind](deps, op, body, actor)
-        job.status = "done"
+        result = await RUNNERS[job.kind](deps, op, body, actor)
     except Exception as exc:
         if not isinstance(exc, DOMAIN_ERRORS):
             log.exception("job %s (%s) failed", job.id, job.kind)
-        job.error = error_message(exc)
-        job.status = "failed"
-    job.finished_at = datetime.now(UTC)
+        error = error_message(exc)
+    status: Literal["done", "failed"] = "failed" if error is not None else "done"
+    # audit first, then the visible state: whoever sees a finished job can rely on its audit row
     try:
         await _record(
             deps,
             job,
             action="job.finish",
-            outcome="ok" if job.status == "done" else "failed",
-            detail={"error": job.error} if job.error else _short_result(job.result or {}),
+            outcome="ok" if status == "done" else "failed",
+            detail={"error": error} if error else _short_result(result or {}),
             event="job.finished",
             actor=actor,
+            status=status,
         )
     except Exception:
         log.exception("job %s: audit/event write failed", job.id)
+    job.result, job.error = result, error
+    job.finished_at = datetime.now(UTC)
+    job.status = status
     registry.prune(op.id)
 
 
