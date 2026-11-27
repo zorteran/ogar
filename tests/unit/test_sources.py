@@ -15,7 +15,7 @@ from ogar.agents.deps import Deps
 from ogar.agents.loop import ToolError
 from ogar.agents.worker_tools import WorkerContext, build_worker_tools
 from ogar.attack.stix_loader import load_bundle
-from ogar.backends.base import QueryLanguage, RemoteClusterInfo
+from ogar.backends.base import BackendError, QueryLanguage, RemoteClusterInfo
 from ogar.backends.memory import MemoryNetworkBackend, MemorySiemBackend
 from ogar.backends.registry import create_siem_backend
 from ogar.config import Settings, load_settings
@@ -761,13 +761,19 @@ async def test_worker_prompt_template_has_one_from_line_per_source(
 
 
 async def test_environments_endpoint_never_exposes_connection_details(
-    multi_deps: tuple[Deps, Operation],
+    multi_deps: tuple[Deps, Operation], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import httpx
 
     from ogar.api.app import app
 
     deps, _ = multi_deps
+
+    async def down() -> None:
+        raise BackendError("authentication failed")
+
+    # a source that is down or has no key must not break the listing
+    monkeypatch.setattr(deps.query._backends["sonda"], "capabilities", down)
     app.state.deps = deps
     app.state.tasks = set()
     async with httpx.AsyncClient(

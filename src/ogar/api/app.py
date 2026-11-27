@@ -171,7 +171,7 @@ async def environments(request: Request) -> list[dict[str, Any]]:
     for env in deps.query.environments.values():
         sources = []
         for name in env.sources:
-            kind = (await deps.query.backend_capabilities(name)).backend
+            kind = deps.query.backend_name(name)
             sources.append(
                 {
                     "name": name,

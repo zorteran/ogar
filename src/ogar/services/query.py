@@ -575,6 +575,11 @@ class QueryService:
     def _default_primary(self) -> str:
         return next(iter(self._environments.values())).primary
 
+    def backend_name(self, source: str | None = None) -> str:
+        """Backend kind of a source, read from the object: no network call, so a listing
+        still renders when the source is down or its key is missing."""
+        return self._backends[source or self._default_primary()].name
+
     async def backend_capabilities(self, source: str | None = None) -> Capabilities:
         return await self._backends[source or self._default_primary()].capabilities()
 
