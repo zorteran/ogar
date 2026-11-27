@@ -435,6 +435,22 @@ class PlaybooksConfig(BaseModel):
     max_per_intent: int = Field(default=2, ge=0, le=5)
 
 
+class AlertsConfig(BaseModel):
+    """The standing alert-triage queue (``ogar.hunt.alert_queue``)."""
+
+    #: switch for the scheduled run (``ogar alerts run-due``); manual runs always work
+    enabled: bool = True
+    #: groups whose severity ranks below this are not triaged by the queue; a group without a
+    #: severity (sensor alerts have none) is always eligible
+    min_severity: Literal["low", "medium", "high", "critical"] = "low"
+    #: missions the queue may start per call
+    max_per_run: int = Field(default=3, ge=1)
+    #: missions the queue may start in any rolling 24 hours (counted from groups' ``triaged_at``)
+    max_per_day: int = Field(default=20, ge=1)
+    #: a triaged group is looked at again only after this many hours AND when newer alerts came
+    retriage_hours: int = Field(default=24, ge=1)
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="OGAR_", env_nested_delimiter="__", extra="forbid")
 
@@ -460,6 +476,7 @@ class Settings(BaseSettings):
     knowledge: KnowledgeConfig = Field(default_factory=KnowledgeConfig)
     inventory: InventoryConfig = Field(default_factory=InventoryConfig)
     playbooks: PlaybooksConfig = Field(default_factory=PlaybooksConfig)
+    alerts: AlertsConfig = Field(default_factory=AlertsConfig)
 
     @model_validator(mode="after")
     def _sources_and_environments(self) -> Settings:

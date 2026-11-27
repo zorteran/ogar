@@ -506,7 +506,14 @@ class MemorySiemBackend:
             return [reduce(rows)], names
         groups: dict[tuple[Any, ...], list[Doc]] = {}
         for doc in rows:
-            groups.setdefault(tuple(doc.get(b) for b in by_fields), []).append(doc)
+            # a multi-valued BY field puts the document into one group per value, like ES|QL
+            keys: list[tuple[Any, ...]] = [()]
+            for b in by_fields:
+                cell = doc.get(b)
+                values = (cell or [None]) if isinstance(cell, list) else [cell]
+                keys = [(*k, v) for k in keys for v in values]
+            for key in keys:
+                groups.setdefault(key, []).append(doc)
         ordered = sorted(groups.items(), key=lambda kv: (-len(kv[1]), str(kv[0])))
         return [reduce(group) | dict(zip(by_fields, key, strict=True)) for key, group in ordered], [
             *names,

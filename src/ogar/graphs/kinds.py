@@ -269,6 +269,48 @@ def asset_profile_key(entity: str, label: str) -> str:
     return f"{entity.strip().lower()}|{label.strip().lower()}"
 
 
+AlertGroupKind = Literal["detection_engine", "sensor", "log_rule"]
+AlertGroupState = Literal["new", "triaging", "triaged", "failed"]
+AlertVerdict = Literal["true_positive", "false_positive", "needs_review"]
+
+
+def alert_group_key(kind: str, signature: str, entity: str) -> str:
+    """One group = one signature (of one field kind) on one entity. Computed by code."""
+    return f"{kind}|{_digest(signature)}|{entity.strip().lower()}"
+
+
+class AlertGroup(Props):
+    """One alert signature on one host (or address): the unit of the standing triage queue.
+
+    Lives in the environment graph, scope = operation id. Counts and times come from the
+    SIEM (``ogar.hunt.alert_queue.sync``); ``state`` / ``verdict`` are written by the queue.
+    OGAR never changes the alert in the SIEM: this node is OGAR's own bookkeeping."""
+
+    signature: str
+    kind: AlertGroupKind
+    entity: str
+    entity_kind: Literal["host", "ip", "none"]
+    count: int = 0
+    first_seen: str
+    last_seen: str
+    severity: str = "unknown"
+    technique_ids: list[str] = Field(default_factory=list)
+    state: AlertGroupState = "new"
+    mission_id: str | None = None
+    verdict: AlertVerdict | None = None
+    verdict_reason: str | None = None
+    triaged_at: str | None = None
+    #: ``last_seen`` of the group when it was triaged (newer alerts later = reason to reopen)
+    triaged_last_seen: str | None = None
+    #: ledger row of the sync query that produced the counts (short id)
+    ledger_id: str | None = None
+    #: error class and message of a failed triage
+    error: str | None = None
+
+    def dedup_key(self) -> str:
+        return alert_group_key(self.kind, self.signature, self.entity)
+
+
 class NetworkSegment(Props):
     name: str
     cidrs: list[str] = Field(default_factory=list)
@@ -568,6 +610,7 @@ NODE_KINDS: dict[Graph, dict[str, type[Props]]] = {
         "host_inventory": HostInventory,
         "baseline": Baseline,
         "asset_profile": AssetProfile,
+        "alert_group": AlertGroup,
         "existing_rule": ExistingRule,
     },
     Graph.THREAT: {

@@ -27,7 +27,8 @@ from ogar.dco.directory_sync import sync_inventory_from_directory
 from ogar.dco.inventory import InventoryError
 from ogar.detection.engineer import DetectionError, engineer_detection
 from ogar.domain.models import Actor, Operation, TimeRange
-from ogar.hunt import events
+from ogar.hunt import alert_queue, events
+from ogar.hunt.alerts import AlertError
 from ogar.services.query import SourceError
 
 log = logging.getLogger("ogar.api.jobs")
@@ -37,7 +38,7 @@ KEEP_PER_OPERATION = 50
 MAX_ERROR_CHARS = 500
 
 #: errors whose message is meant for the analyst and is stored verbatim
-DOMAIN_ERRORS = (SourceError, DetectionError, BackendError, InventoryError)
+DOMAIN_ERRORS = (SourceError, DetectionError, BackendError, InventoryError, AlertError)
 
 _Source = Annotated[str, Field(min_length=1, max_length=128)]
 
@@ -90,8 +91,24 @@ class InventorySyncJob(_Body):
     directories: list[_Source] | None = Field(default=None, max_length=20)
 
 
+class AlertSyncJob(_Body):
+    """Read the alerts of the operation window into alert groups (read-only)."""
+
+    kind: Literal["alert_sync"]
+
+
+class AlertTriageJob(_Body):
+    """Triage alert groups: the queue (sync, then the most urgent ``new`` groups within the
+    budgets), or just ``group`` (id or id prefix) when given."""
+
+    kind: Literal["alert_triage"]
+    limit: int | None = Field(default=None, ge=1, le=50)
+    group: str | None = Field(default=None, pattern=r"^[0-9a-fA-F-]{4,36}$")
+
+
 JobRequest = Annotated[
-    IocSweepJob | BaselineJob | DetectionJob | InventorySyncJob, Field(discriminator="kind")
+    IocSweepJob | BaselineJob | DetectionJob | InventorySyncJob | AlertSyncJob | AlertTriageJob,
+    Field(discriminator="kind"),
 ]
 
 
@@ -252,6 +269,22 @@ async def _run_inventory_sync(
     return result.model_dump(mode="json")
 
 
+async def _run_alert_sync(
+    deps: Deps, op: Operation, body: AlertSyncJob, actor: Actor
+) -> dict[str, Any]:
+    return (await alert_queue.sync(deps, op, actor)).model_dump(mode="json")
+
+
+async def _run_alert_triage(
+    deps: Deps, op: Operation, body: AlertTriageJob, actor: Actor
+) -> dict[str, Any]:
+    if body.group is not None:  # by hand: the mission is the analyst's, not the queue's
+        run = await alert_queue.triage_one(deps, op, body.group, actor)
+    else:
+        run = await alert_queue.triage_next(deps, op, actor, body.limit)
+    return run.model_dump(mode="json")
+
+
 def _utc(ts: datetime) -> datetime:
     return ts if ts.tzinfo else ts.replace(tzinfo=UTC)
 
@@ -261,6 +294,8 @@ RUNNERS: dict[str, Callable[[Deps, Operation, Any, Actor], Awaitable[dict[str, A
     "baseline": _run_baseline,
     "detection": _run_detection,
     "inventory_sync": _run_inventory_sync,
+    "alert_sync": _run_alert_sync,
+    "alert_triage": _run_alert_triage,
 }
 
 

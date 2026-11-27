@@ -1,0 +1,813 @@
+"""The standing alert-triage queue.
+
+An *alert group* is one signature on one host (or source address): the unit an analyst would
+pick up. ``sync`` reads the alerts of the operation window (a few grouped, read-only queries
+through ``QueryService.run``) and keeps one ``alert_group`` node per group in the environment
+graph. ``triage_next`` works the ``new`` groups off one at a time, within budgets, by running the
+ordinary mission engine on each; the verdict is computed by code from the mission's hypotheses.
+
+OGAR only ever *reads* alerts. Nothing here changes an alert's status in the SIEM: the group's
+``state`` / ``verdict`` are OGAR's own bookkeeping.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import uuid
+from contextlib import suppress
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+
+from ogar.agents import roles
+from ogar.agents.deps import Deps
+from ogar.agents.engine import MissionRun, run_mission
+from ogar.agents.reporter import build_report
+from ogar.attack.stix_loader import TechniqueStatus, validate_technique_id
+from ogar.audit import log as audit
+from ogar.backends.base import QueryLanguage
+from ogar.db.models import GraphNodeRow, MissionRow
+from ogar.db.session import SessionFactory
+from ogar.domain.models import Actor, Operation, QueryContext
+from ogar.graphs import store
+from ogar.graphs.kinds import (
+    AlertGroup,
+    AlertGroupKind,
+    AlertGroupState,
+    AlertVerdict,
+    Graph,
+    alert_group_key,
+)
+from ogar.hunt.alerts import AlertError, alert_fields, alert_mission_input
+from ogar.hunt.lease import QueueBusyError, queue_lease
+from ogar.hunt.service import short
+
+log = logging.getLogger("ogar.hunt.alert_queue")
+
+#: the actor of missions started by the queue and of its scheduled sync
+ALERT_TRIAGE = Actor(type="system", id="alert-triage")
+
+KIND_OF: dict[str, AlertGroupKind] = {
+    "kibana.alert.rule.name": "detection_engine",
+    "suricata.eve.alert.signature": "sensor",
+    "rule.name": "log_rule",
+}
+FIELD_OF: dict[str, str] = {kind: field for field, kind in KIND_OF.items()}
+KIBANA_SEVERITY = "kibana.alert.severity"
+KIBANA_TECHNIQUE = "kibana.alert.rule.threat.technique.id"
+#: a group with this severity is always eligible (sensor alerts carry none)
+UNKNOWN = "unknown"
+#: queue order: most severe first
+SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, UNKNOWN: 4}
+MIN_SEVERITY_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+MAX_REASON_CHARS = 400
+MAX_ERROR_CHARS = 400
+SYNC_ROW_LIMIT = 10_000
+
+
+class AlertQueueError(AlertError):
+    pass
+
+
+# ------------------------------------------------------------------ results
+
+
+class SyncResult(BaseModel):
+    #: another run holds the queue; nothing was done
+    busy: bool = False
+    groups: int = 0
+    new: int = 0
+    updated: int = 0
+    reopened: int = 0
+    queries: int = 0
+    ledger_ids: list[str] = Field(default_factory=list)
+    #: signature fields whose query failed (the other fields were still synced)
+    errors: list[str] = Field(default_factory=list)
+
+
+class GroupOutcome(BaseModel):
+    group: str
+    ref: str
+    signature: str
+    entity: str
+    state: AlertGroupState
+    verdict: AlertVerdict | None = None
+    verdict_reason: str | None = None
+    mission_id: str | None = None
+    error: str | None = None
+
+
+class Skipped(BaseModel):
+    group: str
+    ref: str
+    signature: str
+    entity: str
+    #: ``severity`` (below alerts.min_severity), ``run_budget`` or ``day_budget``
+    reason: str
+
+
+class QueueRun(BaseModel):
+    busy: bool = False
+    sync: SyncResult | None = None
+    triaged: list[GroupOutcome] = Field(default_factory=list)
+    skipped: list[Skipped] = Field(default_factory=list)
+    #: missions started in the last 24 hours, including this run; the daily cap
+    day_used: int = 0
+    day_max: int = 0
+
+
+@dataclass(frozen=True)
+class GroupRecord:
+    id: uuid.UUID
+    props: AlertGroup
+    classification: str
+    created_at: datetime
+    updated_at: datetime
+
+    @property
+    def ref(self) -> str:
+        return short(self.id)
+
+
+# ------------------------------------------------------------------ small helpers
+
+
+def _utc(ts: datetime) -> datetime:
+    return ts.astimezone(UTC) if ts.tzinfo else ts.replace(tzinfo=UTC)
+
+
+def _iso(value: Any) -> str | None:
+    """A timestamp cell as normalised UTC ISO text (None when it cannot be read)."""
+    if isinstance(value, datetime):
+        return _utc(value).isoformat()
+    if isinstance(value, str) and value:
+        try:
+            return _utc(datetime.fromisoformat(value.replace("Z", "+00:00"))).isoformat()
+        except ValueError:
+            return None
+    return None
+
+
+def parse_ts(value: str | None) -> datetime | None:
+    return datetime.fromisoformat(value) if value else None
+
+
+def _when(value: str) -> datetime:
+    return datetime.fromisoformat(value)
+
+
+def _record(row: GraphNodeRow) -> GroupRecord:
+    return GroupRecord(
+        id=row.id,
+        props=AlertGroup.model_validate(row.props),
+        classification=row.classification,
+        created_at=_utc(row.created_at),
+        updated_at=_utc(row.updated_at),
+    )
+
+
+def _severity(value: Any) -> str:
+    text = str(value or "").strip().lower()
+    return text if text in MIN_SEVERITY_RANK else UNKNOWN
+
+
+def _cut(text: str, limit: int) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _cell(row: dict[str, Any], name: str) -> Any:
+    value = row.get(name)
+    return value[0] if isinstance(value, list) and value else value
+
+
+# ------------------------------------------------------------------ reading groups
+
+
+async def list_groups(
+    sessions: SessionFactory,
+    operation: Operation,
+    *,
+    state: str | None = None,
+    verdict: str | None = None,
+    limit: int | None = None,
+) -> list[GroupRecord]:
+    """Groups of the operation, newest ``last_seen`` first."""
+    async with sessions() as session:
+        rows = await store.nodes(
+            session, graph=Graph.ENV, scope=str(operation.id), kind="alert_group"
+        )
+    found = [_record(r) for r in rows]
+    if state is not None:
+        found = [g for g in found if g.props.state == state]
+    if verdict is not None:
+        found = [g for g in found if g.props.verdict == verdict]
+    epoch = datetime.min.replace(tzinfo=UTC)
+    found.sort(key=lambda g: (parse_ts(g.props.last_seen) or epoch, g.props.count), reverse=True)
+    return found if limit is None else found[:limit]
+
+
+async def get_group(sessions: SessionFactory, operation: Operation, ref: str) -> GroupRecord:
+    """A group by its full id or by a hex prefix of it (4+ characters)."""
+    needle = ref.strip().lower().replace("-", "")
+    if len(needle) < 4 or any(c not in "0123456789abcdef" for c in needle):
+        raise AlertQueueError(f"{ref!r} is not a group id (give 4-32 hex characters)")
+    matches = [g for g in await list_groups(sessions, operation) if g.id.hex.startswith(needle)]
+    if not matches:
+        raise AlertQueueError(f"no alert group {ref!r} in this operation")
+    if len(matches) > 1:
+        raise AlertQueueError(f"{ref!r} matches {len(matches)} groups; give more characters")
+    return matches[0]
+
+
+async def group_views(sessions: SessionFactory, records: list[GroupRecord]) -> list[dict[str, Any]]:
+    """The JSON shape of the API: every prop of the group, plus ``mission`` (id, status)."""
+    ids = [uuid.UUID(g.props.mission_id) for g in records if g.props.mission_id]
+    statuses: dict[str, str] = {}
+    if ids:
+        async with sessions() as session:
+            result = await session.execute(
+                select(MissionRow.id, MissionRow.status).where(MissionRow.id.in_(ids))
+            )
+            statuses = {str(i): s for i, s in result.all()}
+    out: list[dict[str, Any]] = []
+    for g in records:
+        mid = g.props.mission_id
+        out.append(
+            {
+                "id": str(g.id),
+                "ref": g.ref,
+                "classification": g.classification,
+                "created_at": g.created_at,
+                "updated_at": g.updated_at,
+                **g.props.model_dump(mode="json"),
+                "mission": {"id": mid, "status": statuses[mid]} if mid in statuses else None,
+            }
+        )
+    return out
+
+
+# ------------------------------------------------------------------ sync
+
+
+@dataclass
+class _Seen:
+    """What the queries said about one group, merged over their rows."""
+
+    signature: str
+    kind: AlertGroupKind
+    entity: str
+    entity_kind: str
+    first_seen: str
+    last_seen: str
+    severity: str = UNKNOWN
+    techniques: set[str] | None = None
+    ledger_id: str = ""
+    #: documents per (host, address, severity) partition: rows split by technique repeat
+    #: the same documents, so a partition counts once (its largest row)
+    parts: dict[tuple[str, str, str], int] | None = None
+
+    @property
+    def count(self) -> int:
+        return sum((self.parts or {}).values())
+
+
+def _entity(host: Any, address: Any) -> tuple[str, str]:
+    if host not in (None, ""):
+        return str(host), "host"
+    if address not in (None, ""):
+        return str(address), "ip"
+    return "-", "none"
+
+
+def _sync_query(operation: Operation, field: str, known: dict[str, Any]) -> str:
+    """The grouped query of one signature field and its BY columns."""
+    kind = KIND_OF[field]
+    by = [field]
+    by += [f for f in ("host.name",) if f in known]
+    if kind != "detection_engine" and "source.ip" in known:
+        by.append("source.ip")
+    if kind == "detection_engine":
+        by += [f for f in (KIBANA_SEVERITY, KIBANA_TECHNIQUE) if f in known]
+    where = f"{field} IS NOT NULL"
+    if kind == "log_rule":  # alerts that already have a better-named signature field
+        where += "".join(
+            f" AND {other} IS NULL"
+            for other in ("kibana.alert.rule.name", "suricata.eve.alert.signature")
+            if other in known
+        )
+    return (
+        f"FROM {', '.join(operation.scope.index_patterns)} | WHERE {where} "
+        "| STATS count = COUNT(*), first_seen = MIN(@timestamp), last_seen = MAX(@timestamp) "
+        f"BY {', '.join(by)} | SORT count DESC | LIMIT {SYNC_ROW_LIMIT}"
+    )
+
+
+async def _read_groups(
+    deps: Deps, operation: Operation, actor: Actor, result: SyncResult
+) -> dict[str, _Seen]:
+    fields = await alert_fields(deps.query, operation)
+    if not fields:
+        raise AlertError("no alert signature field found in scope (looked for rule.name etc.)")
+    known = await deps.query.fields_for(operation)
+    ctx = QueryContext(operation=operation, actor=actor)
+    seen: dict[str, _Seen] = {}
+    for field in fields:
+        text = _sync_query(operation, field, known)
+        outcome = await deps.query.run(ctx, language=QueryLanguage.ESQL, text=text, analytic=True)
+        result.queries += 1
+        result.ledger_ids.append(str(outcome.ledger_id)[:8])
+        if not outcome.ok or outcome.evidence_ref is None:
+            result.errors.append(f"{field}: {outcome.reason or 'alert query failed'}"[:300])
+            continue
+        kind = KIND_OF[field]
+        columns, rows = deps.query.load_rows(outcome.evidence_ref)
+        for raw in rows:
+            row = dict(zip(columns, raw, strict=False))
+            signature = str(_cell(row, field) or "").strip()
+            first, last = _iso(row.get("first_seen")), _iso(row.get("last_seen"))
+            if not signature or first is None or last is None:
+                continue
+            entity, entity_kind = _entity(row.get("host.name"), row.get("source.ip"))
+            key = alert_group_key(kind, signature, entity)
+            group = seen.get(key)
+            if group is None:
+                group = seen[key] = _Seen(
+                    signature=signature,
+                    kind=kind,
+                    entity=entity,
+                    entity_kind=entity_kind,
+                    first_seen=first,
+                    last_seen=last,
+                    techniques=set(),
+                    ledger_id=str(outcome.ledger_id)[:8],
+                    parts={},
+                )
+            assert group.parts is not None and group.techniques is not None
+            group.first_seen = min(group.first_seen, first, key=_when)
+            group.last_seen = max(group.last_seen, last, key=_when)
+            part = (
+                str(row.get("host.name") or ""),
+                str(row.get("source.ip") or ""),
+                _severity(_cell(row, KIBANA_SEVERITY)),
+            )
+            group.parts[part] = max(group.parts.get(part, 0), int(row.get("count") or 0))
+            sev = part[2]
+            if SEVERITY_ORDER[sev] < SEVERITY_ORDER[group.severity]:
+                group.severity = sev
+            technique = _cell(row, KIBANA_TECHNIQUE)
+            if technique:
+                group.techniques.add(str(technique))
+    if not seen and result.errors and result.queries == len(result.errors):
+        raise AlertError(result.errors[0])
+    return seen
+
+
+async def _valid_techniques(deps: Deps, wanted: set[str]) -> dict[str, str]:
+    """Technique ids the local ATT&CK bundle knows (anti-hallucination applies to rules too)."""
+    out: dict[str, str] = {}
+    if not wanted:
+        return out
+    async with deps.sessions() as session:
+        for tid in sorted(wanted):
+            if await validate_technique_id(session, tid) is TechniqueStatus.VALID:
+                out[tid] = tid.strip().upper()
+    return out
+
+
+async def _sync(deps: Deps, operation: Operation, actor: Actor, now: datetime) -> SyncResult:
+    result = SyncResult()
+    seen = await _read_groups(deps, operation, actor, result)
+    valid = await _valid_techniques(
+        deps, {t for g in seen.values() for t in (g.techniques or set())}
+    )
+    cooldown = timedelta(hours=deps.settings.alerts.retriage_hours)
+    scope = str(operation.id)
+    async with deps.sessions() as session, session.begin():
+        existing = {
+            r.dedup_key: r
+            for r in await store.nodes(session, graph=Graph.ENV, scope=scope, kind="alert_group")
+        }
+        changed: list[AlertGroup] = []
+        # a run that died hard (kill -9) leaves "triaging" behind; we hold the queue, so no
+        # one is triaging: it failed
+        for row in existing.values():
+            old = AlertGroup.model_validate(row.props)
+            if old.state == "triaging":
+                stale = old.model_copy(
+                    update={
+                        "state": "failed",
+                        "error": "interrupted: the triage did not finish",
+                        "triaged_at": now.isoformat(),
+                        "triaged_last_seen": old.last_seen,
+                    }
+                )
+                row.props = stale.model_dump(mode="json")
+        for key, found in seen.items():
+            techniques = sorted({valid[t] for t in (found.techniques or set()) if t in valid})
+            current = existing.get(key)
+            if current is None:
+                changed.append(
+                    AlertGroup(
+                        signature=found.signature,
+                        kind=found.kind,
+                        entity=found.entity,
+                        entity_kind=found.entity_kind,
+                        count=found.count,
+                        first_seen=found.first_seen,
+                        last_seen=found.last_seen,
+                        severity=found.severity,
+                        technique_ids=techniques,
+                        ledger_id=found.ledger_id,
+                    )
+                )
+                result.new += 1
+                continue
+            old = AlertGroup.model_validate(current.props)
+            update: dict[str, Any] = {
+                "count": found.count,
+                "first_seen": found.first_seen,
+                "last_seen": found.last_seen,
+                "severity": found.severity,
+                "technique_ids": techniques,
+                "ledger_id": found.ledger_id,
+            }
+            reopen = False
+            if old.state in ("triaged", "failed"):
+                cooled = (
+                    parse_ts(old.triaged_at) is None
+                    or now - (parse_ts(old.triaged_at) or now) >= cooldown
+                )
+                newer = (parse_ts(found.last_seen) or now) > (
+                    parse_ts(old.triaged_last_seen) or datetime.min.replace(tzinfo=UTC)
+                )
+                # a failed triage is retried after the cooldown; a finished one needs news
+                reopen = cooled and (newer or old.state == "failed")
+            if reopen:
+                update["state"] = "new"
+            fresh = old.model_copy(update=update)
+            # every sync writes new ledger rows: that alone is not a change worth rewriting
+            if fresh.model_copy(update={"ledger_id": old.ledger_id}) == old:
+                continue
+            if fresh != old:
+                changed.append(fresh)
+                if reopen:
+                    result.reopened += 1
+                else:
+                    result.updated += 1
+        if changed:
+            await store.upsert_nodes(
+                session,
+                graph=Graph.ENV,
+                scope=scope,
+                kind="alert_group",
+                items=changed,
+                classification=operation.classification,
+                actor=actor,
+            )
+        result.groups = len(seen)
+        audit.record(
+            session,
+            actor=actor,
+            action="alerts.sync",
+            outcome="ok" if not result.errors else "partial",
+            object_ref=f"operation:{operation.id}",
+            operation_id=operation.id,
+            detail=result.model_dump(mode="json", exclude={"busy"}),
+        )
+    return result
+
+
+async def sync(
+    deps: Deps, operation: Operation, actor: Actor, *, now: datetime | None = None
+) -> SyncResult:
+    """Read the alerts of the operation window and upsert one group per (signature, host).
+
+    At most one query per signature field present in scope (three at most), all through the
+    query guard. A ``triaged`` group whose alerts kept coming goes back to ``new`` only when
+    ``last_seen`` is newer than when it was triaged AND ``alerts.retriage_hours`` have passed."""
+    try:
+        async with queue_lease(deps.sessions, operation.id):
+            return await _sync(deps, operation, actor, now or datetime.now(UTC))
+    except QueueBusyError:
+        return SyncResult(busy=True)
+
+
+# ------------------------------------------------------------------ verdict
+
+
+def decide(
+    hypotheses: list[dict[str, Any]], *, forced_close: bool = False, errors: list[str] | None = None
+) -> tuple[AlertVerdict, str]:
+    """Verdict of a closed mission, by code. Any supported hypothesis means a true positive;
+    all concluded and all refuted a false positive; anything else is for a human."""
+    errors = errors or []
+
+    def reason(h: dict[str, Any]) -> str:
+        return _cut(
+            str(h.get("conclusion_reason") or "no conclusion reason recorded"), MAX_REASON_CHARS
+        )
+
+    supported = [h for h in hypotheses if h.get("status") == "supported"]
+    if supported:
+        return "true_positive", reason(supported[0])
+    if (
+        hypotheses
+        and all(h.get("status") == "refuted" for h in hypotheses)
+        and not forced_close
+        and not errors
+    ):
+        return "false_positive", reason(hypotheses[0])
+    undecided = [h for h in hypotheses if h.get("status") != "refuted"]
+    if undecided and undecided[0].get("conclusion_reason"):
+        return "needs_review", reason(undecided[0])
+    if errors:
+        return "needs_review", _cut(errors[0], MAX_REASON_CHARS)
+    if forced_close:
+        return "needs_review", "the mission was closed by the engine before it concluded"
+    return "needs_review", "no hypothesis was supported or refuted by the evidence"
+
+
+# ------------------------------------------------------------------ triage
+
+
+async def _patch(deps: Deps, group_id: uuid.UUID, **changes: Any) -> AlertGroup:
+    async with deps.sessions() as session, session.begin():
+        row = await store.get_node(session, group_id)
+        if row is None:
+            raise AlertQueueError(f"alert group {group_id} disappeared")
+        props = AlertGroup.model_validate(row.props).model_copy(update=changes)
+        await store.set_props(session, row, props)
+    return props
+
+
+async def _audit(
+    deps: Deps,
+    operation: Operation,
+    actor: Actor,
+    action: str,
+    outcome: str,
+    group_id: uuid.UUID,
+    detail: dict[str, Any],
+) -> None:
+    async with deps.sessions() as session, session.begin():
+        audit.record(
+            session,
+            actor=actor,
+            action=action,
+            outcome=outcome,
+            object_ref=f"alert_group:{group_id}",
+            operation_id=operation.id,
+            detail=detail,
+        )
+
+
+def _outcome(group_id: uuid.UUID, props: AlertGroup) -> GroupOutcome:
+    return GroupOutcome(
+        group=str(group_id),
+        ref=short(group_id),
+        signature=props.signature,
+        entity=props.entity,
+        state=props.state,
+        verdict=props.verdict,
+        verdict_reason=props.verdict_reason,
+        mission_id=props.mission_id,
+        error=props.error,
+    )
+
+
+async def _triage(
+    deps: Deps, operation: Operation, group_id: uuid.UUID, actor: Actor, now: datetime | None
+) -> GroupOutcome:
+    """Triage one group; the caller holds the queue lease."""
+    async with deps.sessions() as session:
+        row = await store.get_node(session, group_id)
+    if row is None:
+        raise AlertQueueError(f"alert group {group_id} not found")
+    group = AlertGroup.model_validate(row.props)
+    stamp = (now or datetime.now(UTC)).isoformat()
+    mission_id: uuid.UUID | None = None
+    try:
+        text = await alert_mission_input(
+            deps.query,
+            operation,
+            group.signature,
+            entity=group.entity,
+            entity_kind=group.entity_kind,
+            signature_field=FIELD_OF[group.kind],
+        )
+        mission = await deps.hunt.create_mission(
+            operation,
+            title=f"Alert: {group.signature} @ {group.entity}",
+            input_text=text,
+            input_kind="alert",
+            actor=actor,
+        )
+        mission_id = mission.id
+        # marked before the work starts: a crash leaves a trace, never an unmarked mission
+        await _patch(deps, group_id, state="triaging", mission_id=str(mission_id), error=None)
+        await _audit(
+            deps,
+            operation,
+            actor,
+            "alerts.triage.start",
+            "started",
+            group_id,
+            {"mission": str(mission_id), "signature": group.signature, "entity": group.entity},
+        )
+        await roles.run_intake(deps, operation, mission_id)
+        run: MissionRun = await run_mission(deps, operation, mission_id)
+        await build_report(deps, operation, mission_id)
+        hypotheses = [h.props for h in (await deps.hunt.snapshot(mission_id)).of("hypothesis")]
+        verdict, reason = decide(hypotheses, forced_close=run.forced_close, errors=run.errors)
+        props = await _patch(
+            deps,
+            group_id,
+            state="triaged",
+            verdict=verdict,
+            verdict_reason=reason,
+            triaged_at=stamp,
+            triaged_last_seen=group.last_seen,
+            error=None,
+        )
+        await _audit(
+            deps,
+            operation,
+            actor,
+            "alerts.triage.finish",
+            "ok",
+            group_id,
+            {"mission": str(mission_id), "verdict": verdict},
+        )
+    except BaseException as exc:
+        interrupted = isinstance(exc, asyncio.CancelledError)
+        if not interrupted and not isinstance(exc, Exception):
+            raise
+        if not interrupted:
+            log.exception("alert group %s: triage failed", group_id)
+        message = _cut(
+            "interrupted" if interrupted else f"{type(exc).__name__}: {exc}", MAX_ERROR_CHARS
+        )
+
+        async def fail() -> AlertGroup:
+            if mission_id is not None:
+                with suppress(Exception):
+                    await deps.hunt.set_status(mission_id, "failed")
+            failed = await _patch(
+                deps,
+                group_id,
+                state="failed",
+                error=message,
+                triaged_at=stamp,
+                triaged_last_seen=group.last_seen,
+                **({"mission_id": str(mission_id)} if mission_id else {}),
+            )
+            await _audit(
+                deps,
+                operation,
+                actor,
+                "alerts.triage.finish",
+                "failed",
+                group_id,
+                {"mission": str(mission_id) if mission_id else None, "error": message},
+            )
+            return failed
+
+        failed = await asyncio.shield(fail()) if interrupted else await fail()
+        if interrupted:
+            raise
+        return _outcome(group_id, failed)
+    return _outcome(group_id, props)
+
+
+async def triage_group(
+    deps: Deps,
+    operation: Operation,
+    group: GroupRecord | uuid.UUID,
+    actor: Actor,
+    *,
+    now: datetime | None = None,
+) -> GroupOutcome:
+    """Run the mission engine on one group (a human, by hand, or the queue). Takes the queue
+    lease for its duration: raises ``QueueBusyError`` when another run holds it. The mission is
+    created and the group marked ``triaging`` before any work; a crash marks it ``failed``."""
+    group_id = group if isinstance(group, uuid.UUID) else group.id
+    async with queue_lease(deps.sessions, operation.id):
+        await _recover_stale(deps, operation, now or datetime.now(UTC))
+        return await _triage(deps, operation, group_id, actor, now)
+
+
+async def triage_one(
+    deps: Deps, operation: Operation, ref: str, actor: Actor, *, now: datetime | None = None
+) -> QueueRun:
+    """:func:`triage_group` for a group named by id prefix, as a :class:`QueueRun`."""
+    record = await get_group(deps.sessions, operation, ref)
+    try:
+        outcome = await triage_group(deps, operation, record, actor, now=now)
+    except QueueBusyError:
+        return QueueRun(busy=True)
+    cfg = deps.settings.alerts
+    used = await _day_used(deps, operation, now or datetime.now(UTC))
+    return QueueRun(triaged=[outcome], day_used=used, day_max=cfg.max_per_day)
+
+
+async def _recover_stale(deps: Deps, operation: Operation, now: datetime) -> None:
+    """With the queue held, a ``triaging`` group belongs to a dead run: mark it failed."""
+    for rec in await list_groups(deps.sessions, operation, state="triaging"):
+        await _patch(
+            deps,
+            rec.id,
+            state="failed",
+            error="interrupted: the triage did not finish",
+            triaged_at=now.isoformat(),
+            triaged_last_seen=rec.props.last_seen,
+        )
+
+
+async def _day_used(deps: Deps, operation: Operation, now: datetime) -> int:
+    since = now - timedelta(hours=24)
+    return sum(
+        1
+        for g in await list_groups(deps.sessions, operation)
+        if (at := parse_ts(g.props.triaged_at)) is not None and at >= since
+    )
+
+
+def queue_order(records: list[GroupRecord]) -> list[GroupRecord]:
+    """Severity (critical first, unknown last), then newest ``last_seen``, then biggest count."""
+    epoch = datetime.min.replace(tzinfo=UTC)
+    by_recency = sorted(
+        records, key=lambda g: (parse_ts(g.props.last_seen) or epoch, g.props.count), reverse=True
+    )
+    return sorted(by_recency, key=lambda g: SEVERITY_ORDER.get(g.props.severity, 4))
+
+
+async def triage_next(
+    deps: Deps,
+    operation: Operation,
+    actor: Actor,
+    limit: int | None = None,
+    *,
+    now: datetime | None = None,
+) -> QueueRun:
+    """Sync, then triage the most urgent ``new`` groups, one at a time.
+
+    Budgets: ``alerts.max_per_run`` per call (``limit`` can only lower it) and
+    ``alerts.max_per_day`` in any 24 hours; groups below ``alerts.min_severity`` are skipped
+    (``unknown`` severity is always eligible). Another run holding the queue = ``busy``."""
+    cfg = deps.settings.alerts
+    clock = now or datetime.now(UTC)
+    run = QueueRun(day_max=cfg.max_per_day)
+    try:
+        async with queue_lease(deps.sessions, operation.id):
+            run.sync = await _sync(deps, operation, actor, clock)
+            used = await _day_used(deps, operation, clock)
+            per_run = min(cfg.max_per_run, limit) if limit else cfg.max_per_run
+            floor = MIN_SEVERITY_RANK[cfg.min_severity]
+            eligible: list[GroupRecord] = []
+            for rec in await list_groups(deps.sessions, operation, state="new"):
+                sev = rec.props.severity
+                if sev != UNKNOWN and MIN_SEVERITY_RANK.get(sev, 99) > floor:
+                    run.skipped.append(_skip(rec, "severity"))
+                else:
+                    eligible.append(rec)
+            for rec in queue_order(eligible):
+                if len(run.triaged) >= per_run:
+                    run.skipped.append(_skip(rec, "run_budget"))
+                elif used >= cfg.max_per_day:
+                    run.skipped.append(_skip(rec, "day_budget"))
+                else:
+                    run.triaged.append(await _triage(deps, operation, rec.id, ALERT_TRIAGE, now))
+                    used += 1
+            run.day_used = used
+            async with deps.sessions() as session, session.begin():
+                audit.record(
+                    session,
+                    actor=actor,
+                    action="alerts.triage.queue",
+                    outcome="ok",
+                    object_ref=f"operation:{operation.id}",
+                    operation_id=operation.id,
+                    detail={
+                        "triaged": [o.ref for o in run.triaged],
+                        "skipped": len(run.skipped),
+                        "day_used": used,
+                    },
+                )
+    except QueueBusyError:
+        return QueueRun(busy=True, day_max=cfg.max_per_day)
+    return run
+
+
+def _skip(rec: GroupRecord, reason: str) -> Skipped:
+    return Skipped(
+        group=str(rec.id),
+        ref=rec.ref,
+        signature=rec.props.signature,
+        entity=rec.props.entity,
+        reason=reason,
+    )
