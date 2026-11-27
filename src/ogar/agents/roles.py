@@ -42,6 +42,10 @@ class TrafficArgs(BaseModel):
     needs_decryption: bool = False
 
 
+#: hypotheses one intake run may create (the prompt asks for 1-2, 3 at most)
+MAX_INTAKE_HYPOTHESES = 3
+
+
 class ProposeHypothesisArgs(BaseModel):
     statement: str = Field(description="If ..., then in <data source> we will see ... in <fields>.")
     technique_ids: list[str] = Field(default_factory=list)
@@ -89,7 +93,17 @@ async def run_intake(deps: Deps, operation: Operation, mission_id: uuid.UUID) ->
     mission = await deps.hunt.get_mission(mission_id)
     env = await deps.env_overview(operation)
 
+    created = 0
+
     async def propose(args: ProposeHypothesisArgs) -> str:
+        nonlocal created
+        if created >= MAX_INTAKE_HYPOTHESES:
+            # the prompt says 1-2 (3 for clearly separate behaviours); a model that pads past
+            # that multiplies the whole mission, so the program stops it
+            raise ToolError(
+                f"this mission already has {created} hypotheses, which is the maximum. "
+                "Do not propose variants of the same behaviour. Call done now."
+            )
         try:
             node_id, note = await deps.hunt.add_hypothesis(
                 mission_id,
@@ -103,6 +117,7 @@ async def run_intake(deps: Deps, operation: Operation, mission_id: uuid.UUID) ->
             )
         except HuntError as exc:
             raise ToolError(str(exc)) from exc
+        created += 1
         return f"hypothesis {short(node_id)}: {note}"
 
     async def done(args: DoneArgs) -> str:
@@ -156,7 +171,7 @@ async def run_intake(deps: Deps, operation: Operation, mission_id: uuid.UUID) ->
 # description, looser cap in the schema).
 INTENT_CHARS = 800
 REASON_CHARS = 700
-SUMMARY_CHARS = 800
+SUMMARY_CHARS = 1000
 
 
 class AssignIntentArgs(BaseModel):

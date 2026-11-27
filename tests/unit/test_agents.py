@@ -521,3 +521,28 @@ async def test_mission_persists_and_reports_cached_tokens(deps: Deps, operation:
     assert (await mission_usage(deps, mission_id))[2] == sum(s.cached_tokens for s in steps)
     report = await build_report(deps, operation, mission_id)  # may add reporter LLM steps
     assert f"prompt {(await mission_usage(deps, mission_id))[0]} (cached " in report
+
+
+async def test_intake_cannot_pad_the_mission_with_hypotheses(
+    deps: Deps, operation: Operation
+) -> None:
+    """Seen live: six variants of one behaviour, each then worked as its own hypothesis."""
+
+    def hyp(n: int) -> LLMResponse:
+        return call(
+            "propose_hypothesis",
+            statement=f"If variant {n} happens, zeek.connection shows it",
+            technique_ids=["T1059"],
+            data_sources=["zeek.connection"],
+            traffic={"direction": "north-south"},
+        )
+
+    deps.llm = ScriptedLLM([hyp(1), hyp(2), hyp(3), hyp(4), call("done")])
+    mission_id = await _mission(deps, operation)
+    result = await roles.run_intake(deps, operation, mission_id)
+    assert result.terminal_tool == "done" and result.invalid_tool_calls == 1
+    assert (
+        len((await deps.hunt.snapshot(mission_id)).of("hypothesis")) == roles.MAX_INTAKE_HYPOTHESES
+    )
+    refused = [s for s in result.steps if s.kind == "tool" and not s.ok]
+    assert "maximum" in refused[0].text and "done" in refused[0].text

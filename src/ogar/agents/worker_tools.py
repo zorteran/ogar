@@ -551,7 +551,7 @@ class ArkimePayloadArgs(BaseModel):
 OBSERVATION_CHARS = 600
 FINDING_CHARS = 1500
 NOTE_CHARS = 450
-OUTCOME_CHARS = 500
+OUTCOME_CHARS = 600
 
 
 class ObservationArgs(BaseModel):
