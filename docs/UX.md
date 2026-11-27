@@ -1,0 +1,266 @@
+# UX i frontend OGAR
+
+Decyzje projektowe interfejsu WWW (`src/ogar/web/`, serwowany przez `ogar serve`). Stos i jego
+uzasadnienie: [ADR-014](adr/ADR-014-frontend.md).
+
+## 1. Użytkownicy
+
+| Kto | Jak pracuje | Czego potrzebuje |
+|---|---|---|
+| **Analityk SOC / hunter** | 8–12 h w przyciemnionym pomieszczeniu, szeroki monitor, klawiatura | gęste dane, szybkie przejście od werdyktu do zapytania i dowodu, zero ozdobników |
+| **Lider huntu** (`lead`) | przegląda wyniki zespołu, zatwierdza akcje zapisujące | pełny kontekst decyzji na jednym ekranie, nic ukrytego za „pokaż więcej" |
+| **Inżynier detekcji** | kandydat → walidacja → backtest → repozytorium | stan każdej reguły i dokładna treść artefaktów |
+| **Osoba debugująca misję** | sprawdza, dlaczego agent zrobił to, co zrobił | ślad kroków, argumenty narzędzi, tokeny |
+
+OGAR nie prowadzi reagowania. UI niczego nie blokuje, nie izoluje i tego nie sugeruje: jedyne
+„wykonaj" w interfejsie to zatwierdzenie akcji z bramki (reguła, commit, tag sesji, emulacja).
+
+## 2. Zadania główne
+
+1. **Triage wyników misji** — ustalenia według wagi i luki telemetryczne obok siebie; luka jest
+   wynikiem, nie przypisem.
+2. **Od werdyktu do dowodu** — hipoteza → powód werdyktu → obserwacja → wiersz ledgera →
+   podgląd dowodu (sha256) → link do Kibany/Arkime. Najwyżej trzy kroki z klawiatury.
+3. **Decyzja o akcji** — zatwierdzić albo odrzucić oczekującą akcję, widząc wszystkie
+   parametry tego, co zostanie wykonane.
+4. **Co środowisko widzi, a czego nie** — sondy z atrybutami widoczności, zdalne klastry
+   (połączony / niepełny / ES|QL zablokowany), pokrycie hostów.
+5. **Wiedza o zasobach** — przejrzeć fakty („host X to skaner podatności") z autorem i datą,
+   dodać, odwołać.
+6. **Raporty** — przeczytać, pobrać.
+
+## 3. Architektura informacji
+
+```
+┌ pasek klauzuli (najwyższa klauzula na ekranie) ────────────────────────────────────────┐
+├ pasek górny: logo · operacja ▾ · okruszki · na żywo · Ctrl+K · PL/EN · motyw · rola ───┤
+│ szyna        │ widok                                              │ szuflada szczegółów │
+│ nawigacji    │ (nagłówek, filtry, tabela / drzewo / graf)         │ (wiersz, węzeł,     │
+│              │                                                    │  dowód, akcja)      │
+└──────────────┴────────────────────────────────────────────────────┴─────────────────────┘
+```
+
+Wszystko poniżej poziomu „Operacje" dzieje się w kontekście jednej operacji (zakres jako kod).
+
+| Ekran | Adres | Co na nim jest |
+|---|---|---|
+| Operacje | `#/` | karty operacji: faza, klauzula, środowisko, okno czasu, wzorce per źródło |
+| Pulpit operacji | `#/o/<op>` | faza i checklista, zakres per źródło, liczniki (hipotezy wg werdyktu, ustalenia wg wagi, luki wg rodzaju, ledger wg statusu), akcje oczekujące, sondy i klastry ze stanem, pokrycie hostów, ostatnie zdarzenia |
+| Misje | `#/o/<op>/missions` | tabela misji z licznikami werdyktów, ustaleń i luk; nowa misja |
+| Misja | `#/o/<op>/m/<id>?tab=…&n=<węzeł>` | zakładki: **Hunt** (drzewo hipoteza → intencja → obserwacja, ustalenia, luki, tropy), **Graf** (SVG), **Ledger**, **Ślad** agentów, **Raport**, **Czat**; szuflada węzła z dowodem |
+| Ledger | `#/o/<op>/ledger?status=&source=&mission=&incomplete=&q=&row=` | każde zapytanie: status, źródło, niepełne klastry, powód odrzucenia, dowód, link do Kibany |
+| Akcje | `#/o/<op>/actions?a=<id>` | kolejka bramki: oczekujące na górze, pełne parametry, wynik, zatwierdź / odrzuć |
+| Detekcje | `#/o/<op>/detections?c=<ref>` | kandydaci: etap, walidacja (lista sprawdzeń), backtest, emulacja, artefakty z treścią |
+| Pokrycie | `#/o/<op>/coverage?layer=&t=<T…>` | macierz ATT&CK (taktyki × techniki) w czterech warstwach: telemetria, reguły, hunty, luki |
+| Środowisko | `#/o/<op>/environment` | źródła, zdalne klastry, sondy z atrybutami widoczności, źródła danych, pokrycie hostów z listą brakujących |
+| Wiedza | `#/o/<op>/knowledge?tab=facts\|assets` | fakty (autor, data, ważność, odwołanie), zasoby; dodaj / odwołaj fakt |
+| Wywiad | `#/o/<op>/intel` | fokus zagrożeń, raporty CTI, IOC z cyklem życia i obserwacjami |
+| Raporty | `#/o/<op>/reports?kind=&m=` | raporty misji, SITREP, raport końcowy, AAR — wyrenderowany Markdown, pobranie `.md` / `.docx` |
+| Jakość | `#/o/<op>/quality` | wyniki golden huntów względem baseline'u, hunty cykliczne |
+
+Każdy obiekt ma adres: misja, węzeł grafu (`n=`), wiersz ledgera (`row=`), akcja (`a=`),
+kandydat (`c=`), technika (`t=`). Adres można wkleić koledze; filtr tabeli też jest w adresie.
+
+## 4. System wizualny
+
+**Typografia.** Fonty systemowe (bez plików fontów): interfejs `system-ui`, dane i
+identyfikatory `ui-monospace`. Skala: 11 · 12 · **13 (bazowy)** · 15 · 18 · 24 px; interlinia
+1,45. Identyfikatory, zapytania, sha256, adresy IP i liczby w tabelach — zawsze krojem
+o stałej szerokości i cyframi tabelarycznymi.
+
+**Odstępy i gęstość.** Siatka 4 px (4, 8, 12, 16, 24, 32). Wiersz tabeli 30 px, nagłówek 28 px,
+pasek górny 44 px, szyna 200 px (56 px zwinięta). Promień 4 px (kontrolki) i 6 px (panele).
+Żadnych cieni poza szufladą i paletą; hierarchię budują powierzchnie i obramowania.
+
+**Kolory — tokeny** (`css/tokens.css`; żaden inny plik nie zawiera wartości koloru):
+
+| Token | Ciemny (domyślny) | Jasny |
+|---|---|---|
+| `--bg` | `#05111f` | `#f3f5f8` |
+| `--surface-1` / `-2` / `-3` | `#0a1a2c` / `#10243a` / `#17304b` | `#ffffff` / `#eef2f6` / `#e2e8ef` |
+| `--border` / `--border-strong` | `#1f3a57` / `#55799f` | `#d0d8e2` / `#72839a` |
+| `--text` / `--text-2` / `--text-3` | `#e6edf5` / `#a9b8c8` / `#8fa1b4` | `#0b1b2b` / `#3f5165` / `#586a7e` |
+| `--accent` (marka) | `#42f175` | `#0e9f4c`; tekst `#0a6e35`, wypełnienie przycisku `#0b7a3b` |
+| `--link` | `#7cc4ff` | `#0b5cad` |
+
+**Kolory semantyczne.** Kolor odpowiada na pytanie „co wymaga uwagi", nie „co się udało".
+Każdy stan ma kolor **i** ikonę **i** etykietę tekstową.
+
+| Znaczenie | Wartości | Ciemny | Jasny | Ikona |
+|---|---|---|---|---|
+| Werdykt | potwierdzona | `#ff7a7a` | `#ad1f26` | romb |
+| | odrzucona | `#5ad19a` | `#156c3d` | okrąg |
+| | nierozstrzygnięta | `#f5b942` | `#7a5000` | okrąg z połową |
+| | w toku / otwarta | `#6fb3ff` / szary | `#1a55ab` / szary | okrąg z kropkami |
+| Waga ustalenia | krytyczna · wysoka · średnia · niska · info | `#ff6482` · `#ff8a4c` · `#f5b942` · `#6fb3ff` · `#8fa1b4` | `#b3123a` · `#a03d06` · `#7a5000` · `#1a55ab` · `#586a7e` | słupki 4…0 |
+| Luka (każdy rodzaj) | sonda · hosty · źródło danych · pole · retencja · inne | `#b794f6` | `#6b3fc4` | ikona rodzaju luki |
+| Status zapytania | ok | zielony | zielony | ptaszek |
+| | odrzucone (zakres, polityka, walidacja, budżet) | bursztyn | bursztyn | znak zakazu |
+| | błąd | czerwony | czerwony | krzyżyk |
+| | niepełne klastry | fiolet | fiolet | przekreślone oko |
+| Akcja | oczekuje · zatwierdzona · wykonana · odrzucona · błąd | bursztyn · niebieski · zielony · szary · czerwony | jw. | zegar · ptaszek · dwa ptaszki · zakaz · krzyżyk |
+
+Fiolet jest zarezerwowany dla **braku widoczności** (luki, niepełne klastry, atrybut sondy
+`unknown`) — w całym UI oznacza to samo: „tego nie widzieliśmy", nie „tego nie było".
+Hipoteza `nierozstrzygnięta` z luką pokazuje obok werdyktu fioletowy znacznik luki; nigdy nie
+wygląda jak „odrzucona".
+
+**Klauzula.** Pasek na samej górze pokazuje najwyższą klauzulę obiektów na ekranie; każdy
+panel szczegółów i każda karta operacji ma własny znacznik klauzuli. Poziomy pochodzą z
+konfiguracji (`classification.levels`), kolor rośnie z indeksem poziomu.
+
+## 5. Zasady interakcji
+
+**Klawiatura** (pełna lista pod `?`):
+
+| Skrót | Działanie |
+|---|---|
+| `Ctrl/⌘+K` | paleta poleceń: operacje, ekrany, misje, akcje, przełączniki |
+| `g` potem `d m l a t c e k i r q` | pulpit, misje, ledger, akcje, detekcje, pokrycie, środowisko, wiedza, wywiad, raporty, jakość |
+| `g o` | lista operacji |
+| `j` / `k`, `↓` / `↑` | następny / poprzedni wiersz lub węzeł |
+| `Enter` | otwórz zaznaczony (szuflada albo ekran) |
+| `Esc` | zamknij szufladę / okno / paletę |
+| `/` | fokus na filtrze ekranu |
+| `[` / `]` | poprzednia / następna zakładka |
+| `1`…`6` | zakładka misji |
+| `t` / `L` | motyw / język |
+| `?` | pomoc |
+
+Skróty jednoliterowe nie działają w polach tekstowych. Akcje zapisujące nigdy nie mają skrótu
+jednoklawiszowego: zatwierdzenie otwiera okno potwierdzenia z fokusem na „Anuluj".
+
+**Szuflada.** Szczegóły wiersza otwierają się po prawej bez opuszczania listy; `j`/`k` zmienia
+wiersz przy otwartej szufladzie. Stan szuflady jest w adresie.
+
+**Stany.** Ładowanie: szkielet w kształcie docelowej treści (bez spinnera na całą stronę).
+Pusto: zdanie, dlaczego jest pusto, i polecenie CLI albo przycisk, który to zmienia. Błąd:
+komunikat API, kod, przycisk „Ponów"; błąd jednego panelu nie zabiera reszty ekranu. API
+niedostępne: baner na górze z automatycznym ponawianiem, ostatnie dane zostają na ekranie
+oznaczone jako nieaktualne.
+
+**Na żywo.** Misja w stanie `open`/`running` trzyma strumień SSE (`/events`); zdarzenie
+odświeża dane misji (jedno odświeżenie na serię) i dopisuje się do osi zdarzeń. Pulpit
+operacji odpytuje `/events` co 5 s, gdy karta jest widoczna. Wskaźnik „na żywo" w pasku
+górnym; aktualizacje nie przesuwają przewinięcia ani fokusu i są ogłaszane w `aria-live`.
+
+**Zapisy.** Tylko istniejące endpointy z RBAC: nowa misja, notatka/wskazówka, trop, fakt,
+decyzja o akcji, wiadomość czatu. Przycisk, do którego rola nie wystarcza, jest widoczny, ale
+nieaktywny, z wyjaśnieniem wymaganej roli. Token (tryb `api.auth: token`) wpisuje się w oknie
+UI, trzymany jest w `sessionStorage` i nigdy nie jest wyświetlany.
+
+**Bezpieczeństwo treści.** Tekst od agentów i z danych jest wstawiany wyłącznie jako tekst.
+Linki zewnętrzne (Kibana, Arkime) otwierają się w nowej karcie z `rel="noopener noreferrer"`;
+adres z danymi logowania nigdy nie jest pokazywany (odcina go API).
+
+## 6. Dostępność
+
+- Kontrast WCAG 2.1 AA w obu motywach: tekst ≥ 4,5:1, elementy graficzne i obramowania
+  kontrolek ≥ 3:1 (wartości tokenów dobrane do tych progów).
+- Pełna obsługa z klawiatury, kolejność fokusu zgodna z układem, widoczny pierścień fokusu
+  (2 px, kolor marki, odsunięty), „Przejdź do treści" jako pierwszy element.
+- Żadna informacja wyłącznie kolorem: werdykt, waga, luka i status mają ikonę i tekst.
+- Semantyka: tabele jako `<table>` z nagłówkami, zakładki `role="tablist"`, okna dialogowe z
+  pułapką fokusu i powrotem fokusu, węzły grafu jako przyciski z `aria-label`.
+- `prefers-reduced-motion` wyłącza animacje; `prefers-color-scheme` wybiera motyw przy
+  pierwszym uruchomieniu (potem decyduje użytkownik).
+- Okno 1280 px to pełny układ; poniżej 1100 px szyna zwija się do ikon, szuflada staje się
+  nakładką; poniżej 820 px (tablet) tabele przewijają się w poziomie, a siatki pulpitu
+  układają w jedną kolumnę.
+
+## 7. Weryfikacja
+
+### Zrzuty ekranu
+
+Dane: lab (operacje `demo-e2e`, `lab-dco`, `eval-4`, `verify-ccs`), okno 1600 × 1000, PL.
+Każdy ekran ma wersję ciemną i jasną: `docs/assets/ui/<ekran>-dark.png` i `-light.png`.
+
+| Ekran | Ciemny | Jasny |
+|---|---|---|
+| Operacje | [operations-dark](assets/ui/operations-dark.png) | [operations-light](assets/ui/operations-light.png) |
+| Pulpit operacji | [dashboard-dark](assets/ui/dashboard-dark.png) | [dashboard-light](assets/ui/dashboard-light.png) |
+| Misje | [missions-dark](assets/ui/missions-dark.png) | [missions-light](assets/ui/missions-light.png) |
+| Misja — Hunt | [mission-hunt-dark](assets/ui/mission-hunt-dark.png) | [mission-hunt-light](assets/ui/mission-hunt-light.png) |
+| Misja — obserwacja, zapytanie, dowód, link do Kibany | [mission-evidence-dark](assets/ui/mission-evidence-dark.png) | [mission-evidence-light](assets/ui/mission-evidence-light.png) |
+| Misja — Graf | [mission-graph-full-dark](assets/ui/mission-graph-full-dark.png) | [mission-graph-full-light](assets/ui/mission-graph-full-light.png) |
+| Misja — Graf, zaznaczone ustalenie i jego ścieżka | [mission-graph-dark](assets/ui/mission-graph-dark.png) | [mission-graph-light](assets/ui/mission-graph-light.png) |
+| Misja — Ledger (odrzucone z powodami) | [mission-ledger-dark](assets/ui/mission-ledger-dark.png) | [mission-ledger-light](assets/ui/mission-ledger-light.png) |
+| Misja — Ślad agentów | [mission-trace-dark](assets/ui/mission-trace-dark.png) | [mission-trace-light](assets/ui/mission-trace-light.png) |
+| Misja — Raport | [mission-report-dark](assets/ui/mission-report-dark.png) | [mission-report-light](assets/ui/mission-report-light.png) |
+| Misja — Czat | [mission-chat-dark](assets/ui/mission-chat-dark.png) | [mission-chat-light](assets/ui/mission-chat-light.png) |
+| Ledger (niepełne klastry) | [ledger-dark](assets/ui/ledger-dark.png) | [ledger-light](assets/ui/ledger-light.png) |
+| Akcje (oczekująca, pełne parametry) | [actions-dark](assets/ui/actions-dark.png) | [actions-light](assets/ui/actions-light.png) |
+| Detekcje | [detections-dark](assets/ui/detections-dark.png) | [detections-light](assets/ui/detections-light.png) |
+| Pokrycie ATT&CK | [coverage-dark](assets/ui/coverage-dark.png) | [coverage-light](assets/ui/coverage-light.png) |
+| Środowisko (zdalny klaster, sondy) | [environment-dark](assets/ui/environment-dark.png) | [environment-light](assets/ui/environment-light.png) |
+| Środowisko (pokrycie hostów) | [environment-hosts-dark](assets/ui/environment-hosts-dark.png) | [environment-hosts-light](assets/ui/environment-hosts-light.png) |
+| Wiedza | [knowledge-dark](assets/ui/knowledge-dark.png) | [knowledge-light](assets/ui/knowledge-light.png) |
+| Wywiad | [intel-dark](assets/ui/intel-dark.png) | [intel-light](assets/ui/intel-light.png) |
+| Raporty | [reports-dark](assets/ui/reports-dark.png) | [reports-light](assets/ui/reports-light.png) |
+| Jakość | [quality-dark](assets/ui/quality-dark.png) | [quality-light](assets/ui/quality-light.png) |
+
+Stany i układy: [pusta lista misji](assets/ui/empty-missions-dark.png),
+[API niedostępne](assets/ui/api-offline-dark.jpg), [okno 1280 px z szufladą](assets/ui/narrow-1280-dark.png),
+[tablet 820 px](assets/ui/tablet-820-dark.png), [pulpit po angielsku](assets/ui/dashboard-en-dark.png).
+
+![Misja: od werdyktu do dowodu](assets/ui/mission-evidence-dark.png)
+
+### Co sprawdzono (lab, tylko odczyt)
+
+- **Każdy ekran w obu motywach** na danych labu; obchód 32 adresów (w tym nieistniejąca
+  operacja, ekran i misja) bez błędu w konsoli i bez panelu błędu.
+- **Żądania sieciowe:** wyłącznie do własnego hosta (lista zasobów przeglądarki: 0 obcych);
+  `tests/unit/test_web_static.py` pilnuje, żeby w źródłach UI nie było żadnego obcego adresu.
+- **Klawiatura, zadanie 1 i 2** (triage i droga do dowodu): `g m` → `j` → `Enter` (misja) →
+  `j`… → `Enter` (szuflada obserwacji: zapytanie, okno czasu, podgląd dowodu, „Otwórz w
+  Kibanie") → `j` (szuflada pokazuje kolejny węzeł) → `Esc` (fokus zostaje na węźle).
+- **Klawiatura, zadanie 3** (akcja): `g a` → `j` → `Enter` (szuflada akcji oczekującej z pełnymi
+  parametrami) → `→` (fokus do szuflady) → `Tab` do „Zatwierdź i wykonaj" → `Enter` otwiera
+  potwierdzenie z fokusem na „Anuluj" → `Enter` anuluje. Żądanie decyzji nie zostało wysłane.
+- **Paleta i filtry:** `Ctrl+K` → „wiedza" → `Enter`; `/` ustawia fokus na filtrze; okno
+  „Dodaj fakt" otwiera się z fokusem w pierwszym polu i zamyka `Esc`.
+- **Stany:** operacja bez misji (`verify-esql-probe`) na każdym ekranie pokazuje, dlaczego jest
+  pusto i co to zmienia; po zatrzymaniu serwera pojawia się baner, filtry z cache'u zostają,
+  panel danych ma „Ponów"; po starcie serwera ekran wraca sam.
+- **Na żywo:** misja w stanie `open` (`eval-4`) — strumień SSE podłączony, wskaźnik „na żywo",
+  zdarzenie na osi, jedno odświeżenie po serii zdarzeń (bez pętli żądań).
+- **Wąskie okna:** 1280 px z otwartą szufladą (drzewo huntu w jednej kolumnie, kolumny
+  drugorzędne tabel schowane) i 820 px (szyna zwinięta do ikon, szuflada jako nakładka).
+- **Kontrast:** policzony dla tokenów w obu motywach: tekst i kolory semantyczne na każdej
+  powierzchni oraz na własnym „miękkim" tle ≥ 4,5:1; obramowania kontrolek ≥ 3:1.
+
+### Czego nie sprawdzono na labie
+
+- **Zapisów z UI** — decyzji o akcji, dodania i odwołania faktu, notatki, tropu, nowej misji,
+  czatu (reguła zlecenia: nic nie zapisywać w labie). Endpointy są pokryte testami API; kod UI
+  tych ścieżek przeszedł tylko przegląd i próbę do okna potwierdzenia.
+- **Generowania SITREP / raportu końcowego / AAR** z UI (woła model) — endpoint ma test na
+  `ScriptedLLM`.
+- **Misji faktycznie biegnącej** z napływem nowych węzłów — w labie nie było takiej misji;
+  sprawdzony jest strumień i odświeżanie na misji `open` bez nowych zdarzeń.
+- **Trybu `api.auth: token`** w przeglądarce (lab działa z `auth: none`); okno tokenu i role
+  w testach API, w UI bez próby na żywo.
+- **Czytnika ekranu** — semantyka i fokus są zaimplementowane, ale nie było przejścia z
+  VoiceOver/NVDA.
+
+## 8. Decyzje do potwierdzenia
+
+Podjęte tak, by chronić zasady z `CLAUDE.md`; właściciel może je zmienić.
+
+1. **Raporty operacji (SITREP, końcowy, AAR) powstają na żądanie** (`GET
+   /api/operations/{id}/reports/{kind}`, rola `analyst`), bo składanie raportu woła model
+   reportera i zostawia wiersz audytu. UI nie generuje ich samo przy wejściu na ekran — robi to
+   przycisk. Alternatywa: zapisywać raporty w bazie i tylko je listować.
+2. **Atrybuty sond i inwentarz hostów są w UI tylko do odczytu** (zmiana przez `ogar sensor
+   set` / `ogar inventory import`); ekran pokazuje polecenie. Edycja w UI wymagałaby nowych
+   endpointów zapisujących.
+3. **Historia czatu HITL żyje w sesji przeglądarki** — backend jej nie przechowuje; skutki
+   rozmowy (hipoteza, wskazówka, decyzja o tropie) są w grafie i audycie.
+4. **„Potwierdzona" jest czerwona, „odrzucona" zielona** — kolor oznacza zagrożenie, nie sukces
+   testu hipotezy.
+5. **Kotwice hipotez (techniki, źródła danych) są etykietami w szczegółach węzła, nie węzłami
+   grafu** — graf pokazuje wyłącznie tok rozumowania misji.
+6. **Ekran Detekcje woła `GET /detections`, które liczy alerty zapytaniem przez guard** — każde
+   otwarcie ekranu zostawia wiersz w ledgerze (zachowanie istniejącego endpointu).
+7. **Wyniki ewaluacji czytane są z `var/evals/` względem katalogu roboczego serwera** — tak
+   zapisuje je `ogar eval`.

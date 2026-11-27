@@ -27,11 +27,19 @@ async def client(deps: Deps) -> AsyncIterator[httpx.AsyncClient]:
 async def test_ui_shell_is_served_without_external_resources(client: httpx.AsyncClient) -> None:
     page = await client.get("/")
     assert page.status_code == 200 and "<title>OGAR</title>" in page.text
-    for asset in ("/static/app.js", "/static/style.css", "/static/vendor/cytoscape.min.js"):
-        assert (await client.get(asset)).status_code == 200
-    script = (await client.get("/static/app.js")).text
-    assert "innerHTML" not in script  # agent/data text is never injected as HTML
-    assert "https://" not in page.text and "http://" not in page.text.replace("http://www.w3", "")
+    assert page.headers["cache-control"] == "no-cache"  # modules must match the installed version
+    assert "default-src 'self'" in page.headers["content-security-policy"]
+    for asset in (
+        "/static/js/main.js",
+        "/static/css/tokens.css",
+        "/static/css/app.css",
+        "/static/i18n/pl.json",
+        "/static/i18n/en.json",
+        "/static/logo-mark.svg",
+    ):
+        served = await client.get(asset)
+        assert served.status_code == 200 and served.headers["cache-control"] == "no-cache"
+    assert "https://" not in page.text and "http://" not in page.text
 
 
 async def test_mission_lifecycle_over_the_api(

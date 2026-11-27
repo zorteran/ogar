@@ -20,6 +20,8 @@ lab/replay_pcap.sh lab/pcap/sample.pcap [--arkime]   # PCAP przez Zeek/Suricata/
 scripts/demo_stage0.sh                    # demo DoD Etapu 0 na labie
 uv run ogar eval -o <operacja> [--repeat 2 --save-baseline | --tag negative]   # golden hunts + baseline
 uv run ogar serve                         # API + UI (127.0.0.1:8787)
+uv run pytest tests/unit/test_web_static.py   # UI bez builda: air-gap, brak innerHTML, tokeny, i18n PL/EN
+python scripts/web_i18n_keys.py           # brakujące / nieużywane klucze i18n UI
 ```
 
 Nowa migracja: zmień `src/ogar/db/models.py`, potem `alembic revision --autogenerate` przez

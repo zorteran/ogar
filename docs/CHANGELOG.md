@@ -8,6 +8,43 @@ Testy: 277 jednostkowych/kontraktowych/architektury + 22 integracyjne; ruff i my
 Legenda weryfikacji: **LAB** = sprawdzone na labie z prawdziwym modelem i prawdziwymi usługami;
 **TEST** = tylko testy automatyczne (mock LLM / atrapa API).
 
+## Nowy interfejs WWW — 2026-11-26
+
+Decyzje: [ADR-014](adr/ADR-014-frontend.md) (zastępuje ADR-005), projekt: [UX.md](UX.md).
+
+- **UI napisane od zera** (`src/ogar/web/`): moduły ES bez kroku budowania i bez zależności,
+  Cytoscape usunięty; graf huntu to własny układ warstwowy (węzły jako przyciski, krawędzie SVG).
+  Motyw ciemny (domyślny) i jasny z jednego pliku tokenów, teksty PL/EN, routing po `#/…` —
+  każdy obiekt (misja, węzeł, wiersz ledgera, akcja, kandydat, technika) ma adres.
+- **Ekrany:** operacje, pulpit operacji, misje, misja (Hunt / Graf / Ledger / Ślad agentów /
+  Raport / Czat), ledger z filtrami (status, źródło, misja, niepełne klastry), kolejka akcji
+  z pełnymi parametrami i bramką zatwierdzeń, detekcje (walidacja, backtest, emulacja,
+  artefakty), macierz pokrycia ATT&CK w czterech warstwach, środowisko (źródła, zdalne
+  klastry, sondy, pokrycie hostów), wiedza (fakty i zasoby; dodaj / odwołaj fakt), wywiad
+  (fokus, raporty CTI, IOC), raporty (misji, SITREP, końcowy, AAR), jakość (golden hunty
+  względem baseline'u, hunty cykliczne).
+- **Luki są wynikiem także na ekranie:** fiolet jest zarezerwowany dla braku widoczności
+  (luka, niepełny klaster, atrybut sondy `unknown`, brakujące hosty) i nigdy nie wygląda jak
+  „odrzucona"; każdy stan ma kolor, ikonę i etykietę.
+- **Klawiatura:** paleta poleceń (`Ctrl+K`), `g` + litera, `j`/`k`/`Enter`/`Esc`, `/`, zakładki
+  `[` `]` i `1…6`, pomoc pod `?`. Akcje zapisujące nie mają skrótów jednoklawiszowych.
+- **API — wyłącznie nowe odczyty:** `GET /api/session`, `/api/operations/{id}/summary`,
+  `/hunt-nodes`, `/inventory`, `/events`, `/intel`, `/schedules`, `/coverage/layers`,
+  `/reports/{sitrep|final|aar}` (rola `analyst`; buduje raport jak CLI), `/api/ledger/{id}`,
+  `/api/missions/{id}/diff`, `/api/artifacts/{sha256}` (tylko tekst), `/api/evals`; ledger
+  operacji dostał filtry i `deep_link` do Kibany (adres z danymi logowania nie jest zwracany);
+  `coverage` — parametr `limit`. Pliki UI idą z `Cache-Control: no-cache`, żeby po aktualizacji
+  paczki przeglądarka nie mieszała wersji modułów.
+- **Testy:** `tests/unit/test_api_ui.py` (nowe endpointy, RBAC, filtry) i
+  `tests/unit/test_web_static.py` (zero adresów zewnętrznych, zero wstrzykiwania HTML, kolory
+  tylko w `tokens.css`, zgodność kluczy i zmiennych PL/EN, komplet ekranów, komplet tokenów w
+  obu motywach). `scripts/web_i18n_keys.py` pokazuje brakujące i nieużywane klucze.
+- **Weryfikacja: LAB (tylko odczyt)** — każdy ekran w obu motywach na danych labu (zrzuty w
+  `docs/assets/ui/`), przejście z klawiatury trzech głównych zadań, okno 1280 px i 820 px,
+  stan pusty, stan „API niedostępne", strumień SSE misji w stanie `open`. **Tylko TEST:**
+  zapisy z UI (decyzja o akcji, fakt, notatka, trop, nowa misja, czat) i generowanie raportów
+  operacji — na labie celowo niewykonywane; aktualizacja misji faktycznie biegnącej.
+
 ## Po Etapie 7 — wiele źródeł i środowisk w jednej instancji — 2026-11-26
 
 ADR-013, krok (b).
