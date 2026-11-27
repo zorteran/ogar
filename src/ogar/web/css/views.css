@@ -1069,3 +1069,17 @@ table.data tr.proposed > td {
 table.data tr.proposed > td:first-child {
   box-shadow: inset 3px 0 0 var(--amber);
 }
+
+/* ------------------------------------------------------------------ jobs (sweep, baseline, rules) */
+
+.job-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-3);
+  padding: var(--s-3);
+  border-top: 1px solid var(--border);
+}
+
+#jobs-chip.on {
+  border-color: var(--accent);
+}

@@ -5,6 +5,7 @@ import * as api from "./api.js";
 import { on } from "./bus.js";
 import { $, clear, h, icon } from "./dom.js";
 import { lang, setLang, t, tk } from "./i18n.js";
+import * as jobs from "./jobs.js";
 import * as router from "./router.js";
 import * as ui from "./ui.js";
 import * as operationsView from "./views/operations.js";
@@ -199,6 +200,7 @@ function render() {
   app.wanted = new Set();
   document.title = route.op ? `${route.op.name} · OGAR` : "OGAR";
   $("app").classList.toggle("no-rail", route.screen === "operations");
+  jobs.watch(route.op);
   paintTopbar(route);
   paintRail(route);
 
@@ -274,6 +276,7 @@ function paintTopbar(route) {
       h("img", { class: "logo-dark", src: "/static/logo-mark.svg", alt: "" }), h("img", { class: "logo-light", src: "/static/logo-mark-light.svg", alt: "" }), "OGAR"),
     opSelect,
     h("nav", { class: "crumbs grow", id: "crumbs", "aria-label": t("nav.breadcrumb") }),
+    route.op ? jobs.chip() : null,
     h("span", { class: "live", id: "live", role: "status" }),
     h("button", { class: "btn", type: "button", onclick: openPalette, title: t("palette.title") }, icon("search"), h("span", { class: "topbar-optional" }, t("palette.open")), h("kbd", {}, "Ctrl K")),
     ui.iconButton("lang", t("prefs.lang", { lang: lang() === "pl" ? "English" : "polski" }), { onclick: toggleLang }),

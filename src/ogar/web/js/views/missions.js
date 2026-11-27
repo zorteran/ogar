@@ -2,6 +2,7 @@
 
 import * as api from "../api.js";
 import { h, icon } from "../dom.js";
+import { FINDINGS_LIMIT, findingsQueue, unreviewed } from "../findings.js";
 import { fmt, t, tk } from "../i18n.js";
 import * as ui from "../ui.js";
 
@@ -52,9 +53,22 @@ export function view(ctx) {
     title: t("nav.missions"), sub: ctx.op.name, classification: ctx.op.classification,
     actions: ui.gated(ctx, "analyst", ui.button(t("missions.new"), { kind: "primary", glyph: "plus", onclick: () => newMission(ctx) })),
   });
+  const tab = ctx.q.tab === "findings" ? "findings" : "missions";
   const body = ui.loader(
-    () => Promise.all([api.get(`/api/operations/${ctx.op.id}/missions`), api.get(`/api/operations/${ctx.op.id}/summary`)]),
-    ([missions, summary]) => {
+    () => Promise.all([
+      api.get(`/api/operations/${ctx.op.id}/missions`), api.get(`/api/operations/${ctx.op.id}/summary`),
+      api.get(`/api/operations/${ctx.op.id}/findings?review=any&limit=${FINDINGS_LIMIT}`).catch(() => null),
+    ]),
+    ([missions, summary, findings]) => {
+      const tabBar = ui.tabs([
+        { id: "missions", label: t("nav.missions"), icon: "missions", count: missions.length },
+        { id: "findings", label: t("findings.tab"), icon: "finding", count: findings ? unreviewed(findings) : null, alert: true },
+      ], tab, (next) => ctx.setQuery({ tab: next === "missions" ? null : next, status: null, review: null, q: null }, false), t("missions.views"));
+      if (tab === "findings") {
+        return [tabBar, h("div", { role: "tabpanel", "aria-label": t("findings.tab") }, findings
+          ? findingsQueue(ctx, findings, missions)
+          : ui.note(t("findings.unavailable"), "amber", "warning"))];
+      }
       const byStatus = {};
       for (const m of missions) byStatus[m.status] = (byStatus[m.status] || 0) + 1;
       const rows = missions.filter((m) => (!status || m.status === status) && (!needle || `${m.title} ${m.input_kind} ${m.created_by}`.toLowerCase().includes(needle)));
@@ -65,7 +79,7 @@ export function view(ctx) {
       if (!missions.length) {
         return ui.empty(t("missions.empty"), t("missions.empty_detail"), { icon: "missions", command: `ogar mission run -o ${ctx.op.name} "…"`, action: ui.gated(ctx, "analyst", ui.button(t("missions.new"), { kind: "primary", glyph: "plus", onclick: () => newMission(ctx) })) });
       }
-      return [toolbar, ui.table([
+      return [tabBar, h("div", { role: "tabpanel", "aria-label": t("nav.missions") }, toolbar, ui.table([
         { label: t("missions.col.status"), cls: "fit", render: (m) => ui.badge("mission", m.status), sort: (m) => m.status },
         { label: t("missions.col.title"), render: (m) => h("a", { class: "clip", href: ctx.hrefMission(m.id), title: m.title }, m.title), sort: (m) => m.title.toLowerCase() },
         { label: t("missions.col.kind"), cls: "opt fit", render: (m) => h("span", { class: "row" }, h("span", { class: "chip" }, tk("input", m.input_kind)), m.parent_mission_id ? h("span", { class: "chip", title: t("missions.rerun") }, icon("refresh")) : null), sort: (m) => m.input_kind },
@@ -75,7 +89,7 @@ export function view(ctx) {
         { label: t("missions.col.leads"), cls: "opt fit num", render: (m) => ((per(m).leads || {}).open ? fmt.num(per(m).leads.open) : h("span", { class: "faint" }, "–")), sort: (m) => (per(m).leads || {}).open || 0 },
         { label: t("missions.col.created"), cls: "fit", render: (m) => ui.time(m.created_at), sort: (m) => m.created_at },
         { label: t("missions.col.by"), cls: "opt fit", render: (m) => ui.actor(m.created_by), sort: (m) => m.created_by },
-      ], rows, { key: (m) => m.id, onOpen: (m) => ctx.go(["o", ctx.op.name, "m", m.id]), label: t("nav.missions"), empty: ui.empty(t("state.no_match"), null, { compact: true }) })];
+      ], rows, { key: (m) => m.id, onOpen: (m) => ctx.go(["o", ctx.op.name, "m", m.id]), label: t("nav.missions"), empty: ui.empty(t("state.no_match"), null, { compact: true }) }))];
     }, { lines: 8 });
   return [head, body];
 }
