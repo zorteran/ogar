@@ -44,6 +44,7 @@ L = {
         "known_context_note": "Werdykt mówi, czy przewidziana aktywność wystąpiła, a nie czy jest "
         "złośliwa. Fakt niczego nie rozstrzyga: porównaj ustalenia z oczekiwanym zachowaniem.",
         "intents": "Wykonane intencje",
+        "playbooks": "playbooki",
         "queries": "Zapytania",
         "findings": "Ustalenia (findings)",
         "evidence": "Dowody",
@@ -97,6 +98,7 @@ L = {
         "whether it is malicious. A fact decides nothing: compare the findings with the expected "
         "behaviour.",
         "intents": "Intents executed",
+        "playbooks": "playbooks",
         "queries": "Queries",
         "findings": "Findings",
         "evidence": "Evidence",
@@ -296,6 +298,8 @@ async def build_report(deps: Deps, operation: Operation, mission_id: uuid.UUID) 
             out.append(
                 f"- `{short(intent.id)}` ({ip['profile']}, {ip['status']}) {ip['description']}"
             )
+            if ip.get("playbooks"):
+                out.append(f"  - {t['playbooks']}: {', '.join(ip['playbooks'])}")
             if ip.get("outcome"):
                 out.append(f"  - {ip['outcome']}")
             for obs in (o for o in observations.values() if o.props["intent_id"] == str(intent.id)):

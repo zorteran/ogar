@@ -55,6 +55,7 @@ CLI / API (FastAPI) ──► services ──► Guard ──► SiemBackend / N
 | `ogar.dco` | fazy i checklisty, teren, baseline i anomalie, SITREP/raport/pakiet/AAR, archiwum operacji |
 | `ogar.emulation` | testy Atomic Red Team na hostach z allowlisty, weryfikacja detected/missed |
 | `ogar.memory` | pamięć huntów (embeddingi lub leksykalnie) |
+| `ogar.playbooks` | playbooki huntów (Agent Skills): loader, selekcja i render do promptu workera |
 | `ogar.mcpserver`, `ogar.api`, `ogar.web`, `ogar.cli` | serwer MCP, API z RBAC i SSE, UI bez builda i bez zależności (ADR-014), CLI |
 
 ### Zadania w tle i przegląd ustaleń (API)
@@ -205,6 +206,26 @@ liczy różne wartości i uznaje parę (doba, grupa) za trafienie, a „na findi
 `group_by` pasuje do encji findingu. Backtest liczy w dobach, reguła w `window_minutes`, więc grupa,
 która przekracza próg dopiero w skali doby, nie odpali — walidacja zapisuje to w `notes`. Sigma nie
 powstaje dla reguł progowych.
+
+### Playbooki huntów (`ogar.playbooks`)
+
+Playbook to mała paczka wiedzy w formacie Agent Skills (`<nazwa>/SKILL.md`: frontmatter YAML +
+markdown; wbudowane w `src/ogar/playbooks/library/`, własne w katalogu `playbooks.path`, o tej
+samej nazwie wygrywa własny). To wiedza, nie kod: nic nie uruchamia i nie omija guarda — worker
+nadal używa zwykłych narzędzi. Wybiera je program (`select`), nie LLM: technika playbooka równa
+się technice hipotezy albo jest jej rodzicem (lub odwrotnie), choć jeden wzorzec datasetu
+(`fnmatch`) pasuje do datasetu dostępnego workerowi (`data_sources` hipotezy, a gdy puste —
+datasety z discovery operacji) i profil to `any` albo profil intencji. Kolejność: dokładna technika,
+potem więcej pasujących datasetów, potem nazwa; limit `playbooks.max_per_intent` (domyślnie 2).
+Bloki ```` ```find_events ```` w sekcji `## Queries` to argumenty narzędzia `find_events`
+(walidowane przez `EventsArgs` przy ładowaniu). Przed wstrzyknięciem program sprawdza każdy blok
+względem pól źródła (`field_caps`) i dostępnych datasetów — blok, którego nie da się tu wykonać,
+jest zastępowany linią `(query omitted: ...)`. Tekst trafia na koniec promptu użytkownika workera
+(nie systemowego), maksymalnie 4500 znaków; nadmiar odcina cały najniżej oceniony playbook, nigdy
+fragment tekstu. Limity ładowania: treść ≤ 2200 znaków, ≤ 4 bloki zapytań; łamiący reguły
+playbook jest odrzucany z komunikatem (błędy własnych playbooków trafiają do logu i `ogar playbook
+check`, nigdy nie przerywają misji). Ślad: zdarzenie misji `playbook.applied` oraz lista nazw w
+sekcji intencji raportu. CLI: `ogar playbook list|show|check`; wyłącznik `playbooks.enabled`.
 
 ## 5a. Sieć ↔ host
 

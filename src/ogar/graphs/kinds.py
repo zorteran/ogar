@@ -415,6 +415,8 @@ class Intent(Props):
     anchors: list[str] = Field(default_factory=list)
     status: Literal["pending", "running", "done", "failed"] = "pending"
     outcome: str | None = None
+    #: names of the hunt playbooks the worker was given (set by the program)
+    playbooks: list[str] = Field(default_factory=list)
 
     def dedup_key(self) -> str:
         return self.uid

@@ -1025,6 +1025,27 @@ class HuntService:
             )
         self._notify(mission_id, kind)
 
+    async def record_playbooks(
+        self, mission_id: uuid.UUID, intent_id: uuid.UUID, names: list[str], actor: Actor
+    ) -> None:
+        """Remember which playbooks a worker was given (intent props + ``playbook.applied``)."""
+        async with self._sessions() as session, session.begin():
+            mission = await self._mission(session, mission_id)
+            node = await store.get_node(session, intent_id)
+            assert node is not None
+            intent = Intent.model_validate(node.props)
+            intent.playbooks = list(names)
+            await store.set_props(session, node, intent)
+            self._event(
+                session,
+                mission,
+                "playbook.applied",
+                actor,
+                intent=short(intent_id),
+                playbooks=list(names),
+            )
+        self._notify(mission_id, "playbook.applied")
+
     # ------------------------------------------------------------------ worker outputs
 
     async def _ledger(

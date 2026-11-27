@@ -137,6 +137,7 @@ source_modules = [
     "ogar.llm",
     "ogar.mcpserver",
     "ogar.memory",
+    "ogar.playbooks",
     "ogar.services",
 ]
 forbidden_modules = [
