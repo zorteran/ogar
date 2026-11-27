@@ -265,9 +265,13 @@ async def probe_source(request: Request, body: SourceProbeBody) -> sources.Probe
         stored = None
         if body.name:
             async with deps.sessions() as session:
-                stored = await session.scalar(
-                    select(SourceRow.secret_enc).where(SourceRow.name == body.name)
-                )
+                saved = (
+                    await session.execute(select(SourceRow).where(SourceRow.name == body.name))
+                ).scalar_one_or_none()
+                if saved is not None:
+                    stored = saved.secret_enc
+                    if row.ca_pem is None and body.verify_tls:
+                        row.ca_pem = saved.ca_pem  # an edit that leaves the CA alone keeps it
         row.secret_enc = sources._secret(deps.settings, stored, body)
         row.name = f"{row.name}.probe"  # its CA file must not replace the saved source's
         cfg = sources.to_config(deps.settings, row)

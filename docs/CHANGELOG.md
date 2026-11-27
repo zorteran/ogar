@@ -8,6 +8,47 @@ Testy: 277 jednostkowych/kontraktowych/architektury + 22 integracyjne; ruff i my
 Legenda weryfikacji: **LAB** = sprawdzone na labie z prawdziwym modelem i prawdziwymi usługami;
 **TEST** = tylko testy automatyczne (mock LLM / atrapa API).
 
+## Źródła i operacje z UI, pilotaż na klonie GOAD — 2026-11-27
+
+Decyzja: [ADR-020](adr/ADR-020-zrodla-i-operacje-z-ui.md).
+
+- **Źródła w UI** (`services/sources.py`, tabela `source`, migracja 0011): dodawanie i edycja
+  (adres, rotacja klucza, CA, Kibana, Arkime, środowisko, włącz/wyłącz), sekrety szyfrowane
+  kluczem instancji (`services/secretbox.py`), wersja i audyt każdej zmiany, przeładowanie
+  połączeń bez restartu, sprawdzenie połączenia przed zapisem i na żądanie. Źródła z pliku
+  zostają i są tylko do odczytu. API nie zwraca sekretów.
+- **Operacje w UI:** kreator (dane wybierane z tego, co źródło faktycznie ma), „Szybka
+  operacja", okno ruchome „ostatnie N dni" (`Scope.window_days`), zmiana zakresu przez leada
+  z uzasadnieniem i historią (`operation.scope_change` w audycie).
+- **Klauzule** domyślnie niewidoczne w interfejsie (`ui.classification_marks`); pole zostaje
+  w danych.
+- **LAB (przeglądarka, klaster labowy GOAD):** sprawdzenie połączenia na źródle z pliku (18
+  zestawów danych, propozycja `logs-*`), dodanie źródła w UI z kluczem i CA, edycja adresu na
+  nieosiągalny (czytelny błąd, zapis po potwierdzeniu), wyłączenie; operacja z kreatora, szybka
+  operacja, zmiana zakresu z historią; brak banera na 11 ekranach. **TEST:** role (admin/lead)
+  w nowych elementach, tryb z włączonymi klauzulami, wersja angielska.
+- **Znane:** przeładowanie połączeń jest per proces; przez API nie da się usunąć zapisanego CA;
+  opis okna w historii zakresu przychodzi z serwera po angielsku.
+
+**Środowisko pilotażowe (poza repozytorium, na Proxmoxie właściciela)**
+
+- Pięć pełnych klonów GOAD (trzy kontrolery domen, dwa serwery, snapshot `purple2-ready`)
+  w odizolowanej sieci oraz maszyna z Elasticsearch, Kibaną i Fleet Server 9.5.2. Agenty
+  Elastic na klonach odinstalowane i zainstalowane od nowa z zapisem do labowego Fleet;
+  polityka: `system` (Security, System), `windows` (Sysmon, PowerShell) i **Elastic Defend
+  w trybie samego zbierania** (wszystkie zdarzenia, ochrony wyłączone).
+- Wnioski zapisane po drodze: oryginalne agenty GOAD raportują do chmury właściciela, więc klon
+  bez izolacji wysyłałby tam zdublowane dane; klon z napędem cloud-init został przy pierwszym
+  starcie przemianowany na nazwę maszyny (psuje kontroler domeny) — klony trzeba uruchamiać
+  bez tego napędu; Defend przepięty na inny Fleet trzymał starą konfigurację — pomogła dopiero
+  czysta reinstalacja.
+- **LAB — pierwszy hunt na prawdziwej telemetrii** (Defend, Sysmon, Security, PowerShell z pięciu
+  hostów Windows; Qwen 3.5 27B): 27 zapytań ES|QL, 1 odrzucone, 5 błędnych wywołań narzędzi.
+  Potwierdzona hipoteza o zakodowanym PowerShellu uruchamianym zdalnie przez WinRM na wszystkich
+  pięciu hostach, z kontami i łańcuchem procesów — była to faktyczna administracja labem
+  prowadzona z maszyny z Elastikiem. Hipoteza o narzędziach rozpoznania AD nierozstrzygnięta
+  (brak takich zdarzeń, niepełna inwentaryzacja hostów).
+
 ## Logowanie (konta lokalne, LDAP/AD) i emulacja na żywo — 2026-11-27
 
 Decyzja: [ADR-019](adr/ADR-019-konta-lokalne-i-ldap.md) (właściciel: konta lokalne + możliwość
