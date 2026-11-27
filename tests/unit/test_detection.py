@@ -284,6 +284,7 @@ async def test_publication_goes_through_approval_into_a_local_git_branch(
     settings.evidence.root = deps.query.store.root  # type: ignore[attr-defined]
     settings.detection.repo_path = tmp_path / "rules-repo"
     settings.detection.kibana_spaces_allowlist = ["dev"]
+    settings.siem.elastic.kibana_url = "https://kibana.test"  # a Kibana request needs a Kibana
     deps.actuator = Actuator(deps.sessions, settings)
     deps.actuator.register(actions.REPO_COMMIT, actions.repo_commit)
     deps.actuator.register(actions.KIBANA_RULE, actions.kibana_rule_create)

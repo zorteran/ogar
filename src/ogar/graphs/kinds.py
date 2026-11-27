@@ -11,7 +11,13 @@ from collections.abc import Mapping
 from enum import StrEnum
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    model_serializer,
+)
 
 
 class Graph(StrEnum):
@@ -186,6 +192,16 @@ class HostInventory(Props):
         return "inventory"
 
 
+class SourceBaseline(BaseModel):
+    """The baseline sections of one non-primary source (same shape as the top level)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    sections: dict[str, list[tuple[str, int]]] = Field(default_factory=dict)
+    skipped: dict[str, str] = Field(default_factory=dict)
+    ledger_ids: list[str] = Field(default_factory=list)
+
+
 class Baseline(Props):
     """Deterministic reference picture of normal activity for one time window."""
 
@@ -197,9 +213,24 @@ class Baseline(Props):
     sections: dict[str, list[tuple[str, int]]] = Field(default_factory=dict)
     skipped: dict[str, str] = Field(default_factory=dict)
     ledger_ids: list[str] = Field(default_factory=list)
+    #: what the other in-scope sources said, each computed on its own connection and never added
+    #: to the top-level sections (those belong to the primary source). Empty - and absent from
+    #: the stored JSON - for single-source operations, so old rows and old readers are unaffected.
+    by_source: dict[str, SourceBaseline] = Field(default_factory=dict)
+    #: the source the top-level sections come from; set only when ``by_source`` is used
+    source: str | None = None
 
     def dedup_key(self) -> str:
         return self.label.lower()
+
+    @model_serializer(mode="wrap")
+    def _omit_empty_sources(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data: dict[str, Any] = handler(self)
+        if not self.by_source:
+            data.pop("by_source", None)
+        if self.source is None:
+            data.pop("source", None)
+        return data
 
 
 class NetworkSegment(Props):
@@ -278,7 +309,11 @@ class Ioc(Props):
     first_reported: str | None = None
     expires: str | None = None
     last_sighting: str | None = None
+    #: sightings of the last sweep, summed over every connection it asked
     sightings: int = 0
+    #: the same, per connection (``siem``, ``siem[sonda]``, ``arkime@sonda01``...): the sum above
+    #: is only meaningful together with this breakdown
+    sightings_by_instance: dict[str, int] = Field(default_factory=dict)
 
     def dedup_key(self) -> str:
         return f"{self.ioc_type}:{self.value.lower()}"
@@ -436,6 +471,10 @@ class DetectionCandidate(Props):
     #: detection lifecycle: requirements -> build -> tuning -> runbook -> production
     stage: Literal["requirements", "build", "tuning", "runbook", "production"] = "build"
     stage_history: dict[str, str] = Field(default_factory=dict)  # stage -> ISO timestamp
+    #: source (connection) the rule is written for: its probe, backtest, alert counts and
+    #: emulation check run there and its Kibana is the target. ``None`` = rows from before
+    #: sources existed, i.e. the operation's primary source.
+    source: str | None = None
     artifact_refs: dict[str, str] = Field(default_factory=dict)  # name -> evidence sha256
     validation: dict[str, Any] = Field(default_factory=dict)
     backtest: dict[str, Any] = Field(default_factory=dict)

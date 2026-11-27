@@ -38,6 +38,7 @@ from ogar.dco import archive, phases
 from ogar.dco import reports as dco_reports
 from ogar.dco.baseline import anomaly_mission_input, compute_baseline
 from ogar.dco.baseline import diff as baseline_diff_fn
+from ogar.dco.baseline import diff_notes as baseline_diff_notes
 from ogar.dco.inventory import InventoryError, import_inventory
 from ogar.dco.inventory import coverage as inventory_coverage
 from ogar.dco.terrain import TerrainError, import_terrain
@@ -74,7 +75,14 @@ from ogar.evals.golden import (
 from ogar.evidence.store import FilesystemEvidenceStore
 from ogar.export.docx import markdown_to_docx
 from ogar.graphs import store as graph_store
-from ogar.graphs.kinds import Baseline, Graph, KeyTerrain, Sensor, finding_match_key
+from ogar.graphs.kinds import (
+    Baseline,
+    Graph,
+    KeyTerrain,
+    Sensor,
+    SourceBaseline,
+    finding_match_key,
+)
 from ogar.hunt import alerts, recurring
 from ogar.hunt.service import HuntError, short
 from ogar.knowledge.importer import import_facts_csv
@@ -89,7 +97,7 @@ from ogar.knowledge.reviews import (
 from ogar.knowledge.service import KnowledgeError, KnowledgeService
 from ogar.memory import store as memory_store
 from ogar.services import auth, operations
-from ogar.services.query import QueryService
+from ogar.services.query import QueryService, SourceError
 from ogar.services.runtime import runtime
 
 app = typer.Typer(
@@ -861,6 +869,22 @@ def action_reject(operation: OperationOpt, action_id: str, config: ConfigOpt = N
 
 
 MissionOpt = Annotated[str, typer.Option("--mission", help="Mission id")]
+SourceOpt = Annotated[
+    str | None,
+    typer.Option(
+        "--source",
+        help="Source (connection) to use; must be in the operation scope. Default: the primary "
+        "source of the operation's environment.",
+    ),
+]
+SourcesOpt = Annotated[
+    list[str] | None,
+    typer.Option(
+        "--source",
+        help="Only this source (repeatable; must be in the operation scope). Default: every "
+        "source in scope, each asked on its own.",
+    ),
+]
 
 
 @detection_app.command("create")
@@ -872,9 +896,12 @@ def detection_create(
     hint: Annotated[
         str | None, typer.Option("--hint", help="Analyst guidance for the rule")
     ] = None,
+    source: SourceOpt = None,
     config: ConfigOpt = None,
 ) -> None:
-    """Run the detection engineer on one finding: rule + validation + backtest + triage guide."""
+    """Run the detection engineer on one finding: rule + validation + backtest + triage guide.
+
+    The rule belongs to one source (--source): probe, backtest and index patterns use it."""
     settings = load_settings(config)
 
     async def go() -> None:
@@ -883,11 +910,15 @@ def detection_create(
                 op = await operations.get_operation(session, operation)
             try:
                 node_id, built = await engineer_detection(
-                    deps, op, uuid.UUID(mission), finding, kind=kind, hint=hint
+                    deps, op, uuid.UUID(mission), finding, kind=kind, hint=hint, source=source
                 )
             except DetectionError as exc:
                 raise _fail(str(exc)) from exc
-            typer.echo(f"detection candidate {node_id.hex[:8]} ({built.kind}): {built.slug}")
+            shown = source if source and source != deps.query.primary_of(op) else None
+            typer.echo(
+                f"detection candidate {node_id.hex[:8]} ({built.kind}): {built.slug}"
+                + (f" [source: {shown}]" if shown else "")
+            )
             for check in built.validation.checks:
                 typer.echo(f"  ok      {check}")
             for skipped in built.validation.skipped:
@@ -906,13 +937,20 @@ def detection_create(
 
 @detection_app.command("list")
 def detection_list(mission: MissionOpt, config: ConfigOpt = None) -> None:
+    """List a mission's detection candidates (the source is shown when it is not the primary)."""
     settings = load_settings(config)
 
     async def go() -> None:
         async with runtime(settings) as deps:
-            for cand in (await deps.hunt.snapshot(uuid.UUID(mission))).of("detection_candidate"):
+            snapshot = await deps.hunt.snapshot(uuid.UUID(mission))
+            async with deps.sessions() as session:
+                op = await operations.get_operation(session, str(snapshot.mission.operation_id))
+            primary = deps.query.primary_of(op)
+            for cand in snapshot.of("detection_candidate"):
                 p = cand.props
-                typer.echo(f"{cand.id.hex[:8]}  {p['kind']:8} {p['status']:10} {p['title']}")
+                src = p.get("source")
+                where = f"  [source: {src}]" if src and src != primary else ""
+                typer.echo(f"{cand.id.hex[:8]}  {p['kind']:8} {p['status']:10} {p['title']}{where}")
 
     _run(go)
 
@@ -1085,15 +1123,18 @@ def cti_focus(
 
 
 @cti_app.command("sweep")
-def cti_sweep(operation: OperationOpt, config: ConfigOpt = None) -> None:
-    """Deterministic IOC sweep over the SIEM and Arkime (no LLM)."""
+def cti_sweep(operation: OperationOpt, source: SourcesOpt = None, config: ConfigOpt = None) -> None:
+    """Deterministic IOC sweep over the SIEM and Arkime (no LLM), per source and per Arkime."""
     settings = load_settings(config)
 
     async def go() -> None:
         async with runtime(settings) as deps:
             async with deps.sessions() as session:
                 op = await operations.get_operation(session, operation)
-            result = await ioc_sweep(deps, op)
+            try:
+                result = await ioc_sweep(deps, op, sources=source)
+            except SourceError as exc:
+                raise _fail(str(exc)) from exc
             typer.echo(
                 f"swept {result.swept} active indicators in {result.queries} queries "
                 f"({result.skipped_inactive} inactive skipped)"
@@ -1368,23 +1409,34 @@ def baseline_compute(
     label: Annotated[str, typer.Option("--label")] = "reference",
     time_from: Annotated[str | None, typer.Option("--from")] = None,
     time_to: Annotated[str | None, typer.Option("--to")] = None,
+    source: SourcesOpt = None,
     config: ConfigOpt = None,
 ) -> None:
-    """Compute a baseline (top talkers, services, destinations, DNS, TLS, auth, processes)."""
+    """Compute a baseline (top talkers, services, destinations, DNS, TLS, auth, processes).
+
+    Every source in scope gets its own baseline; the primary source's is the main one."""
     settings = load_settings(config)
 
     async def go() -> None:
         async with runtime(settings) as deps:
             async with deps.sessions() as session:
                 op = await operations.get_operation(session, operation)
-            result = await compute_baseline(
-                deps, op, label=label, window=_range(time_from, time_to)
-            )
-            for name, rows in result.sections.items():
-                top = ", ".join(f"{k} x{n}" for k, n in rows[:3])
-                typer.echo(f"{name:18} {len(rows):>4} keys   top: {top}")
-            for name, why in result.skipped.items():
-                typer.echo(f"{name:18} skipped: {why}")
+            try:
+                result = await compute_baseline(
+                    deps, op, label=label, window=_range(time_from, time_to), sources=source
+                )
+            except SourceError as exc:
+                raise _fail(str(exc)) from exc
+            parts: list[tuple[str, Baseline | SourceBaseline]] = [
+                (f"[{result.source}] " if result.source else "", result),
+                *((f"[{name}] ", part) for name, part in result.by_source.items()),
+            ]
+            for prefix, part in parts:
+                for name, rows in part.sections.items():
+                    top = ", ".join(f"{k} x{n}" for k, n in rows[:3])
+                    typer.echo(f"{prefix}{name:18} {len(rows):>4} keys   top: {top}")
+                for name, why in part.skipped.items():
+                    typer.echo(f"{prefix}{name:18} skipped: {why}")
 
     _run(go)
 
@@ -1422,6 +1474,8 @@ def baseline_diff(
             if reference.lower() not in nodes or current.lower() not in nodes:
                 raise _fail(f"baselines available: {', '.join(nodes) or 'none'}")
             anomalies = baseline_diff_fn(nodes[reference.lower()], nodes[current.lower()], terrain)
+            for note in baseline_diff_notes(nodes[reference.lower()], nodes[current.lower()]):
+                typer.echo(f"note: {note}")
             for a in anomalies[:top]:
                 typer.echo(f"[{a.score:>6}] {a.describe()}")
             typer.echo(f"{len(anomalies)} anomalies")
@@ -1705,7 +1759,7 @@ def detection_review_cmd(
                 f"{r.candidate:8} {r.kind:8} {r.stage:12} {'yes' if r.validated else 'no':5} {r.emulation:8} "
                 f"{r.published:8} {r.backtest_hits:>7} {r.backtest_fp_ratio:>6} "
                 f"{r.alerts if r.alerts is not None else '-':>6} {f'{r.true_positives}/{r.false_positives}':>7} "
-                f"{r.hours_hypothesis_to_candidate if r.hours_hypothesis_to_candidate is not None else '-':>7}  {r.title}"
+                f"{r.hours_hypothesis_to_candidate if r.hours_hypothesis_to_candidate is not None else '-':>7}  {r.title}{f'  [source: {r.source}]' if r.source else ''}"
             )
         _echo_json(summary.indicators)
 

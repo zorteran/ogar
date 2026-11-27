@@ -77,7 +77,9 @@ async def backtest_query(
     text: str,
     entities: list[str],
     days: int,
+    source: str | None = None,
 ) -> Backtest:
+    """Run the rule query on one source (None = the primary) over the last ``days`` days."""
     scope = ctx.operation.scope
     window = TimeRange(
         start=max(scope.time_from, scope.time_to - timedelta(days=days)), end=scope.time_to
@@ -87,8 +89,11 @@ async def backtest_query(
         language=language,
         text=text,
         time_range=window,
-        target=",".join(scope.index_patterns) if language is not QueryLanguage.ESQL else None,
+        target=",".join(query.targets_for(ctx.operation, source))
+        if language is not QueryLanguage.ESQL
+        else None,
         analytic=True,
+        source=source,
     )
     if not outcome.ok or outcome.evidence_ref is None or outcome.summary is None:
         return Backtest(

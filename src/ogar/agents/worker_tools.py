@@ -21,20 +21,17 @@ from ogar.analytics import primitives
 from ogar.analytics.community_id import community_id_v1
 from ogar.analytics.query_builder import (
     INDEX_COLUMN,
-    MAX_SHOW,
     BuildError,
     EventQuery,
     Filter,
     Op,
     build_events_query,
-    render_dsl,
 )
 from ogar.analytics.render import render_cell, render_outcome, short_id, with_hint
 from ogar.backends.base import LOCAL_CLUSTER, FieldInfo, NetSession, QueryLanguage, cluster_of
 from ogar.db.models import AgentStepRow, GraphNodeRow
 from ogar.domain.models import Actor, Operation, QueryContext, TimeRange
 from ogar.guard import esql_inspect
-from ogar.guard.hints import ESQL_CCS_LICENCE_RE
 from ogar.guard.scope import cluster_in_scope
 from ogar.hunt.service import HuntError, short
 from ogar.knowledge.context import with_known_assets
@@ -337,27 +334,17 @@ class WorkerContext:
     # ------------------------------------------------------------------ query path (ADR-015)
 
     def _remote_mode(self, source: str) -> str:
-        try:
-            return self.deps.settings.source(source).siem.elastic.remote_query
-        except KeyError:  # a source that exists only as an injected backend (tests)
-            return "auto"
+        return self.deps.events.remote_mode(source)
 
     async def uses_search(self, source: str, targets: str) -> bool:
-        """Must this call go through plain search instead of ES|QL? Decided by code: the
-        source's ``remote_query`` setting, then what discovery (or an earlier refusal in this
-        intent) says about ES|QL on the remote clusters the call targets."""
-        remote = {t.partition(":")[0].strip() for t in targets.split(",") if ":" in t}
-        mode = self._remote_mode(source)
-        if not remote or mode == "esql":
-            return False
-        caps = await self.deps.query.backend_capabilities(source)
-        if QueryLanguage.DSL not in caps.languages:
-            return False
-        if mode == "search" or source in self._search_only:
-            return True
-        tag = None if source == self.primary else source
-        blocked = await self.deps.hunt.esql_blocked_aliases(self.operation, tag)
-        return any(cluster_in_scope(alias, [f"{r}:x" for r in remote]) for alias in blocked)
+        """Must this call go through plain search instead of ES|QL? Decided by code, see
+        :meth:`EventService.uses_search`; a licence refusal seen during this intent counts."""
+        return await self.deps.events.uses_search(
+            self.query_ctx, source, targets, refused=self._search_only
+        )
+
+    async def _populated_fields(self, dataset: str) -> list[str]:
+        return await self.populated(dataset)
 
     async def search(
         self,
@@ -370,32 +357,21 @@ class WorkerContext:
         analytic: bool = False,
         max_show: int | None = None,
     ) -> QueryOutcome:
-        """Run a structured query through the search envelope (never written by the model).
-
-        ``max_show`` lifts the cap on ``show`` for tools that build their own list; the cap
-        exists for lists the model supplies."""
-        limits = self.operation.scope.limits
-        cap = limits.max_rows_analytics if analytic else limits.max_rows
+        """Run a structured query through the search envelope (never written by the model)."""
         try:
-            text = render_dsl(
-                # a fixed tool limit above a tightened operation cap is cut, as LIMIT is in ES|QL
-                query.model_copy(update={"limit": min(query.limit, cap)}),
-                fields=await self.fields(source),
-                populated=(await self.populated(dataset) or None) if dataset else None,
-                max_limit=cap,
-                max_show=MAX_SHOW if max_show is None else max_show,
+            return await self.deps.events.search(
+                self.query_ctx,
+                query,
+                source=source,
+                targets=targets,
+                dataset=dataset,
+                populated=self._populated_fields,
+                time_range=time_range or self.window,
+                analytic=analytic,
+                max_show=max_show,
             )
-        except BuildError as exc:
+        except (BuildError, SourceError) as exc:
             raise ToolError(str(exc)) from exc
-        return await self.deps.query.run(
-            self.query_ctx,
-            language=QueryLanguage.DSL,
-            text=text,
-            target=",".join(t.strip() for t in targets.split(",")),
-            time_range=time_range or self.window,
-            analytic=analytic,
-            source=source,
-        )
 
     async def events(
         self,
@@ -410,34 +386,23 @@ class WorkerContext:
         max_show: int | None = None,
     ) -> tuple[QueryOutcome, bool]:
         """One structured query on the path that works for its targets. Returns the outcome
-        and whether plain search was used (column names of derived values differ there).
-
-        ES|QL first unless it is known to be blocked; a licence refusal at run time (stale
-        discovery) switches this intent to search and repeats the call - both rows stay in
-        the ledger."""
-        if not await self.uses_search(source, targets):
-            outcome = await self.esql(
-                esql_text, time_range=time_range, analytic=analytic, source=source
+        and whether plain search was used (column names of derived values differ there)."""
+        try:
+            return await self.deps.events.events(
+                self.query_ctx,
+                query,
+                esql_text,
+                source=source,
+                targets=targets,
+                dataset=dataset,
+                populated=self._populated_fields,
+                time_range=time_range or self.window,
+                analytic=analytic,
+                max_show=max_show,
+                refused=self._search_only,
             )
-            refused = not outcome.ok and ESQL_CCS_LICENCE_RE.search(outcome.reason or "")
-            caps = await self.deps.query.backend_capabilities(source)
-            if (
-                not refused
-                or self._remote_mode(source) != "auto"
-                or QueryLanguage.DSL not in caps.languages
-            ):
-                return outcome, False
-            self._search_only.add(source)
-        outcome = await self.search(
-            query,
-            source=source,
-            targets=targets,
-            dataset=dataset,
-            time_range=time_range,
-            analytic=analytic,
-            max_show=max_show,
-        )
-        return outcome, True
+        except (BuildError, SourceError) as exc:
+            raise ToolError(str(exc)) from exc
 
     def rows(self, outcome: QueryOutcome) -> tuple[list[str], list[list[object]]]:
         if not outcome.ok or outcome.evidence_ref is None:

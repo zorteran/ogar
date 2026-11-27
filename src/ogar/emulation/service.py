@@ -24,6 +24,7 @@ from ogar.emulation.atomics import find_test, load_tests
 from ogar.graphs import store
 from ogar.graphs.kinds import EmulationResult, Graph
 from ogar.hunt.service import short
+from ogar.services.query import SourceError
 
 EMULATION_RUN = "emulation.run"
 VERIFIER = Actor(type="system", id="emulation-verify")
@@ -169,6 +170,7 @@ async def verify(
         host = allowed_host(deps.settings, params["host"])
         rule_blob = candidate.props["artifact_refs"].get("kibana_rule.json")
         note = None
+        not_run = False
         hits = 0
         ledger_id = None
         if rule_blob is None:
@@ -176,30 +178,43 @@ async def verify(
         else:
             rule = json.loads(deps.query.load_blob(rule_blob))
             language = QueryLanguage(rule["language"])
-            outcome = await deps.query.run(
-                QueryContext(operation=operation, actor=VERIFIER, mission_id=mission_id),
-                language=language,
-                text=rule["query"],
-                time_range=window,
-                target=",".join(scope.index_patterns) if language is QueryLanguage.EQL else None,
-                analytic=True,
-            )
-            ledger_id = short(outcome.ledger_id)
-            if not outcome.ok or outcome.evidence_ref is None:
-                note = f"verification query rejected: {outcome.reason}"
+            # the rule is checked where it was written for: its source and that source's scope
+            source = candidate.props.get("source") or deps.query.primary_of(operation)
+            try:
+                if source not in deps.query.sources_for(operation):
+                    raise SourceError(
+                        f"source {source!r} of the detection is not in the operation scope"
+                    )
+                targets = deps.query.targets_for(operation, source)
+            except SourceError as exc:
+                note = f"verification not run: {exc}"
+                not_run = True
             else:
-                _, rows = deps.query.load_rows(outcome.evidence_ref)
-                needles = [e.lower() for e in host.entities] or [host.name.lower()]
-                hits = sum(
-                    1
-                    for row in rows
-                    if any(n in " ".join(str(c).lower() for c in row) for n in needles)
+                outcome = await deps.query.run(
+                    QueryContext(operation=operation, actor=VERIFIER, mission_id=mission_id),
+                    language=language,
+                    text=rule["query"],
+                    time_range=window,
+                    target=",".join(targets) if language is QueryLanguage.EQL else None,
+                    analytic=True,
+                    source=source,
                 )
+                ledger_id = short(outcome.ledger_id)
+                if not outcome.ok or outcome.evidence_ref is None:
+                    note = f"verification query rejected: {outcome.reason}"
+                else:
+                    _, rows = deps.query.load_rows(outcome.evidence_ref)
+                    needles = [e.lower() for e in host.entities] or [host.name.lower()]
+                    hits = sum(
+                        1
+                        for row in rows
+                        if any(n in " ".join(str(c).lower() for c in row) for n in needles)
+                    )
         result = EmulationResult(
             **base,
             started_at=window.start.isoformat(),
             finished_at=window.end.isoformat(),
-            verdict="detected" if hits else "missed",
+            verdict="not_run" if not_run else ("detected" if hits else "missed"),
             hits=hits,
             ledger_id=ledger_id,
             note=note,

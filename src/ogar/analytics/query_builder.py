@@ -97,8 +97,10 @@ class BuildError(ValueError):
 class Filter(BaseModel):
     field: str
     op: Op = "eq"
-    #: several values = OR (for "ne": none of them)
-    values: list[str] = Field(default_factory=list, max_length=20)
+    #: several values = OR (for "ne": none of them); model-supplied filters are capped at 20 by
+    #: the tool arguments, internal callers (the IOC sweep) may go up to what the search guard
+    #: accepts in one ``terms`` clause
+    values: list[str] = Field(default_factory=list, max_length=64)
 
 
 def _norm(name: str) -> str:

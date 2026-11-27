@@ -82,6 +82,31 @@ async def request_publication(
         "description": describe(candidate, mission_id),
         "labels": [labels_cfg["build"]],
     }
+    # everything the Kibana request needs is checked before anything is queued, so a refusal
+    # leaves no half-published candidate (a repository request without its Kibana rule)
+    source = ""
+    where = ""
+    if kibana_space is not None:
+        if p["kind"] != "elastic" or "kibana_rule.json" not in p["artifact_refs"]:
+            raise PublishError("only Elastic rules can be created in Kibana")
+        if kibana_space not in deps.settings.detection.kibana_spaces_allowlist:
+            raise PublishError(
+                f"Kibana space {kibana_space!r} is not on the allowlist "
+                f"({deps.settings.detection.kibana_spaces_allowlist or 'empty'})"
+            )
+        # the rule goes to the Kibana of the source it was written for, never to another one
+        primary = deps.query.primary_of(operation)
+        source = p.get("source") or primary
+        try:
+            kibana_url = deps.settings.source(source).siem.elastic.kibana_url
+        except KeyError:
+            kibana_url = None
+        if not kibana_url:
+            raise PublishError(
+                f"source {source!r} has no Kibana configured (kibana_url): the rule cannot be "
+                "created there, and it is not created in another source's Kibana"
+            )
+        where = f" (source {source})" if source != primary else ""
     kind = actions.GITLAB_MR if deps.settings.detection.gitlab.url else actions.REPO_COMMIT
     rows = [
         await deps.actuator.request(
@@ -95,20 +120,15 @@ async def request_publication(
         )
     ]
     if kibana_space is not None:
-        if p["kind"] != "elastic" or "kibana_rule.json" not in p["artifact_refs"]:
-            raise PublishError("only Elastic rules can be created in Kibana")
-        if kibana_space not in deps.settings.detection.kibana_spaces_allowlist:
-            raise PublishError(
-                f"Kibana space {kibana_space!r} is not on the allowlist "
-                f"({deps.settings.detection.kibana_spaces_allowlist or 'empty'})"
-            )
         rows.append(
             await deps.actuator.request(
                 operation,
                 kind=actions.KIBANA_RULE,
-                summary=f"Create DISABLED rule '{p['title']}' in Kibana space {kibana_space}",
+                summary=f"Create DISABLED rule '{p['title']}' in Kibana space "
+                f"{kibana_space}{where}",
                 params={
                     "space": kibana_space,
+                    "source": source,
                     "rule_sha256": p["artifact_refs"]["kibana_rule.json"],
                 },
                 actor=actor,

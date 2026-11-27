@@ -29,7 +29,7 @@ from ogar.evidence import store as evidence
 from ogar.graphs import store
 from ogar.graphs.kinds import GLOBAL_SCOPE, DetectionCandidate, Graph
 from ogar.hunt.service import HuntError, short
-from ogar.services.query import QueryStatus
+from ogar.services.query import QueryStatus, SourceError
 
 ENGINEER = Actor(type="agent", id="detection_engineer")
 MEDIA = {"toml": "application/toml", "yml": "application/yaml", "rules": "text/plain",
@@ -75,9 +75,27 @@ async def engineer_detection(
     runner: SuricataRunner | None = None,
     kind: str = "auto",
     hint: str | None = None,
+    source: str | None = None,
 ) -> tuple[uuid.UUID, Built]:
-    """Run the detection engineer on one finding; store the candidate and return it."""
+    """Run the detection engineer on one finding; store the candidate and return it.
+
+    ``source`` is the connection the rule is written for (default: the primary source of the
+    operation's environment, which must be in its scope): the probe, field lookup, backtest and
+    the rule's index patterns all use that source and its scope patterns."""
     cfg = deps.settings.detection
+    try:
+        in_scope = deps.query.sources_for(operation)
+        source_name = source or deps.query.primary_of(operation)
+        if source_name not in in_scope:
+            raise SourceError(
+                f"source {source_name!r} is not in the operation scope "
+                f"(in scope: {', '.join(in_scope)})"
+            )
+        targets = deps.query.targets_for(operation, source_name)
+    except SourceError as exc:
+        raise DetectionError(str(exc)) from exc
+    # remote clusters of the targets where discovery saw ES|QL refused: rules must be EQL there
+    blocked = await deps.events.blocked_clusters(operation, source_name, targets)
     runner = runner or make_runner(cfg)
     snapshot = await deps.hunt.snapshot(mission_id)
     finding = next(
@@ -137,7 +155,7 @@ async def engineer_detection(
     async def _sigma_problems(args: ElasticRuleSpec, converted: str) -> list[str]:
         assert args.sigma is not None
         try:
-            known: set[str] | None = set(await deps.query.fields_for(operation))
+            known: set[str] | None = set(await deps.query.fields_for(operation, source_name))
         except Exception:  # field_caps unavailable: the other checks still run
             known = None
         sources = (await deps.env_overview(operation)).sources
@@ -148,14 +166,17 @@ async def engineer_detection(
 
     async def propose_elastic(args: ElasticRuleSpec) -> str:
         nonlocal sigma_feedback_given
+        if blocked and args.language == "esql":
+            raise ToolError(_esql_refusal(blocked, targets))
         techniques = await check_techniques(args.technique_ids)
         language = QueryLanguage(args.language)
         probe = await deps.query.run(
             ctx,
             language=language,
             text=args.query,
-            target=",".join(scope.index_patterns) if language is QueryLanguage.EQL else None,
+            target=",".join(targets) if language is QueryLanguage.EQL else None,
             max_rows=1,
+            source=source_name,
         )
         if not probe.ok:
             raise ToolError(
@@ -200,7 +221,7 @@ async def engineer_detection(
                     sigma_text = None
         backtest = await backtest_query(
             deps.query, ctx, language=language, text=args.query, entities=fp["entities"],
-            days=cfg.backtest_days,
+            days=cfg.backtest_days, source=source_name,
         )  # fmt: skip
         if backtest.note and "rejected" in backtest.note:
             raise ToolError(backtest.note)
@@ -211,7 +232,7 @@ async def engineer_detection(
                 "detect the activity found. Adjust the conditions and call again."
             )
         slug = artifacts.slugify(args.name)
-        pivots = await _pivots(deps, operation, args.query, language)
+        pivots = await _pivots(deps, operation, args.query, language, source_name, targets)
         guide = artifacts.triage_guide(
             title=args.name, description=args.description, technique_ids=techniques,
             triage_steps=args.triage_steps, false_positives=args.false_positives, pivots=pivots,
@@ -220,7 +241,7 @@ async def engineer_detection(
         rule = artifacts.kibana_rule(
             args.model_copy(update={"technique_ids": techniques}),
             rule_id=str(uuid.UUID(uid)),
-            index_patterns=scope.index_patterns,
+            index_patterns=targets,
             threat=await _threat(deps, techniques),
             note=guide,
         )
@@ -313,9 +334,14 @@ async def engineer_detection(
         return "accepted"
 
     template = (
-        f'FROM {", ".join(scope.index_patterns)} | WHERE event.dataset == "<dataset>" AND <conditions>'
+        f'FROM {", ".join(targets)} | WHERE event.dataset == "<dataset>" AND <conditions>'
         " | KEEP @timestamp, host.name, <fields>"
     )
+    source_lines: list[str] = []
+    if len(in_scope) > 1:  # single-source prompts stay as they were
+        source_lines.append(f"RULE SOURCE: {source_name} (index patterns: {', '.join(targets)})")
+    if blocked:
+        source_lines.append(_language_line(blocked))
     user = "\n".join(
         [
             f"FINDING [{fp['severity']}]: {fp['title']}",
@@ -329,7 +355,8 @@ async def engineer_detection(
                 for o in observations
             ],
             f"PCAP evidence available: {'yes' if pcap_refs else 'no'}",
-            f"QUERY TEMPLATE: {template}",
+            *source_lines,
+            *([] if blocked else [f"QUERY TEMPLATE: {template}"]),
             *([f"ANALYST HINT: {hint}"] if hint else []),
             (await deps.env_overview(operation)).render(),
         ]
@@ -404,6 +431,7 @@ async def engineer_detection(
                 finding_id=str(finding.id),
                 title=spec.name,
                 kind=candidate.kind,
+                source=source_name,
                 technique_ids=fp["technique_ids"],
                 status="validated" if candidate.validation.ok else "draft",
                 artifact_refs=refs,
@@ -433,11 +461,34 @@ def _evidence_lines(observations: list[Any], ledger: dict[str, QueryLedgerRow]) 
     return lines
 
 
+def _language_line(blocked: list[str]) -> str:
+    """One line for the engineer's prompt: ES|QL cannot run on these remote clusters."""
+    return (
+        "RULE LANGUAGE: write the rule in EQL (language=eql). ES|QL cross-cluster search is "
+        f"blocked by licence on {', '.join(blocked)}, which this rule's index patterns include; "
+        "an ES|QL rule is rejected."
+    )
+
+
+def _esql_refusal(blocked: list[str], targets: list[str]) -> str:
+    return (
+        f"an ES|QL rule cannot run on this source: its index patterns ({', '.join(targets)}) "
+        f"include remote cluster(s) {', '.join(blocked)} where ES|QL cross-cluster search is "
+        "blocked by the licence (Kibana ES|QL rules hit the same wall). Write the rule in EQL "
+        "(language=eql), which works across clusters, and call the tool again."
+    )
+
+
 async def _pivots(
-    deps: Deps, operation: Operation, query: str, language: QueryLanguage
+    deps: Deps,
+    operation: Operation,
+    query: str,
+    language: QueryLanguage,
+    source_name: str,
+    targets: list[str],
 ) -> list[tuple[str, str]]:
     scope = operation.scope
-    source = ", ".join(scope.index_patterns)
+    source = ", ".join(targets)
     window = TimeRange(start=scope.time_from, end=scope.time_to)
     pivots: list[tuple[str, str]] = []
     templates = [
@@ -456,7 +507,7 @@ async def _pivots(
             continue
         link = deps.query.deep_link_for(
             QueryRequest(language=QueryLanguage.ESQL, text=text, time_range=window),
-            deps.query.primary_of(operation),
+            source_name,
         )
         pivots.append(
             (label, f"`{' '.join(text.split())}`" + (f" — [Kibana]({link})" if link else ""))
