@@ -33,7 +33,7 @@ from ogar.agents.engine import run_mission
 from ogar.agents.reporter import build_report, mission_usage
 from ogar.api import jobs
 from ogar.api import metrics as metrics_module
-from ogar.backends.base import QueryLanguage, QueryRequest
+from ogar.backends.base import BackendError, QueryLanguage, QueryRequest
 from ogar.config import get_settings
 from ogar.coverage import engine as coverage_engine
 from ogar.db.models import (
@@ -62,6 +62,7 @@ from ogar.knowledge.models import AssetKind, AssetView, FactDraft, FactView
 from ogar.knowledge.reviews import ReviewError, ReviewResult, ReviewView
 from ogar.knowledge.service import KnowledgeError
 from ogar.services import auth, operations
+from ogar.services.query import SourceError
 from ogar.services.runtime import runtime
 
 log = logging.getLogger("ogar.api")
@@ -668,7 +669,11 @@ async def operation_detections(request: Request, operation_id: uuid.UUID) -> dic
     await _authorize(request)
     deps = _deps(request)
     op = await _operation(deps, operation_id)
-    return (await detection_review.review(deps, op)).model_dump()
+    try:
+        return (await detection_review.review(deps, op)).model_dump()
+    except (BackendError, SourceError) as exc:
+        # the SIEM cannot be asked (no credentials, unreachable): say so instead of a bare 500
+        raise HTTPException(status_code=502, detail=f"SIEM unavailable: {exc}") from exc
 
 
 @app.get("/api/missions/{mission_id}/report.docx")
