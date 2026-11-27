@@ -4,6 +4,7 @@
 import * as api from "../api.js";
 import { h, icon } from "../dom.js";
 import { fmt, t, tk, tn } from "../i18n.js";
+import { sweepDialog } from "../jobs.js";
 import * as ui from "../ui.js";
 
 const IOC_STATUSES = ["active", "expired", "false_positive"];
@@ -93,5 +94,6 @@ export function view(ctx) {
     h("div", { class: "span-12" }, focusPanel(ctx, data.focus, data.reports)),
     h("div", { class: "span-12" }, reportsPanel(ctx, data.focus, data.reports)),
     h("div", { class: "span-12" }, iocPanel(ctx, data.iocs, data.ioc_total))), { lines: 10 });
-  return [ui.viewHead({ title: t("nav.intel"), sub: t("intel.sub"), classification: ctx.op.classification }), body];
+  const sweep = ui.gated(ctx, "analyst", ui.button(t("intel.sweep_run"), { kind: "primary", glyph: "play", onclick: () => sweepDialog(ctx) }));
+  return [ui.viewHead({ title: t("nav.intel"), sub: t("intel.sub"), classification: ctx.op.classification, actions: sweep }), body];
 }

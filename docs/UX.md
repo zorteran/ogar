@@ -46,7 +46,7 @@ Wszystko poniżej poziomu „Operacje" dzieje się w kontekście jednej operacji
 |---|---|---|
 | Operacje | `#/` | karty operacji: faza, klauzula, środowisko, okno czasu, wzorce per źródło |
 | Pulpit operacji | `#/o/<op>` | faza i checklista, zakres per źródło, liczniki (hipotezy wg werdyktu, ustalenia wg wagi, luki wg rodzaju, ledger wg statusu), akcje oczekujące, sondy i klastry ze stanem, pokrycie hostów, ostatnie zdarzenia |
-| Misje | `#/o/<op>/missions` | tabela misji z licznikami werdyktów, ustaleń i luk; nowa misja |
+| Misje | `#/o/<op>/missions?tab=findings&review=` | zakładki: **Misje** (tabela z licznikami werdyktów, ustaleń i luk; nowa misja) i **Ustalenia do oceny** (kolejka ustaleń całej operacji z filtrem oceny; przy zakładce liczba nieocenionych) |
 | Misja | `#/o/<op>/m/<id>?tab=…&n=<węzeł>` | zakładki: **Hunt** (drzewo hipoteza → intencja → obserwacja, ustalenia, luki, tropy), **Graf** (SVG), **Ledger**, **Ślad** agentów, **Raport**, **Czat**; szuflada węzła z dowodem |
 | Ledger | `#/o/<op>/ledger?status=&source=&mission=&incomplete=&q=&row=` | każde zapytanie: status, źródło, niepełne klastry, powód odrzucenia, dowód, link do Kibany |
 | Akcje | `#/o/<op>/actions?a=<id>` | kolejka bramki: oczekujące na górze, pełne parametry, wynik, zatwierdź / odrzuć |
@@ -145,7 +145,8 @@ operacji odpytuje `/events` co 5 s, gdy karta jest widoczna. Wskaźnik „na ży
 górnym; aktualizacje nie przesuwają przewinięcia ani fokusu i są ogłaszane w `aria-live`.
 
 **Zapisy.** Tylko istniejące endpointy z RBAC: nowa misja, notatka/wskazówka, trop, fakt,
-ocena ustalenia, decyzja o propozycji faktu, decyzja o akcji, wiadomość czatu. Przycisk, do którego rola nie wystarcza, jest widoczny, ale
+ocena ustalenia, decyzja o propozycji faktu, decyzja o akcji, wiadomość czatu, zadania
+(sweep IOC, baseline, detekcja) i żądanie publikacji detekcji (sekcja 5b). Przycisk, do którego rola nie wystarcza, jest widoczny, ale
 nieaktywny, z wyjaśnieniem wymaganej roli. Token (tryb `api.auth: token`) wpisuje się w oknie
 UI, trzymany jest w `sessionStorage` i nigdy nie jest wyświetlany.
 
@@ -172,6 +173,38 @@ adres z danymi logowania nigdy nie jest pokazywany (odcina go API).
   ustalenie (link do misji), uzasadnienie.
 - Podmioty faktów `process` i `domain` mają w formularzu jednolinijkową podpowiedź o
   dopasowaniu (po nazwie bez ścieżki; domena i poddomeny po granicy etykiety).
+
+### 5b. Zadania analityka i publikacja detekcji
+
+Zadania (`js/jobs.js`) to ta sama praca co w CLI, uruchamiana w tle przez `POST
+/api/operations/{op}/jobs`; wszystko dalej przechodzi przez guard SIEM. Rejestr zadań jest w
+pamięci serwera, więc UI niczego nie zapisuje w przeglądarce, a po restarcie serwera lista jest
+pusta (ślad zostaje w audycie, skutki w ledgerze i grafie).
+
+- **Chip „Zadania”** w pasku górnym (na każdym ekranie operacji) pokazuje liczbę zadań w toku;
+  klik otwiera okno z ostatnimi zadaniami (status, rodzaj, kto, kiedy, czas trwania). Zadanie
+  rozwija się do czytelnego wyniku: sweep — tabela trafień (typ, wartość, liczba, gdzie, link do
+  ledgera) i uwagi; baseline — sekcje per źródło z liczbą kluczy i najczęstszymi wartościami oraz
+  powodami pominięcia (fioletowa „pominięta”); detekcja — nazwa, rodzaj, źródło, linie walidacji,
+  liczby backtestu i link do ekranu Detekcje; błąd — tekst błędu. Lista odświeża się z
+  `/events` (zdarzenia `job.started` / `job.finished`, co 6 s) i, tylko gdy zadanie trwa,
+  z `GET /jobs` co 3 s; zakończenie zadania daje toast i odświeża ekran.
+- **Punkty wejścia** (rola `analyst`, dla obserwatora nieaktywne z wyjaśnieniem): „Uruchom sweep
+  IOC” w Wywiadzie; „Oblicz baseline” na Pulpicie (etykieta, domyślnie `reference`, opcjonalne
+  okno od–do, domyślnie okno operacji); „Utwórz detekcję” w stopce panelu ustalenia w misji
+  (rodzaj reguły: automatycznie / Elastic / Suricata, wskazówka do 2000 znaków, źródło).
+  Wybór źródeł jest widoczny tylko, gdy środowisko operacji ma więcej niż jedno źródło; dla
+  detekcji domyślnie „z dowodów ustalenia” (pole `source` nie jest wysyłane).
+- Odmowy serwera (409 — już działają dwa zadania, 422, 403) są czytelnie w oknie i w toaście.
+- **Publikacja detekcji.** „Publikuj…” przy kandydacie (kolumna tabeli i stopka szuflady) otwiera
+  okno, które mówi wprost, że powstają tylko żądania czekające na zatwierdzenie na ekranie Akcje;
+  pole „Przestrzeń Kibany” jest tekstem (allowlistę egzekwuje serwer). Po sukcesie okno zamienia
+  się w listę utworzonych żądań z linkami do Akcji; błąd pokazuje `detail` z serwera.
+- **Ustalenia do oceny** (zakładka na ekranie Misje, `js/findings.js`): ustalenia wszystkich misji
+  operacji, domyślnie „nieocenione”, chipy: nieocenione / potwierdzone / fałszywy alarm /
+  oczekiwane / wszystkie (z licznikami). Wiersz: waga, tytuł, misja, kiedy, ocena. Klik otwiera
+  ustalenie w misji (`?n=`), gdzie działa panel i okno oceny z `review.js`; kolejka niczego nie
+  ocenia sama. Limit API (1000) jest sygnalizowany notatką.
 
 ## 6. Dostępność
 

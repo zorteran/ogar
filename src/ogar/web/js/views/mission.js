@@ -6,6 +6,7 @@ import { emit } from "../bus.js";
 import { h, icon } from "../dom.js";
 import { huntGraph } from "../graph.js";
 import { fmt, t, tk, tn } from "../i18n.js";
+import { detectionDialog } from "../jobs.js";
 import { markdown } from "../md.js";
 import { ledgerDetail, ledgerDrawer, ledgerTable, nodeIcon, nodeText, short, traceList } from "../parts.js";
 import { reviewBadge, reviewBlock, reviewDialog } from "../review.js";
@@ -326,7 +327,10 @@ function nodeDrawer(ctx, m, node) {
     title: node.kind === "finding" ? node.props.title : `${tk("kind", node.kind)} ${node.ref}`,
     kicker: [h("span", { class: "row faint" }, icon(nodeIcon(node.kind)), tk("kind", node.kind)), h("span", { class: "mono faint" }, node.ref)],
     classification: node.classification, onClose: () => ctx.setQuery({ n: null }), body: drawerBody(ctx, m, node),
-    actions: node.kind === "finding" ? ui.gated(ctx, "analyst", ui.button(node.review ? t("review.action_again") : t("review.action"), { kind: "primary", glyph: "check", dataset: { fkey: "review-finding" }, onclick: () => reviewDialog(ctx, node) })) : null,
+    actions: node.kind === "finding" ? [
+      ui.gated(ctx, "analyst", ui.button(t("jobs.detection_run"), { glyph: "detections", dataset: { fkey: "detection-finding" }, onclick: () => detectionDialog(ctx, node, m.mission.id) })),
+      ui.gated(ctx, "analyst", ui.button(node.review ? t("review.action_again") : t("review.action"), { kind: "primary", glyph: "check", dataset: { fkey: "review-finding" }, onclick: () => reviewDialog(ctx, node) })),
+    ] : null,
   });
 }
 

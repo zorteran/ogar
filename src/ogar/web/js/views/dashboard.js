@@ -5,6 +5,7 @@ import * as api from "../api.js";
 import { emit } from "../bus.js";
 import { h, icon } from "../dom.js";
 import { fmt, t, tk } from "../i18n.js";
+import { baselineDialog } from "../jobs.js";
 import { nodeText } from "../parts.js";
 import { reviewBadge } from "../review.js";
 import * as ui from "../ui.js";
@@ -172,7 +173,10 @@ export function view(ctx) {
     ui.viewHead({
       title: op.name, classification: op.classification,
       kicker: [h("span", {}, t("nav.dashboard")), ui.tag(tk("phase", op.phase), "blue"), h("span", { class: "chip" }, icon("environment"), op.environment), op.team ? h("span", { class: "chip" }, icon("user"), op.team) : null],
-      actions: ui.linkButton(t("nav.missions"), ctx.href("missions"), { glyph: "missions" }),
+      actions: [
+        ui.gated(ctx, "analyst", ui.button(t("jobs.baseline_run"), { glyph: "play", onclick: () => baselineDialog(ctx) })),
+        ui.linkButton(t("nav.missions"), ctx.href("missions"), { glyph: "missions" }),
+      ],
     }),
     h("div", { class: "grid" },
       h("div", { class: "span-12" }, phasePanel(ctx, base)),

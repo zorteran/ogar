@@ -1,8 +1,10 @@
 // Detection engineering review: candidates from findings through validation, backtest and
-// emulation to the rules repository. Read-only: publishing and stage changes are CLI operations.
+// emulation to the rules repository. Publishing only queues action requests (approved on the
+// Actions screen); stage changes are CLI operations.
 
 import * as api from "../api.js";
-import { h, icon } from "../dom.js";
+import { emit } from "../bus.js";
+import { clear, h, icon } from "../dom.js";
 import { fmt, t, tk } from "../i18n.js";
 import { markdown } from "../md.js";
 import * as ui from "../ui.js";
@@ -70,6 +72,49 @@ function indicatorsPanel(review, error) {
     i.alerts_visible ? null : h("div", { style: { "margin-top": "12px" } }, ui.note([ui.blind(t("detections.alerts_blind_tag")), " ", t("detections.alerts_blind")], "violet", "eyeoff")),
   ]);
 }
+
+// ---------------------------------------------------------------- publishing
+
+/** Queue the repository change (and optionally a disabled Kibana rule): creates requests, nothing runs. */
+function publishDialog(ctx, entry) {
+  const node = entry.node;
+  const space = h("input", { class: "input", maxlength: "128", autocomplete: "off", spellcheck: "false", style: { width: "100%" } });
+  const slot = h("div", { "aria-live": "polite" });
+  const body = h("div", { class: "col", style: { gap: "12px" } },
+    h("strong", { class: "wrap" }, titleOf(entry)),
+    ui.note(t("detections.publish_note", { actor: ctx.session.actor }), "", "info"),
+    ui.field(t("detections.publish_space"), space, t("detections.publish_space_help")),
+    slot);
+  let dialog = null;
+  let submit = null;
+  const done = (rows) => {
+    emit("refresh", "/api/"); // the pending count in the rail
+    ctx.toast(t("detections.publish_queued", { n: rows.length }));
+    clear(body, ui.note(t("detections.publish_result", { n: rows.length }), "green", "check"),
+      h("ul", { class: "list" }, rows.map((row) => h("li", {}, h("span", { class: "fg-amber" }, icon("clock")),
+        h("div", { class: "grow" }, h("a", { href: ctx.href("actions", { a: row.id }), onclick: () => ui.closeDialog() }, row.summary), h("div", { class: "faint mono" }, row.kind))))));
+    clear(dialog.box.querySelector(".dialog-foot"),
+      ui.button(t("action.close"), { onclick: () => dialog.close() }),
+      ui.linkButton(t("detections.publish_open_actions"), ctx.href("actions"), { kind: "primary", glyph: "actions", onclick: () => ui.closeDialog() }));
+  };
+  const send = async () => {
+    slot.replaceChildren();
+    submit.disabled = true;
+    try {
+      const rows = await api.post(`/api/operations/${ctx.op.id}/detections/${encodeURIComponent(entry.ref)}/publish`, { mission_id: node.mission_id, kibana_space: space.value.trim() || null });
+      done(rows);
+    } catch (error) {
+      submit.disabled = false;
+      slot.replaceChildren(ui.errorBox(error)); // the server's detail says what is missing
+    }
+  };
+  submit = ui.button(t("detections.publish_submit"), { kind: "primary", glyph: "actions", onclick: send });
+  dialog = ui.dialog({ title: t("detections.publish_title"), wide: true, body, actions: [ui.button(t("action.cancel"), { onclick: () => dialog.close() }), submit] });
+  return dialog;
+}
+
+const publishButton = (ctx, entry, attrs = {}) => ui.gated(ctx, "analyst", ui.button(t("detections.publish"), { glyph: "actions", ...attrs,
+  onclick: (event) => { event.stopPropagation(); publishDialog(ctx, entry); } }));
 
 // ---------------------------------------------------------------- drawer sections
 
@@ -192,7 +237,10 @@ function drawerFor(ctx, entry, data, close) {
     feedbackSection(feedback),
     node ? artifactsSection(ctx, p.artifact_refs) : null,
   ];
-  return ui.drawer({ title: titleOf(entry), kicker: h("span", { class: "chip mono" }, entry.ref), classification: node ? node.classification : null, onClose: close, body });
+  return ui.drawer({
+    title: titleOf(entry), kicker: h("span", { class: "chip mono" }, entry.ref), classification: node ? node.classification : null, onClose: close, body,
+    actions: node && node.mission_id ? publishButton(ctx, entry, { kind: "primary", dataset: { fkey: "publish-candidate" } }) : null,
+  });
 }
 
 // ---------------------------------------------------------------- screen
@@ -235,6 +283,7 @@ export function view(ctx) {
         { label: t("detections.col.repo"), cls: "fit opt", render: (e) => (e.rule ? published(e.rule.published) : h("span", { class: "faint" }, "–")), sort: (e) => (e.rule ? e.rule.published : null) },
         { label: t("detections.col.alerts"), cls: "fit num opt", title: t("detections.col.alerts_help"), render: (e) => (e.rule ? alertsCell(e.rule.alerts) : h("span", { class: "faint" }, "–")), sort: (e) => (e.rule ? e.rule.alerts : null) },
         { label: t("detections.col.tpfp"), cls: "fit num opt", render: (e) => (e.rule ? h("span", { class: "mono" }, `${fmt.num(e.rule.true_positives)} / ${fmt.num(e.rule.false_positives)}`) : h("span", { class: "faint" }, "–")), sort: (e) => (e.rule ? e.rule.true_positives : null) },
+        { label: t("detections.col.publish"), cls: "fit opt", render: (e) => (e.node && e.node.mission_id ? publishButton(ctx, e, { class: "small" }) : h("span", { class: "faint" }, "–")) },
       ];
       return [
         indicatorsPanel(review, reviewResult.error),
@@ -244,7 +293,7 @@ export function view(ctx) {
           key: (e) => e.ref, selected: q.c, onOpen: (e) => ctx.setQuery({ c: e.ref, f: null }), label: t("nav.detections"),
           empty: ui.empty(t("state.no_match"), null, { compact: true, icon: "filter" }),
         }),
-        h("div", { style: { "margin-top": "12px" } }, ui.note([t("detections.cli_note"), " ", h("code", { class: "chip mono" }, "ogar detection publish"), " ", h("code", { class: "chip mono" }, "ogar detection stage")], "", "info")),
+        h("div", { style: { "margin-top": "12px" } }, ui.note([t("detections.cli_note"), " ", h("code", { class: "chip mono" }, "ogar detection stage")], "", "info")),
       ];
     }, { lines: 8 });
 
