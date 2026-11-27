@@ -6,6 +6,7 @@ import { emit } from "../bus.js";
 import { h, icon } from "../dom.js";
 import { fmt, t, tk } from "../i18n.js";
 import { nodeText } from "../parts.js";
+import { reviewBadge } from "../review.js";
 import * as ui from "../ui.js";
 
 const VERDICT_TONE = { supported: "red", inconclusive: "amber", refuted: "green", testing: "blue", open: "grey" };
@@ -149,7 +150,7 @@ function topFindings(ctx, base) {
     return ui.panel(t("dash.top_findings"), !rows.length ? h("div", { class: "muted" }, t("dash.no_findings")) : h("ul", { class: "list" }, rows.map((n) =>
       h("li", {}, h("span", { style: { width: "92px", flex: "none" } }, ui.severity(n.props.severity)),
         h("div", { class: "grow" }, h("a", { href: ctx.hrefMission(n.mission_id, { n: n.ref }) }, nodeText(n)),
-          h("div", { class: "row wrapping faint" }, h("span", { class: "trunc" }, titles[n.mission_id] || ""), n.props.technique_ids.map((id) => ui.technique(id, ctx.op.name))))))));
+          h("div", { class: "row wrapping faint" }, reviewBadge(n.review), h("span", { class: "trunc" }, titles[n.mission_id] || ""), n.props.technique_ids.map((id) => ui.technique(id, ctx.op.name))))))));
   }, { lines: 5 });
 }
 

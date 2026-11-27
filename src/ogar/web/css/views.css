@@ -1058,3 +1058,14 @@ details.summary .prose {
     padding: 0;
   }
 }
+
+/* ------------------------------------------------------------------ fact proposals (ADR-016) */
+
+/* A proposed fact is not context yet: tinted and marked on the left, unlike active rows. */
+table.data tr.proposed > td {
+  background: color-mix(in srgb, var(--amber-soft) 55%, transparent);
+}
+
+table.data tr.proposed > td:first-child {
+  box-shadow: inset 3px 0 0 var(--amber);
+}

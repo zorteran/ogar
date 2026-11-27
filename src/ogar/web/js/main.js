@@ -300,6 +300,12 @@ function paintRail(route) {
     if (!link || !pending || link.querySelector(".count")) return;
     link.querySelector("kbd").before(h("span", { class: "count alert", title: t("actions.pending_n", { n: pending }) }, String(pending)));
   }).catch(() => {});
+  // fact proposals awaiting a decision: also visible from every screen, on the knowledge item
+  api.get(`/api/environments/${encodeURIComponent(route.op.environment)}/facts?status=proposed`).then((proposals) => {
+    const link = rail.querySelector('[data-screen="knowledge"]');
+    if (!link || !proposals.length || link.querySelector(".count")) return;
+    link.querySelector("kbd").before(h("span", { class: "count alert", title: t("knowledge.proposals_title", { n: proposals.length }) }, String(proposals.length)));
+  }).catch(() => {});
 }
 
 function applyRail() {

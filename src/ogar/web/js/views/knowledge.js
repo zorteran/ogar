@@ -5,6 +5,7 @@ import * as api from "../api.js";
 import { emit } from "../bus.js";
 import { h, icon } from "../dom.js";
 import { fmt, t, tk, tn } from "../i18n.js";
+import { reviewBadge } from "../review.js";
 import * as ui from "../ui.js";
 
 const ROLES = ["vulnerability_scanner", "printer", "domain_controller", "dns_server", "proxy", "mail_server", "file_server", "web_server", "database", "backup_server", "monitoring", "jump_host", "admin_workstation", "network_device", "iot", "honeypot", "other"];
@@ -12,18 +13,24 @@ const ASSET_KINDS = ["host", "ip", "subnet", "account", "service"];
 const ORIGINS = ["discovery", "import", "manual"];
 const ASSET_TO_FACT_KIND = { host: "host", ip: "ip", subnet: "cidr", account: "account" };
 const ASSETS_SHOWN = 300;
+const FACT_KINDS = ["host", "ip", "cidr", "account", "process", "domain"];
+const STATES = ["active", "proposed", "expired", "revoked", "rejected"];
 
 /** Drop cached knowledge GETs and redraw. Through the bus so that it also works when the view was
  *  drawn again while a dialog was open (a stale ctx would not redraw). */
 const refresh = () => emit("refresh", "/api/environments/");
 
 const mono = (text) => h("span", { class: "mono" }, text);
+/** "finding:content:6cf8d1d41352ac28423b4c28" -> "finding 6cf8d1d4" (full value in the title). */
+const shortRef = (ref) => { const parts = String(ref).split(":"); return parts.length > 1 ? `${parts[0]} ${parts[parts.length - 1].slice(0, 8)}` : String(ref).slice(0, 20); };
 const dash = () => h("span", { class: "faint" }, "–");
 const lower = (value) => String(value ?? "").toLowerCase();
 
 // ---------------------------------------------------------------- facts: state and matching
 
 function factState(fact) {
+  if (fact.status === "proposed") return "proposed";
+  if (fact.status === "rejected") return "rejected";
   if (fact.revoked_at) return "revoked";
   if (fact.valid_until && new Date(fact.valid_until).getTime() < Date.now()) return "expired";
   return "active";
@@ -32,6 +39,8 @@ function factState(fact) {
 function stateTag(fact) {
   const state = factState(fact);
   if (state === "active") return ui.tag(t("knowledge.state_active"), "green", "check");
+  if (state === "proposed") return ui.tag(t("knowledge.state_proposed"), "amber", "clock");
+  if (state === "rejected") return ui.tag(t("knowledge.state_rejected"), "grey", "blocked");
   if (state === "expired") return ui.tag(t("knowledge.state_expired"), "grey", "clock");
   return ui.tag(t("knowledge.state_revoked"), "grey", "blocked");
 }
@@ -43,7 +52,7 @@ function matches(fact, asset) {
 }
 
 function factText(fact) {
-  return [fact.subject, fact.statement, fact.role, tk("knowledge.role", fact.role), fact.author, fact.ref, fact.expected_behaviour].filter(Boolean).join(" ").toLowerCase();
+  return [fact.subject, fact.statement, fact.role, tk("knowledge.role", fact.role), fact.author, fact.proposed_by, fact.source_ref, fact.ref, fact.expected_behaviour].filter(Boolean).join(" ").toLowerCase();
 }
 
 function assetText(asset) {
@@ -71,8 +80,10 @@ function addFactDialog(ctx, env, prefill = {}) {
   const subject = h("input", { class: "input", type: "text", maxlength: "255", value: prefill.subject || "", autocomplete: "off", spellcheck: "false", required: true, autofocus: true });
   const kind = ui.select([
     { value: "", label: t("knowledge.kind_auto") },
-    ...["host", "ip", "cidr", "account"].map((k) => ({ value: k, label: tk("knowledge.kind", k) })),
-  ], prefill.kind || "", () => {});
+    ...FACT_KINDS.map((k) => ({ value: k, label: tk("knowledge.kind", k) })),
+  ], prefill.kind || "", (value) => showHint(value));
+  const kindHint = h("span", { "aria-live": "polite" });
+  const showHint = (value) => kindHint.replaceChildren(value === "process" || value === "domain" ? t(`knowledge.kind_hint.${value}`) : "");
   const role = ui.select(roleOptions(), "other", () => {});
   const statement = h("textarea", { class: "textarea", rows: "4", maxlength: "500", required: true, placeholder: t("knowledge.statement_placeholder") });
   const expected = h("input", { class: "input", type: "text", maxlength: "300", autocomplete: "off", placeholder: t("knowledge.expected_placeholder") });
@@ -80,6 +91,7 @@ function addFactDialog(ctx, env, prefill = {}) {
   const slot = h("div");
   let dialog = null;
   let submit = null;
+  showHint(kind.value);
 
   const send = async () => {
     slot.replaceChildren();
@@ -113,7 +125,7 @@ function addFactDialog(ctx, env, prefill = {}) {
       ui.note(t("knowledge.author_note", { actor: ctx.session.actor }), "", "info"),
       ui.field(t("knowledge.subject"), subject, t("knowledge.subject_help")),
       h("div", { class: "row top", style: { gap: "12px" } },
-        h("div", { class: "grow" }, ui.field(t("knowledge.subject_kind"), kind)),
+        h("div", { class: "grow" }, ui.field(t("knowledge.subject_kind"), kind, kindHint)),
         h("div", { class: "grow" }, ui.field(t("knowledge.col.role"), role))),
       ui.field(t("knowledge.col.statement"), statement, t("knowledge.statement_help")),
       ui.field(t("knowledge.col.expected"), expected, t("knowledge.expected_help")),
@@ -146,11 +158,74 @@ async function revoke(ctx, env, fact) {
   refresh();
 }
 
+// ---------------------------------------------------------------- proposals: accept, reject
+
+async function accept(ctx, env, fact) {
+  const confirmed = await ui.confirm({
+    title: t("knowledge.accept_title"),
+    body: h("div", { class: "col", style: { gap: "8px" } },
+      h("div", {}, subjectCell(fact)),
+      h("div", { class: "prose wrap" }, fact.statement),
+      ui.note(t("knowledge.accept_text", { actor: ctx.session.actor }), "", "info")),
+    confirmLabel: t("knowledge.accept_confirm"),
+  });
+  if (!confirmed) return;
+  try {
+    await api.post(`/api/environments/${encodeURIComponent(env)}/facts/${encodeURIComponent(fact.id)}/accept`, {});
+    ctx.toast(t("knowledge.accepted"));
+  } catch (error) {
+    ctx.toast(error.detail || error.message, "error");
+  }
+  refresh();
+}
+
+/** Rejecting needs a reason: the row stays in the database with who, when and why. */
+function rejectDialog(ctx, env, fact) {
+  const reason = h("textarea", { class: "textarea", rows: "3", maxlength: "500", required: true, autofocus: true });
+  const slot = h("div");
+  let dialog = null;
+  let submit = null;
+  const send = async () => {
+    slot.replaceChildren();
+    const text = reason.value.trim();
+    if (!text) return slot.replaceChildren(ui.errorBox(new Error(t("knowledge.err_reject_reason"))));
+    submit.disabled = true;
+    try {
+      await api.post(`/api/environments/${encodeURIComponent(env)}/facts/${encodeURIComponent(fact.id)}/reject`, { reason: text });
+      dialog.close();
+      ctx.toast(t("knowledge.rejected"));
+      refresh();
+    } catch (error) {
+      submit.disabled = false;
+      slot.replaceChildren(ui.errorBox(error));
+    }
+  };
+  submit = ui.button(t("knowledge.reject_confirm"), { kind: "danger", onclick: send });
+  dialog = ui.dialog({
+    title: t("knowledge.reject_title"),
+    wide: true,
+    body: h("div", { class: "col", style: { gap: "12px" } },
+      h("div", {}, subjectCell(fact)),
+      h("div", { class: "prose wrap" }, fact.statement),
+      ui.note(t("knowledge.reject_text", { actor: ctx.session.actor }), "amber", "warning"),
+      ui.field(t("knowledge.reject_reason"), reason, t("review.reason_help")),
+      slot),
+    actions: [ui.button(t("action.cancel"), { onclick: () => dialog.close() }), submit],
+  });
+  return dialog;
+}
+
+const proposalButtons = (ctx, env, fact, small = false) => [
+  ui.gated(ctx, "analyst", ui.button(t("knowledge.accept"), { glyph: small ? null : "check", class: small ? "small" : "", onclick: () => accept(ctx, env, fact) })),
+  ui.gated(ctx, "analyst", ui.button(t("knowledge.reject"), { glyph: small ? null : "blocked", class: small ? "small" : "", onclick: () => rejectDialog(ctx, env, fact) })),
+];
+
 // ---------------------------------------------------------------- drawers
 
 function factDrawer(ctx, env, fact, assets, close) {
   const about = assets.filter((a) => matches(fact, a));
-  const revoked = factState(fact) === "revoked";
+  const state = factState(fact);
+  const closed = state === "revoked" || state === "proposed" || state === "rejected";
   ctx.drawer(ui.drawer({
     title: fact.subject,
     kicker: [stateTag(fact), h("span", { class: "chip" }, tk("knowledge.kind", fact.subject_kind)), h("span", { class: "chip" }, tk("knowledge.role", fact.role))],
@@ -159,11 +234,15 @@ function factDrawer(ctx, env, fact, assets, close) {
     body: [
       h("div", {}, h("h3", { class: "title", style: { "margin-bottom": "6px" } }, t("knowledge.col.statement")), h("div", { class: "prose wrap" }, fact.statement)),
       fact.expected_behaviour ? h("div", {}, h("h3", { class: "title", style: { "margin-bottom": "6px" } }, t("knowledge.col.expected")), h("div", { class: "prose wrap" }, fact.expected_behaviour)) : null,
-      ui.note(t("knowledge.context_short"), "", "info"),
+      state === "proposed" ? ui.note(t("knowledge.proposed_note"), "amber", "clock") : ui.note(t("knowledge.context_short"), "", "info"),
       ui.kv([
         [t("knowledge.subject"), subjectCell(fact)],
         [t("knowledge.col.role"), tk("knowledge.role", fact.role)],
-        [t("knowledge.col.author"), h("span", { class: "row" }, ui.actor(fact.author), ui.time(fact.created_at, "dt"))],
+        [state === "proposed" || state === "rejected" ? t("knowledge.proposed_by") : t("knowledge.col.author"), h("span", { class: "row" }, ui.actor(fact.proposed_by || fact.author), ui.time(fact.created_at, "dt"))],
+        fact.proposed_by && state === "active" ? [t("knowledge.proposed_by"), ui.actor(fact.proposed_by)] : null,
+        fact.source_ref ? [t("knowledge.source_ref"), mono(fact.source_ref)] : null,
+        fact.decided_by ? [t("knowledge.decided_by"), h("span", { class: "row" }, ui.actor(fact.decided_by), ui.time(fact.decided_at, "dt"))] : null,
+        fact.decision_reason ? [t("knowledge.decision_reason"), h("span", { class: "wrap" }, fact.decision_reason)] : null,
         [t("knowledge.col.valid_until"), validUntil(fact)],
         fact.revoked_at ? [t("knowledge.revoked_by"), h("span", { class: "row" }, ui.actor(fact.revoked_by), ui.time(fact.revoked_at, "dt"))] : null,
         [t("knowledge.environment"), mono(fact.environment)],
@@ -175,7 +254,8 @@ function factDrawer(ctx, env, fact, assets, close) {
           ? h("div", { class: "row wrapping", style: { gap: "4px" } }, about.map((a) => h("a", { class: "chip mono", href: ctx.href("knowledge", { tab: "assets", asset: a.id }), title: t("knowledge.open_asset") }, `${a.key}`)))
           : h("div", { class: "muted" }, t("knowledge.no_matching_assets"))),
     ],
-    actions: revoked ? null : ui.gated(ctx, "analyst", ui.button(t("knowledge.revoke"), { glyph: "blocked", onclick: () => revoke(ctx, env, fact) })),
+    actions: state === "proposed" ? proposalButtons(ctx, env, fact)
+      : closed ? null : ui.gated(ctx, "analyst", ui.button(t("knowledge.revoke"), { glyph: "blocked", onclick: () => revoke(ctx, env, fact) })),
   }));
 }
 
@@ -219,8 +299,8 @@ function assetDrawer(ctx, env, asset, facts, close) {
 
 function factsTab(ctx, env, facts, assets) {
   const q = ctx.q;
-  const state = ["active", "expired", "revoked", "all"].includes(q.state) ? q.state : "active";
-  const counts = { active: 0, expired: 0, revoked: 0 };
+  const state = [...STATES, "all"].includes(q.state) ? q.state : "active";
+  const counts = { active: 0, proposed: 0, expired: 0, revoked: 0, rejected: 0 };
   for (const f of facts) counts[factState(f)] += 1;
   const needle = lower(q.q);
   const rows = facts
@@ -232,8 +312,10 @@ function factsTab(ctx, env, facts, assets) {
     ui.search(q.q, (value) => ctx.setQuery({ q: value }), t("knowledge.filter_facts")),
     ui.segmented([
       { value: "active", label: t("knowledge.state_active"), count: counts.active },
+      { value: "proposed", label: t("knowledge.state_proposed"), count: counts.proposed },
       { value: "expired", label: t("knowledge.state_expired"), count: counts.expired },
       { value: "revoked", label: t("knowledge.state_revoked"), count: counts.revoked },
+      ...(counts.rejected || state === "rejected" ? [{ value: "rejected", label: t("knowledge.state_rejected"), count: counts.rejected }] : []),
       { value: "all", label: t("filter.all"), count: facts.length },
     ], state, (value) => ctx.setQuery({ state: value === "active" ? null : value }), t("knowledge.col.state")),
     h("span", { class: "spacer" }), addButton);
@@ -241,7 +323,16 @@ function factsTab(ctx, env, facts, assets) {
   if (!facts.length) {
     return [toolbar, ui.empty(t("knowledge.no_facts"), t("knowledge.no_facts_detail"), { icon: "knowledge", command: "ogar asset import <facts.csv>" })];
   }
-  const columns = [
+  const proposals = state === "proposed";
+  const proposalColumns = [
+    { label: t("knowledge.subject"), cls: "fit", sort: (f) => f.subject, render: subjectCell },
+    { label: t("knowledge.col.statement"), render: (f) => h("span", { class: "clip", title: f.statement }, f.statement) },
+    { label: t("knowledge.col.source"), cls: "fit", sort: (f) => f.source_ref || "", render: (f) => (f.source_ref ? h("span", { class: "mono muted", title: f.source_ref }, shortRef(f.source_ref)) : dash()) },
+    { label: t("knowledge.col.proposed_by"), cls: "fit", sort: (f) => f.proposed_by || f.author, render: (f) => ui.actor(f.proposed_by || f.author) },
+    { label: t("knowledge.col.created"), cls: "fit", sort: (f) => f.created_at, render: (f) => ui.time(f.created_at) },
+    { label: "", cls: "fit", render: (f) => h("span", { class: "row", style: { gap: "4px" } }, proposalButtons(ctx, env, f, true)) },
+  ];
+  const columns = proposals ? proposalColumns : [
     { label: t("knowledge.col.state"), cls: "fit", sort: (f) => factState(f), render: stateTag },
     { label: t("knowledge.subject"), cls: "fit", sort: (f) => f.subject, render: subjectCell },
     { label: t("knowledge.col.role"), cls: "fit", sort: (f) => tk("knowledge.role", f.role), render: (f) => tk("knowledge.role", f.role) },
@@ -251,11 +342,16 @@ function factsTab(ctx, env, facts, assets) {
     { label: t("knowledge.col.created"), cls: "fit", sort: (f) => f.created_at, render: (f) => ui.time(f.created_at) },
     { label: t("knowledge.col.valid_until"), cls: "fit", sort: (f) => f.valid_until, render: validUntil },
   ];
+  const empty = proposals && !facts.some((f) => factState(f) === "proposed")
+    ? ui.empty(t("knowledge.no_proposals"), t("knowledge.no_proposals_detail"), { icon: "knowledge" })
+    : ui.empty(t("state.no_match"), null, { compact: true, icon: "filter" });
   return [
     toolbar,
+    proposals ? h("div", { style: { "margin-bottom": "12px" } }, ui.note(t("knowledge.proposed_note"), "amber", "clock")) : null,
     ui.table(columns, rows, {
       key: (f) => f.ref, selected: q.fact, onOpen: (f) => ctx.setQuery({ fact: f.ref }), label: t("knowledge.tab_facts"),
-      empty: ui.empty(t("state.no_match"), null, { compact: true, icon: "filter" }),
+      rowAttrs: (f) => (factState(f) === "proposed" ? { class: "proposed" } : {}),
+      empty,
     }),
   ];
 }
@@ -316,17 +412,42 @@ function assetsTab(ctx, env, facts, assets) {
   ];
 }
 
+// ---------------------------------------------------------------- reviews tab
+
+function reviewsTab(ctx, reviews) {
+  const needle = lower(ctx.q.q);
+  const rows = reviews.filter((r) => !needle || [r.finding_title, r.reason, r.reviewer, r.verdict, tk("review", r.verdict)].join(" ").toLowerCase().includes(needle));
+  const toolbar = h("div", { class: "toolbar" }, ui.search(ctx.q.q, (value) => ctx.setQuery({ q: value }), t("knowledge.filter_reviews")));
+  if (!reviews.length) return [toolbar, ui.empty(t("knowledge.no_reviews"), t("knowledge.no_reviews_detail"), { icon: "finding" })];
+  const missionLink = (r) => {
+    const op = ctx.ops.find((o) => o.id === r.operation_id);
+    return r.mission_id && op ? h("a", { href: `#/o/${encodeURIComponent(op.name)}/m/${encodeURIComponent(r.mission_id)}`, title: t("knowledge.open_mission") }, r.finding_title) : r.finding_title;
+  };
+  const columns = [
+    { label: t("knowledge.col.when"), cls: "fit", sort: (r) => r.created_at, render: (r) => ui.time(r.created_at) },
+    { label: t("knowledge.col.reviewer"), cls: "fit", sort: (r) => r.reviewer, render: (r) => ui.actor(r.reviewer) },
+    { label: t("knowledge.col.verdict"), cls: "fit", sort: (r) => r.verdict, render: (r) => reviewBadge(r) },
+    { label: t("knowledge.col.finding"), render: (r) => h("span", { class: "clip", title: r.finding_title }, missionLink(r)) },
+    { label: t("knowledge.col.reason"), render: (r) => h("span", { class: "clip muted", title: r.reason }, r.reason) },
+  ];
+  return [
+    toolbar,
+    h("div", { style: { "margin-bottom": "12px" } }, ui.note(t("knowledge.reviews_note"), "", "info")),
+    ui.table(columns, rows, { key: (r) => r.id, label: t("knowledge.tab_reviews"), empty: ui.empty(t("state.no_match"), null, { compact: true, icon: "filter" }) }),
+  ];
+}
+
 // ---------------------------------------------------------------- view
 
 export function view(ctx) {
   const env = ctx.op.environment;
   const base = `/api/environments/${encodeURIComponent(env)}`;
   const q = ctx.q;
-  const tab = q.tab === "assets" ? "assets" : "facts";
+  const tab = q.tab === "assets" || q.tab === "reviews" ? q.tab : "facts";
 
   const body = ui.loader(
-    () => Promise.all([api.get(`${base}/facts?include_revoked=true`), api.get(`${base}/assets?limit=2000`)]),
-    ([facts, assets]) => {
+    () => Promise.all([api.get(`${base}/facts?status=all`), api.get(`${base}/assets?limit=2000`), tab === "reviews" ? api.get(`${base}/reviews`) : []]),
+    ([facts, assets, reviews]) => {
       const activeCount = facts.filter((f) => factState(f) === "active").length;
       if (tab === "facts" && q.fact) {
         const fact = facts.find((f) => f.ref === q.fact || f.id === q.fact);
@@ -343,8 +464,9 @@ export function view(ctx) {
         ui.tabs([
           { id: "facts", label: t("knowledge.tab_facts"), icon: "note", count: activeCount },
           { id: "assets", label: t("knowledge.tab_assets"), icon: "host", count: assets.length },
+          { id: "reviews", label: t("knowledge.tab_reviews"), icon: "finding", count: tab === "reviews" ? reviews.length : undefined },
         ], tab, (id) => ctx.setQuery({ tab: id === "facts" ? null : id, q: null, state: null, kind: null, origin: null, fact: null, asset: null }), t("knowledge.tabs")),
-        h("div", { style: { "margin-top": "12px" } }, tab === "facts" ? factsTab(ctx, env, facts, assets) : assetsTab(ctx, env, facts, assets)),
+        h("div", { style: { "margin-top": "12px" } }, tab === "facts" ? factsTab(ctx, env, facts, assets) : tab === "assets" ? assetsTab(ctx, env, facts, assets) : reviewsTab(ctx, reviews)),
       ];
     },
     { lines: 10 },

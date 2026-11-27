@@ -49,6 +49,11 @@ def with_known_assets(tool: Tool, lookup: Lookup) -> Tool:
         except Exception:
             log.warning("known-assets lookup failed for tool %s", tool.name, exc_info=True)
             return text
-        return f"{text}\n\n{block}" if block else text
+        if not block:
+            return text
+        # right after the head line, not at the end: the agent loop cuts long results from the
+        # tail, and a fact that silently drops off exactly when there is much data is no fact
+        head, sep, rest = text.partition("\n")
+        return f"{head}\n\n{block}\n\n{rest}" if sep else f"{text}\n\n{block}"
 
     return replace(tool, handler=handler)

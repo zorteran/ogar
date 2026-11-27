@@ -53,7 +53,7 @@ Wszystko poniżej poziomu „Operacje" dzieje się w kontekście jednej operacji
 | Detekcje | `#/o/<op>/detections?c=<ref>` | kandydaci: etap, walidacja (lista sprawdzeń), backtest, emulacja, artefakty z treścią |
 | Pokrycie | `#/o/<op>/coverage?layer=&t=<T…>` | macierz ATT&CK (taktyki × techniki) w czterech warstwach: telemetria, reguły, hunty, luki |
 | Środowisko | `#/o/<op>/environment` | źródła, zdalne klastry, sondy z atrybutami widoczności, źródła danych, pokrycie hostów z listą brakujących |
-| Wiedza | `#/o/<op>/knowledge?tab=facts\|assets` | fakty (autor, data, ważność, odwołanie), zasoby; dodaj / odwołaj fakt |
+| Wiedza | `#/o/<op>/knowledge?tab=facts\|assets\|reviews&state=` | fakty (autor, data, ważność, odwołanie; stany aktywny / proponowany / wygasły / odwołany / odrzucony), zasoby, historia ocen ustaleń; dodaj / odwołaj fakt, zaakceptuj / odrzuć propozycję |
 | Wywiad | `#/o/<op>/intel` | fokus zagrożeń, raporty CTI, IOC z cyklem życia i obserwacjami |
 | Raporty | `#/o/<op>/reports?kind=&m=` | raporty misji, SITREP, raport końcowy, AAR — wyrenderowany Markdown, pobranie `.md` / `.docx` |
 | Jakość | `#/o/<op>/quality` | wyniki golden huntów względem baseline'u, hunty cykliczne |
@@ -145,13 +145,33 @@ operacji odpytuje `/events` co 5 s, gdy karta jest widoczna. Wskaźnik „na ży
 górnym; aktualizacje nie przesuwają przewinięcia ani fokusu i są ogłaszane w `aria-live`.
 
 **Zapisy.** Tylko istniejące endpointy z RBAC: nowa misja, notatka/wskazówka, trop, fakt,
-decyzja o akcji, wiadomość czatu. Przycisk, do którego rola nie wystarcza, jest widoczny, ale
+ocena ustalenia, decyzja o propozycji faktu, decyzja o akcji, wiadomość czatu. Przycisk, do którego rola nie wystarcza, jest widoczny, ale
 nieaktywny, z wyjaśnieniem wymaganej roli. Token (tryb `api.auth: token`) wpisuje się w oknie
 UI, trzymany jest w `sessionStorage` i nigdy nie jest wyświetlany.
 
 **Bezpieczeństwo treści.** Tekst od agentów i z danych jest wstawiany wyłącznie jako tekst.
 Linki zewnętrzne (Kibana, Arkime) otwierają się w nowej karcie z `rel="noopener noreferrer"`;
 adres z danymi logowania nigdy nie jest pokazywany (odcina go API).
+
+### 5a. Ocena ustaleń i propozycje faktów (ADR-016)
+
+- **Ocena** (`js/review.js`) to etykieta, nie wyciszenie: ustalenie zostaje na każdej liście i w
+  raporcie. Plakietka (potwierdzone / fałszywy alarm / oczekiwane; kto, kiedy i dlaczego w
+  podpowiedzi) jest przy ustaleniu w misji (karta i panel), na pulpicie w „Najważniejszych
+  ustaleniach” i w tabeli ocen. Ustalenie bez oceny nie ma nic.
+- **„Oceń”** (rola `analyst`) jest w stopce panelu ustalenia i otwiera okno: ocena (trzy
+  wybory), uzasadnienie (wymagane) i — tylko dla fałszywego alarmu i „oczekiwane” — propozycje
+  faktów z `fact-drafts`, domyślnie niezaznaczone. Zaznaczone zapisują się jako **propozycje**.
+  Ponowna ocena dopisuje nowy wiersz; obowiązuje ostatnia.
+- **Propozycje** są w Wiedzy w filtrze „proponowany”: wiersze wyróżnione (bursztynowe tło i
+  pasek), jedna linia na górze mówi, że to jeszcze nie kontekst. Kto zaproponował i źródło
+  (`finding:…`) są w wierszu; „Akceptuj” prosi o potwierdzenie, „Odrzuć” o powód.
+  Liczba propozycji czekających na decyzję jest przy pozycji „Wiedza” w szynie (widoczna z
+  każdego ekranu); pulpit niczego nie dubluje.
+- **Oceny** (zakładka w Wiedzy) to tabela historii ocen środowiska: kiedy, kto, ocena,
+  ustalenie (link do misji), uzasadnienie.
+- Podmioty faktów `process` i `domain` mają w formularzu jednolinijkową podpowiedź o
+  dopasowaniu (po nazwie bez ścieżki; domena i poddomeny po granicy etykiety).
 
 ## 6. Dostępność
 

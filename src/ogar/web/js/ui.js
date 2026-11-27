@@ -107,6 +107,11 @@ const TONES = {
     done: ["green", "check"],
     dropped: ["grey", "blocked"],
   },
+  review: {
+    confirmed: ["red", "diamond"],
+    false_positive: ["grey", "blocked"],
+    benign: ["blue", "check"],
+  },
   bool: {
     true: ["green", "check"],
     false: ["grey", "blocked"],

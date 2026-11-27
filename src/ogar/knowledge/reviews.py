@@ -23,7 +23,7 @@ from ogar.db.models import FindingReviewRow, GraphNodeRow, MissionRow, as_utc
 from ogar.db.session import SessionFactory
 from ogar.domain.models import Actor, Operation
 from ogar.graphs.kinds import Graph, finding_match_key
-from ogar.knowledge.models import FactDraft, FactView, Role
+from ogar.knowledge.models import FactDraft, FactView, Role, SubjectKind
 from ogar.knowledge.service import KnowledgeService
 from ogar.knowledge.subjects import SubjectError, normalise_subject, suggest_kind
 
@@ -87,6 +87,9 @@ def draft_fact_from_finding(props: Mapping[str, Any], reason: str) -> list[FactD
         text = str(entity).strip()
         kind = suggest_kind(text)
         if kind is None:
+            continue
+        if kind is SubjectKind.PROCESS and "." not in text.replace("\\", "/").rsplit("/", 1)[-1]:
+            # "/api/v1/checkin" is a URL path, not a program: only offer names with an extension
             continue
         try:
             subject = normalise_subject(kind, text)

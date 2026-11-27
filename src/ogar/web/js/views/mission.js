@@ -8,6 +8,7 @@ import { huntGraph } from "../graph.js";
 import { fmt, t, tk, tn } from "../i18n.js";
 import { markdown } from "../md.js";
 import { ledgerDetail, ledgerDrawer, ledgerTable, nodeIcon, nodeText, short, traceList } from "../parts.js";
+import { reviewBadge, reviewBlock, reviewDialog } from "../review.js";
 import * as ui from "../ui.js";
 
 const TABS = ["hunt", "graph", "ledger", "trace", "report", "chat"];
@@ -124,7 +125,7 @@ function hypothesisCard(ctx, m, hyp, selected) {
 function findingCard(ctx, m, finding, selected) {
   const p = finding.props;
   return h("li", { class: "finding", dataset: { sev: p.severity }, ...navAttrs(ctx, finding, selected) },
-    h("div", { class: "row wrapping" }, ui.severity(p.severity), h("span", { class: "mono faint" }, finding.ref), h("span", { class: "spacer" }), h("span", { class: "faint" }, tn("n.observations", (p.observation_ids || []).length))),
+    h("div", { class: "row wrapping" }, ui.severity(p.severity), reviewBadge(finding.review), h("span", { class: "mono faint" }, finding.ref), h("span", { class: "spacer" }), h("span", { class: "faint" }, tn("n.observations", (p.observation_ids || []).length))),
     h("strong", { class: "wrap" }, p.title),
     h("div", { class: "row wrapping" }, techniques(ctx, p.technique_ids), (p.entities || []).slice(0, 6).map((e) => h("span", { class: "chip mono" }, e)), (p.entities || []).length > 6 ? h("span", { class: "faint" }, `+${p.entities.length - 6}`) : null));
 }
@@ -269,8 +270,9 @@ function drawerBody(ctx, m, node) {
     const observations = (p.observation_ids || []).map((id) => m.byId.get(id)).filter(Boolean);
     const candidates = m.of("detection_candidate").filter((c) => c.props.finding_id === node.id);
     return [
-      h("div", { class: "row wrapping" }, ui.severity(p.severity), techniques(ctx, p.technique_ids)),
+      h("div", { class: "row wrapping" }, ui.severity(p.severity), reviewBadge(node.review), techniques(ctx, p.technique_ids)),
       h("p", { class: "prose" }, p.description),
+      reviewBlock(node.review),
       (p.entities || []).length ? h("div", {}, h("h3", { class: "title", style: { "margin-bottom": "4px" } }, t("finding.entities")), h("div", { class: "row wrapping" }, p.entities.map((e) => ui.chip(e, { class: "mono", href: ctx.href("knowledge", { q: e }), title: t("finding.entity_knowledge") })))) : null,
       (p.context_facts || []).length ? ui.note([h("strong", {}, t("finding.context_facts")), " ", t("finding.context_note"), h("div", { class: "row wrapping", style: { "margin-top": "4px" } }, p.context_facts.map((f) => ui.chip(f, { class: "mono", href: ctx.href("knowledge", { fact: f }) })))], "", "knowledge") : null,
       h("div", {}, h("h3", { class: "title", style: { "margin-bottom": "4px" } }, t("finding.evidence_chain", { n: observations.length })),
@@ -324,6 +326,7 @@ function nodeDrawer(ctx, m, node) {
     title: node.kind === "finding" ? node.props.title : `${tk("kind", node.kind)} ${node.ref}`,
     kicker: [h("span", { class: "row faint" }, icon(nodeIcon(node.kind)), tk("kind", node.kind)), h("span", { class: "mono faint" }, node.ref)],
     classification: node.classification, onClose: () => ctx.setQuery({ n: null }), body: drawerBody(ctx, m, node),
+    actions: node.kind === "finding" ? ui.gated(ctx, "analyst", ui.button(node.review ? t("review.action_again") : t("review.action"), { kind: "primary", glyph: "check", dataset: { fkey: "review-finding" }, onclick: () => reviewDialog(ctx, node) })) : null,
   });
 }
 

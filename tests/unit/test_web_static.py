@@ -127,3 +127,18 @@ def test_both_themes_define_the_same_tokens() -> None:
         if COLOUR.search(value)
     }
     assert colour_tokens - set(names.findall(light)) == set(), "light theme misses tokens"
+
+
+def test_review_and_proposal_vocabulary_is_translated() -> None:
+    """Values the UI renders through ``tk``/template keys, which the literal-key scan cannot see."""
+    keys = set(_dict("pl"))
+    wanted = {
+        *(f"review.{v}" for v in ("confirmed", "false_positive", "benign")),
+        *(f"review.desc.{v}" for v in ("confirmed", "false_positive", "benign")),
+        *(f"knowledge.kind.{k}" for k in ("host", "ip", "cidr", "account", "process", "domain")),
+        *(f"knowledge.kind_hint.{k}" for k in ("process", "domain")),
+        *(f"knowledge.state_{s}" for s in ("active", "proposed", "expired", "revoked", "rejected")),
+    }
+    assert sorted(wanted - keys) == []
+    review = (WEB / "js" / "review.js").read_text(encoding="utf-8")
+    assert "/fact-drafts?reason=" in review and "/review`" in review

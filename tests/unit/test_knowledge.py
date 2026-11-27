@@ -308,6 +308,11 @@ async def test_wrapper_appends_block_nothing_or_survives_failure() -> None:
     assert out.startswith("result\n\nKNOWN ASSETS") and "fact 1a2b3c4d" in out
     assert wrapped.name == "t" and wrapped.terminal and wrapped.args is _Args
     assert await with_known_assets(_tool("result"), miss).handler(_Args()) == "result"
+    # the block sits right after the head line: the agent loop cuts long results from the tail
+    long = "ledger_id: 12345678 | rows: 900\n" + "row\n" * 900
+    out = await with_known_assets(_tool(long), hit).handler(_Args())
+    assert out.startswith("ledger_id: 12345678 | rows: 900\n\nKNOWN ASSETS")
+    assert out.index("fact 1a2b3c4d") < out.index("row\n")
     assert await with_known_assets(_tool("result"), boom).handler(_Args()) == "result"
 
     async def failing(_: _Args) -> str:
