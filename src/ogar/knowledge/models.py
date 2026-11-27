@@ -36,6 +36,18 @@ class SubjectKind(StrEnum):
     IP = "ip"
     CIDR = "cidr"
     ACCOUNT = "account"
+    #: executable or script file name, matched without its path (ADR-016)
+    PROCESS = "process"
+    #: DNS name, matched exactly or as a suffix at a label boundary (ADR-016)
+    DOMAIN = "domain"
+
+
+class FactStatus(StrEnum):
+    """Only ``active`` facts are context for agents; the others are never shown to them."""
+
+    ACTIVE = "active"
+    PROPOSED = "proposed"
+    REJECTED = "rejected"
 
 
 class AssetKind(StrEnum):
@@ -68,7 +80,7 @@ class MatchedFact(BaseModel):
     created_at: datetime
     subject: str
     subject_kind: str
-    #: exact | asset (name<->IP link through an asset) | cidr
+    #: exact | asset (name<->IP link through an asset) | cidr | suffix (domain facts)
     via: str = "exact"
 
 
@@ -87,10 +99,26 @@ class FactView(BaseModel):
     revoked_at: datetime | None
     revoked_by: str | None
     classification: str
+    status: str = "active"
+    proposed_by: str | None = None
+    source_ref: str | None = None
+    decided_by: str | None = None
+    decided_at: datetime | None = None
+    decision_reason: str | None = None
 
     @property
     def active(self) -> bool:
-        return self.revoked_at is None
+        return self.status == FactStatus.ACTIVE and self.revoked_at is None
+
+
+class FactDraft(BaseModel):
+    """A fact an analyst may choose to propose; nothing is stored until they do."""
+
+    subject_kind: SubjectKind
+    subject: str = Field(min_length=1, max_length=255)
+    role: Role = Role.OTHER
+    statement: str = Field(min_length=1, max_length=MAX_STATEMENT)
+    expected_behaviour: str | None = Field(default=None, max_length=MAX_EXPECTED)
 
 
 class AssetView(BaseModel):

@@ -62,9 +62,147 @@ def normalise_subject(kind: SubjectKind, value: str) -> str:
         return found
     if kind is SubjectKind.ACCOUNT:
         return value.lower()
+    if kind is SubjectKind.PROCESS:
+        return normalise_process(value)
+    if kind is SubjectKind.DOMAIN:
+        return normalise_domain(value)
     if any(c.isspace() for c in value):
         raise SubjectError(f"host names cannot contain spaces: {value!r}")
     return normalise_host(value)
+
+
+_PROCESS_FORBIDDEN = re.compile(r'[\s<>:"|?*\x00-\x1f]')
+_PROCESS_MAX = 128
+_LABEL = re.compile(r"^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?$")
+#: extensions that make an entity read as a program or script rather than a DNS name
+PROCESS_EXTENSIONS = frozenset(
+    {"exe", "dll", "scr", "bat", "cmd", "ps1", "psm1", "vbs", "vbe", "js", "jse"}
+    | {"wsf", "hta", "msi", "msc", "jar", "lnk"}
+)
+
+
+def normalise_process(value: str) -> str:
+    """Lower-cased base name of an executable or script; any directory part is dropped."""
+    base = value.strip().replace("\\", "/").rsplit("/", 1)[-1].strip().lower()
+    if not base:
+        raise SubjectError(f"not a file name (empty after removing the path): {value!r}")
+    if len(base) > _PROCESS_MAX:
+        raise SubjectError(f"process name longer than {_PROCESS_MAX} characters")
+    if _PROCESS_FORBIDDEN.search(base):
+        raise SubjectError(f"process names cannot contain spaces or special characters: {value!r}")
+    if not any(c.isalnum() for c in base):
+        raise SubjectError(f"not a file name: {value!r}")
+    return base
+
+
+def normalise_domain(value: str) -> str:
+    """Lower-case DNS name without a trailing dot or ``*.`` prefix; at least two labels."""
+    name = value.strip().lower().removeprefix("*.")
+    if name.endswith("."):
+        name = name[:-1]
+    if not name or len(name) > 253:
+        raise SubjectError(f"not a domain name: {value!r}")
+    labels = name.split(".")
+    if len(labels) < 2:
+        raise SubjectError(f"a domain needs at least one dot (a bare label is a host): {value!r}")
+    if not all(_LABEL.match(label) for label in labels):
+        raise SubjectError(f"not a domain name: {value!r}")
+    if parse_ip(name) or labels[-1].isdigit():
+        raise SubjectError(f"an IP address is not a domain: {value!r}")
+    return name
+
+
+def suggest_kind(entity: str) -> SubjectKind | None:
+    """What a finding entity can be stored as, or None when it parses as nothing.
+
+    IP and CIDR first; ``user@dom`` and ``DOM\\user`` are accounts; a path or a name with a
+    program/script extension is a process; any other dotted name is a domain; a bare name is a
+    host. Used only to *offer* drafts, the analyst decides.
+    """
+    entity = entity.strip()
+    if not entity:
+        return None
+    if parse_ip(entity):
+        return SubjectKind.IP
+    if parse_cidr(entity):
+        return SubjectKind.CIDR
+    extension = entity.rsplit(".", 1)[-1].lower() if "." in entity else ""
+    is_path = "/" in entity or "\\" in entity
+    kind: SubjectKind
+    if "@" in entity:
+        kind = SubjectKind.ACCOUNT
+    elif is_path and (extension in PROCESS_EXTENSIONS or ":" in entity or "/" in entity):
+        kind = SubjectKind.PROCESS
+    elif "\\" in entity:
+        kind = SubjectKind.ACCOUNT
+    elif extension in PROCESS_EXTENSIONS:
+        kind = SubjectKind.PROCESS
+    elif "." in entity:
+        kind = SubjectKind.DOMAIN
+    else:
+        kind = SubjectKind.HOST
+    try:
+        normalise_subject(kind, entity)
+    except SubjectError:
+        return None
+    return kind
+
+
+def compile_process_matcher(names: Collection[str]) -> re.Pattern[str] | None:
+    """One alternation over normalised process names: whole-token, case-insensitive.
+
+    The token boundary is "not a name character" on both sides; a trailing dot only counts as
+    part of the name when a name character follows it (``inventory.ps1.`` ends a sentence,
+    ``inventory.ps1.bak`` is another file).
+    """
+    if not names:
+        return None
+    alt = "|".join(re.escape(n) for n in sorted(names, key=len, reverse=True))
+    return re.compile(
+        rf"(?<![A-Za-z0-9_.-])(?:{alt})(?![A-Za-z0-9_-])(?!\.[A-Za-z0-9_-])", re.IGNORECASE
+    )
+
+
+def compile_domain_matcher(names: Collection[str]) -> re.Pattern[str] | None:
+    """One alternation over normalised domains. A match starts at a label boundary (preceded by
+    a dot or a non-name character) so ``example.test`` finds ``cdn.example.test`` but not
+    ``badexample.test``."""
+    if not names:
+        return None
+    alt = "|".join(re.escape(n) for n in sorted(names, key=len, reverse=True))
+    return re.compile(
+        rf"(?<![A-Za-z0-9_-])(?:{alt})(?![A-Za-z0-9_-])(?!\.[A-Za-z0-9_-])", re.IGNORECASE
+    )
+
+
+def find_processes(pattern: re.Pattern[str] | None, text: str) -> list[str]:
+    """Distinct lower-cased process names of ``pattern`` found in ``text``."""
+    if pattern is None:
+        return []
+    return list(dict.fromkeys(m.group().lower() for m in pattern.finditer(text[:MAX_TEXT])))
+
+
+def find_domains(pattern: re.Pattern[str] | None, text: str) -> list[str]:
+    """Distinct host names in ``text`` that end in one of the pattern's domains (the whole name,
+    e.g. ``cdn.example.test`` for the domain ``example.test``)."""
+    if pattern is None:
+        return []
+    text = text[:MAX_TEXT]
+    found: dict[str, None] = {}
+    for m in pattern.finditer(text):
+        start = m.start()
+        while start >= 2 and text[start - 1] == ".":  # extend left over whole labels
+            k = start - 1
+            while k > 0 and text[k - 1] in _NAME_CHARS:
+                k -= 1
+            if k == start - 1:
+                break
+            start = k
+        found.setdefault(text[start : m.end()].lower())
+    return list(found)
+
+
+_NAME_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")
 
 
 def normalise_asset_key(kind: AssetKind, value: str) -> str:

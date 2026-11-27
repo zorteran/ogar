@@ -31,7 +31,7 @@ from ogar.coverage import engine as coverage
 from ogar.cti.extract import extract_report
 from ogar.cti.sweep import sweep as ioc_sweep
 from ogar.db import migrate
-from ogar.db.models import MissionRow, QueryLedgerRow
+from ogar.db.models import GraphNodeRow, MissionRow, QueryLedgerRow
 from ogar.db.session import SessionFactory, make_engine, make_session_factory
 from ogar.dco import archive, phases
 from ogar.dco import reports as dco_reports
@@ -73,12 +73,18 @@ from ogar.evals.golden import (
 from ogar.evidence.store import FilesystemEvidenceStore
 from ogar.export.docx import markdown_to_docx
 from ogar.graphs import store as graph_store
-from ogar.graphs.kinds import Baseline, Graph, KeyTerrain, Sensor
+from ogar.graphs.kinds import Baseline, Graph, KeyTerrain, Sensor, finding_match_key
 from ogar.hunt import alerts, recurring
-from ogar.hunt.service import HuntError
+from ogar.hunt.service import HuntError, short
 from ogar.knowledge.importer import import_facts_csv
 from ogar.knowledge.inventory import sync_assets_from_env
-from ogar.knowledge.models import AssetKind, Role
+from ogar.knowledge.models import AssetKind, FactDraft, Role
+from ogar.knowledge.reviews import (
+    VERDICTS,
+    ReviewError,
+    ReviewService,
+    ReviewView,
+)
 from ogar.knowledge.service import KnowledgeError, KnowledgeService
 from ogar.memory import store as memory_store
 from ogar.services import auth, operations
@@ -135,6 +141,8 @@ app.add_typer(memory_app, name="memory")
 app.add_typer(user_app, name="user")
 app.add_typer(asset_app, name="asset")
 asset_app.add_typer(fact_app, name="fact")
+finding_app = typer.Typer(no_args_is_help=True, help="Analyst review of findings (ADR-016)")
+app.add_typer(finding_app, name="finding")
 
 ConfigOpt = Annotated[Path | None, typer.Option("--config", help="Path to config.yaml")]
 OperationOpt = Annotated[str, typer.Option("--operation", "-o", help="Operation name or id")]
@@ -2017,7 +2025,7 @@ async def _knowledge[T](settings: Settings, fn: Callable[[KnowledgeService], Awa
 
 
 def _fact_line(fact: Any) -> str:
-    state = "REVOKED" if fact.revoked_at else "active"
+    state = "REVOKED" if fact.revoked_at else fact.status
     until = f" until {fact.valid_until.date().isoformat()}" if fact.valid_until else ""
     expected = f' | expected: "{fact.expected_behaviour}"' if fact.expected_behaviour else ""
     return (
@@ -2025,12 +2033,18 @@ def _fact_line(fact: Any) -> str:
         f'          "{fact.statement}"{expected}\n'
         f"          {fact.author}, {fact.created_at.date().isoformat()}"
         + (f"; revoked by {fact.revoked_by}" if fact.revoked_at else "")
+        + (f"; proposed by {fact.proposed_by}" if fact.proposed_by else "")
+        + (f" ({fact.source_ref})" if fact.source_ref else "")
+        + (f"; {fact.status} by {fact.decided_by}" if fact.decided_by else "")
+        + (f': "{fact.decision_reason}"' if fact.decision_reason else "")
     )
 
 
 @fact_app.command("add")
 def fact_add(
-    subject: Annotated[str, typer.Option("--subject", help="Host name, IP, CIDR or account")],
+    subject: Annotated[
+        str, typer.Option("--subject", help="Host name, IP, CIDR, account, process or domain")
+    ],
     role: Annotated[Role, typer.Option("--role", help="What the asset is")],
     note: Annotated[str, typer.Option("--note", help="What you know, in your own words")],
     expected: Annotated[
@@ -2040,7 +2054,12 @@ def fact_add(
         str | None, typer.Option("--until", help="Valid until YYYY-MM-DD (end of that day, UTC)")
     ] = None,
     kind: Annotated[
-        str | None, typer.Option("--kind", help="host|ip|cidr|account (default: auto-detect)")
+        str | None,
+        typer.Option(
+            "--kind",
+            help="host|ip|cidr|account|process|domain (default: auto-detect host/ip/cidr/account; "
+            "give process or domain explicitly)",
+        ),
     ] = None,
     env: EnvOpt = None,
     config: ConfigOpt = None,
@@ -2068,15 +2087,18 @@ def fact_add(
 @fact_app.command("list")
 def fact_list(
     all_: Annotated[bool, typer.Option("--all", help="Include revoked facts")] = False,
+    status: Annotated[
+        str, typer.Option("--status", help="active (default) | proposed | rejected | all")
+    ] = "active",
     env: EnvOpt = None,
     config: ConfigOpt = None,
 ) -> None:
-    """List analyst facts of an environment."""
+    """List analyst facts of an environment (only active ones are context for agents)."""
     settings = load_settings(config)
     environment = env or settings.environment
 
     async def go(knowledge: KnowledgeService) -> None:
-        facts = await knowledge.list_facts(environment, include_revoked=all_)
+        facts = await knowledge.list_facts(environment, include_revoked=all_, status=status)
         if not facts:
             typer.echo(f"no facts in environment {environment!r}")
         for fact in facts:
@@ -2094,6 +2116,37 @@ def fact_revoke(fact_id: str, env: EnvOpt = None, config: ConfigOpt = None) -> N
     async def go(knowledge: KnowledgeService) -> None:
         fact = await knowledge.revoke_fact(environment, fact_id, _actor())
         typer.echo(f"fact {fact.ref} revoked")
+
+    _run(lambda: _knowledge(settings, go))
+
+
+@fact_app.command("accept")
+def fact_accept(fact_id: str, env: EnvOpt = None, config: ConfigOpt = None) -> None:
+    """Accept a proposed fact: it becomes active context, with you as its author."""
+    settings = load_settings(config)
+    environment = env or settings.environment
+
+    async def go(knowledge: KnowledgeService) -> None:
+        fact = await knowledge.accept_fact(environment, fact_id, _actor())
+        typer.echo(f"fact {fact.ref} accepted\n{_fact_line(fact)}")
+
+    _run(lambda: _knowledge(settings, go))
+
+
+@fact_app.command("reject")
+def fact_reject(
+    fact_id: str,
+    reason: Annotated[str, typer.Option("--reason", help="Why the proposal is declined")],
+    env: EnvOpt = None,
+    config: ConfigOpt = None,
+) -> None:
+    """Reject a proposed fact (it stays in the database, with who decided and why)."""
+    settings = load_settings(config)
+    environment = env or settings.environment
+
+    async def go(knowledge: KnowledgeService) -> None:
+        fact = await knowledge.reject_fact(environment, fact_id, _actor(), reason)
+        typer.echo(f"fact {fact.ref} rejected")
 
     _run(lambda: _knowledge(settings, go))
 
@@ -2172,6 +2225,138 @@ def asset_import(csv_path: Path, env: EnvOpt = None, config: ConfigOpt = None) -
             raise typer.Exit(code=1)
 
     _run(lambda: _knowledge(settings, go))
+
+
+# ------------------------------------------------------------------ finding review (ADR-016)
+
+
+async def _reviews[T](settings: Settings, fn: Callable[[ReviewService], Awaitable[T]]) -> T:
+    async with _db(settings) as sessions:
+        knowledge = KnowledgeService(sessions, settings.classification.default)
+        try:
+            return await fn(ReviewService(sessions, knowledge, settings.classification.default))
+        except (ReviewError, KnowledgeError) as exc:
+            raise _fail(str(exc)) from exc
+
+
+def _draft_line(index: int, draft: FactDraft) -> str:
+    return f"  [{index}] {draft.subject_kind.value:7} {draft.subject}"
+
+
+def _review_label(review: ReviewView | None) -> str:
+    if review is None:
+        return "-"
+    return f"{review.verdict} ({review.reviewer}, {review.created_at.date().isoformat()})"
+
+
+@finding_app.command("list")
+def finding_list(operation: OperationOpt, config: ConfigOpt = None) -> None:
+    """Findings of an operation with the latest analyst review of each identity."""
+    settings = load_settings(config)
+
+    async def go() -> None:
+        async with _db(settings) as sessions:
+            async with sessions() as session:
+                op = await operations.get_operation(session, operation)
+                rows = (
+                    (
+                        await session.execute(
+                            select(GraphNodeRow)
+                            .where(
+                                GraphNodeRow.graph == Graph.HUNT.value,
+                                GraphNodeRow.kind == "finding",
+                                GraphNodeRow.mission_id.in_(
+                                    select(MissionRow.id).where(MissionRow.operation_id == op.id)
+                                ),
+                            )
+                            .order_by(GraphNodeRow.created_at)
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+            knowledge = KnowledgeService(sessions, settings.classification.default)
+            reviews = await ReviewService(sessions, knowledge).reviews_for(
+                op.environment, [finding_match_key(r.props) for r in rows]
+            )
+        if not rows:
+            typer.echo("no findings")
+        for row in rows:
+            review = reviews.get(finding_match_key(row.props))
+            typer.echo(
+                f"{short(row.id)}  {row.props['severity']:8} {row.props['title']}\n"
+                f"          review: {_review_label(review)}"
+                + (f' - "{review.reason}"' if review else "")
+            )
+
+    _run(go)
+
+
+@finding_app.command("drafts")
+def finding_drafts(
+    finding: str,
+    operation: OperationOpt,
+    reason: Annotated[str, typer.Option("--reason", help="The reason (becomes the statement)")],
+    config: ConfigOpt = None,
+) -> None:
+    """Fact drafts offered for a finding (one per entity that parses as a subject). Read-only."""
+    settings = load_settings(config)
+
+    async def go(reviews: ReviewService) -> None:
+        async with _db(settings) as sessions, sessions() as session:
+            op = await operations.get_operation(session, operation)
+        drafts = await reviews.drafts_for(op, finding, reason)
+        if not drafts:
+            typer.echo("no entity of this finding parses as a fact subject")
+        for i, draft in enumerate(drafts):
+            typer.echo(_draft_line(i, draft))
+
+    _run(lambda: _reviews(settings, go))
+
+
+@finding_app.command("review")
+def finding_review(
+    finding: str,
+    operation: OperationOpt,
+    verdict: Annotated[str, typer.Option("--verdict", help=" | ".join(VERDICTS))],
+    reason: Annotated[str, typer.Option("--reason", help="Why (required, max 500 characters)")],
+    fact: Annotated[
+        list[int] | None,
+        typer.Option(
+            "--fact",
+            help="Propose the fact draft with this index (see `finding drafts`); repeatable",
+        ),
+    ] = None,
+    config: ConfigOpt = None,
+) -> None:
+    """Review a finding: confirmed, false_positive or benign (expected here), with a reason.
+
+    The review annotates the finding's identity in this environment, also for later missions;
+    it hides nothing. Fact proposals are created only for the --fact indexes you give.
+    """
+    settings = load_settings(config)
+
+    async def go(reviews: ReviewService) -> None:
+        async with _db(settings) as sessions, sessions() as session:
+            op = await operations.get_operation(session, operation)
+        offered = await reviews.drafts_for(op, finding, reason)
+        chosen: list[FactDraft] = []
+        for index in fact or []:
+            if not 0 <= index < len(offered):
+                raise _fail(f"no fact draft {index}; {len(offered)} offered")
+            chosen.append(offered[index])
+        result = await reviews.review_finding(
+            op, finding, verdict=verdict, reason=reason, actor=_actor(), propose_facts=chosen
+        )
+        typer.echo(f"{result.review.verdict}: {result.review.finding_title}")
+        for proposed in result.proposed_facts:
+            typer.echo(f"proposed fact {proposed.ref}: {proposed.subject_kind} {proposed.subject}")
+        if verdict != "confirmed" and not chosen and offered:
+            typer.echo("fact drafts offered (none created; repeat with --fact N to propose):")
+            for i, draft in enumerate(offered):
+                typer.echo(_draft_line(i, draft))
+
+    _run(lambda: _reviews(settings, go))
 
 
 if __name__ == "__main__":

@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 
 from ogar.agents import roles
 from ogar.agents.deps import Deps
+from ogar.agents.fact_proposals import propose_facts_for_mission
 from ogar.agents.loop import AgentResult
 from ogar.domain.models import SYSTEM, Operation
 from ogar.graphs.kinds import Intent
@@ -129,4 +130,6 @@ async def run_mission(deps: Deps, operation: Operation, mission_id: uuid.UUID) -
     finally:
         for task in running:
             task.cancel()
+    # proposals never fail the mission (the function logs and audits its own errors)
+    await propose_facts_for_mission(deps, operation, mission_id)
     return run

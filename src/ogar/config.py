@@ -220,6 +220,12 @@ class ApiConfig(BaseModel):
     tls_key: Path | None = None
 
 
+class KnowledgeConfig(BaseModel):
+    #: at mission close the reporter may propose facts about entities that only appeared in
+    #: refuted hypotheses; proposals are inert until a human accepts them (ADR-016)
+    propose_facts: bool = True
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="OGAR_", env_nested_delimiter="__", extra="forbid")
 
@@ -240,6 +246,7 @@ class Settings(BaseSettings):
     detection: DetectionConfig = Field(default_factory=DetectionConfig)
     emulation: EmulationConfig = Field(default_factory=EmulationConfig)
     classification: ClassificationConfig = Field(default_factory=ClassificationConfig)
+    knowledge: KnowledgeConfig = Field(default_factory=KnowledgeConfig)
 
     @model_validator(mode="after")
     def _sources_and_environments(self) -> Settings:

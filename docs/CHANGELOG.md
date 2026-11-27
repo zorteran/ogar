@@ -8,6 +8,38 @@ Testy: 277 jednostkowych/kontraktowych/architektury + 22 integracyjne; ruff i my
 Legenda weryfikacji: **LAB** = sprawdzone na labie z prawdziwym modelem i prawdziwymi usługami;
 **TEST** = tylko testy automatyczne (mock LLM / atrapa API).
 
+## Ocena ustaleń i propozycje faktów (backend) — 2026-11-27
+
+Decyzja: [ADR-016](adr/ADR-016-ocena-ustalen-i-propozycje-faktow.md). Tylko backend; UI później.
+Weryfikacja: **TEST** (mock LLM, SQLite; migracja 0008 w górę i w dół oraz trigger tylko-dopisywania
+na prawdziwym Postgresie).
+
+- **Ocena ustalenia:** tabela `finding_review` (tylko dopisywana, trigger jak w `audit_log`),
+  `ReviewService.review_finding` (tylko człowiek), `reviews_for`, `list_reviews`. Klucz to
+  `finding_match_key` w obrębie środowiska, więc ocena przechodzi do późniejszych misji.
+  Raport (PL/EN) pokazuje ocenę przy ustaleniu. Cykliczny hunt i ponowne uruchomienie misji
+  (`diff_missions`) pokazują ustalenia ocenione jako fałszywy alarm / oczekiwane w osobnej
+  grupie `known_findings` (kto, kiedy, dlaczego), nie wśród nowych; `confirmed` tylko adnotuje.
+  Ocena niczego nie wycisza i nie trafia do żadnego promptu.
+- **Podmioty faktów `process` i `domain`:** `process` po nazwie bazowej bez ścieżki, całe słowo,
+  bez wielkości liter; `domain` dokładnie albo jako sufiks po granicy etykiety (wymaga kropki).
+  Jedna skompilowana alternacja na rodzaj (cache po zestawie nazw), czas liniowy w rozmiarze tekstu.
+- **Propozycje faktów:** `asset_fact.status` (`active` / `proposed` / `rejected`), `proposed_by`,
+  `source_ref`, `decided_by`, `decided_at`, `decision_reason`. `propose_fact`, `accept_fact`
+  (tylko człowiek; autor = akceptujący), `reject_fact`. Fakt, który nie jest `active`, nigdy nie
+  jest kontekstem (dopasowanie, `KNOWN ASSETS`, `Finding.context_facts`, intake/planner).
+  Źródła: z oceny (`draft_fact_from_finding`, analityk wybiera szkice) i od agenta na zamknięciu
+  misji (kandydaci wybiera kod, jedno wywołanie LLM na kandydata, do 5 na misję;
+  `knowledge.propose_facts`, domyślnie włączone; błąd nigdy nie psuje misji).
+- **API:** `POST /api/operations/{op}/findings/{finding}/review`, `GET .../fact-drafts`,
+  `GET /api/environments/{env}/reviews`, `GET .../facts?status=`, `POST .../facts/{id}/accept|reject`;
+  ustalenia w `hunt-nodes` i w szczegółach misji mają obiekt `review`. **CLI:** `ogar finding
+  review|list|drafts`, `ogar asset fact list --status`, `accept`, `reject`.
+- **Golden hunty:** opcjonalne `facts:` w przypadku (wstawiane jako aktywne przed przypadkiem,
+  odwoływane po nim, także po błędzie), nowy przypadek `neg-host-schtasks-envwide-fact` (tag `knowledge`).
+- **Nie zrobiono:** jednoliniowa informacja o ocenie w kontekście intake/planner (wymaga
+  osobnego wyszukiwania ocen po encjach zlecenia; ocena celowo nie jest wskazówką dla modelu).
+
 ## Nowy interfejs WWW — 2026-11-26
 
 Decyzje: [ADR-014](adr/ADR-014-frontend.md) (zastępuje ADR-005), projekt: [UX.md](UX.md).
