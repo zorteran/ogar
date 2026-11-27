@@ -31,7 +31,16 @@ from ogar.analytics.query_builder import (
 from ogar.analytics.render import render_cell, render_outcome, short_id, with_hint
 from ogar.backends.base import LOCAL_CLUSTER, FieldInfo, NetSession, QueryLanguage, cluster_of
 from ogar.db.models import AgentStepRow, GraphNodeRow
+from ogar.dco.asset_profile import (
+    Measured,
+    ProfileDiff,
+    compare_profiles,
+    load_profile,
+    measure_asset,
+    normalize_entity,
+)
 from ogar.domain.models import Actor, Operation, QueryContext, TimeRange
+from ogar.graphs.kinds import AssetProfile
 from ogar.guard import esql_inspect
 from ogar.guard.scope import cluster_in_scope
 from ogar.hunt.service import HuntError, short
@@ -495,6 +504,10 @@ class FirstSeenArgs(BaseModel):
     value: str
 
 
+class AssetProfileArgs(BaseModel):
+    entity: str = Field(description="An IP address (e.g. 10.0.0.5) or a host.name value.")
+
+
 class PivotArgs(BaseModel):
     community_id: str | None = Field(
         default=None, description="network.community_id of the flow, e.g. '1:abc...='."
@@ -598,6 +611,103 @@ class FinishArgs(BaseModel):
         description="1-2 sentences, about 300 characters: the answer to the intent. Everything "
         "you recorded is already saved; do not repeat observations or findings.",
     )
+
+
+# ------------------------------------------------------------------ asset profile rendering
+
+ASSET_PROFILE_MAX_CHARS = 1500
+_KEY_CHARS = 48
+
+
+def _clip(text: str, n: int) -> str:
+    return text if len(text) <= n else text[: n - 1] + "…"
+
+
+def _keys(rows: list[tuple[str, int]], n: int) -> str:
+    return ", ".join(f"{_clip(k, _KEY_CHARS)} x{c}" for k, c in rows[:n])
+
+
+def _day(iso: str) -> str:
+    return iso[:16]  # minutes: windows of re-runs can be shorter than a day
+
+
+def render_asset_profile(
+    measured: Measured,
+    reference: AssetProfile | None,
+    *,
+    primary: str,
+    diff: ProfileDiff | None = None,
+    top: int = 8,
+) -> str:
+    """Compact text of a fresh profile, with the comparison when a reference exists.
+
+    Without a reference it only lists what the asset did and says so - the tool never calls
+    anything "new" or "normal" then. ``top`` is lowered by the caller until the text fits."""
+    p = measured.profile
+
+    def pre(src: str) -> str:
+        return "" if src == primary else f"[{src}] "
+
+    first = next(iter(measured.ledger.values()), "none")
+    lines = [
+        f"ledger_id: {first} | {p.entity_kind} {p.entity} | window {_day(p.window_from)}.."
+        f"{_day(p.window_to)} | each line ends with the ledger_id of its query"
+    ]
+    if diff is None:
+        for src, facets in p.sources.items():
+            for facet, rows in facets.items():
+                key = f"{src}/{facet}"
+                cut = " (TRUNCATED at row limit: list is cut)" if key in p.truncated else ""
+                lines.append(
+                    f"{pre(src)}{facet}: {len(rows)} keys{cut}"
+                    + (
+                        f", top: {_keys(rows, top)}"
+                        if rows
+                        else " (no events matched, not proof of absence)"
+                    )
+                    + f" [{measured.ledger.get(key, '?')}]"
+                )
+    else:
+        assert reference is not None
+        win = f"{_day(reference.window_from)}..{_day(reference.window_to)}"
+        for d in diff.facets:
+            key = f"{d.source}/{d.facet}"
+            line = (
+                f"{pre(d.source)}{d.facet}: {d.keys_now} keys now, {len(d.new)} new vs reference "
+                f"(window {win})" + (f": {_keys(d.new, top)}" if d.new else "")
+            )
+            if d.possibly_new:
+                line += f"; possibly new (reference cut, not proven): {_keys(d.possibly_new, top)}"
+            if d.gone:
+                line += f"; {len(d.gone)} gone, e.g. {_keys(d.gone, 3)}"
+            lines.append(f"{line} [{measured.ledger.get(key, '?')}]")
+        for key, why in diff.uncertain.items():
+            lines.append(f"uncertain {key}: {_clip(why, 110)}")
+        for key, why in diff.not_compared.items():
+            lines.append(f"not compared {key}: {_clip(why, 110)}")
+    for key, why in p.skipped.items():
+        if diff is not None and key != "*":
+            continue  # per-facet and per-source skips are "not compared" / "uncertain" lines
+        lines.append(f"skipped {key}: {_clip(why, 110)}")
+    if reference is None:
+        lines.append(
+            f"NO REFERENCE PROFILE for {p.entity}: this shows what the asset did in the window, "
+            'not whether it is usual. Do not call anything "new" or "normal" from it.'
+        )
+    return "\n".join(lines)
+
+
+def fit_asset_profile(measured: Measured, reference: AssetProfile | None, *, primary: str) -> str:
+    diff = compare_profiles(reference, measured.profile) if reference is not None else None
+    text = ""
+    for top in (8, 6, 4, 3):
+        text = render_asset_profile(measured, reference, primary=primary, diff=diff, top=top)
+        if len(text) <= ASSET_PROFILE_MAX_CHARS:
+            return text
+    tail = text.splitlines()[-1] if reference is None else ""
+    room = ASSET_PROFILE_MAX_CHARS - len(tail) - 40
+    body = text[: room if tail else ASSET_PROFILE_MAX_CHARS - 40].rsplit("\n", 1)[0]
+    return body + "\n(output cut at the size limit)" + (f"\n{tail}" if tail else "")
 
 
 # ------------------------------------------------------------------ tool builders
@@ -970,6 +1080,24 @@ def build_worker_tools(ctx: WorkerContext, profile: str) -> list[Tool]:
             dataset=_dataset(args.dataset),
         )
         return render_outcome(outcome, ctx.label(src))
+
+    async def asset_profile(args: AssetProfileArgs) -> str:
+        try:
+            entity, _ = normalize_entity(args.entity)
+            # the current window is measured, not stored: it must never become the reference
+            measured = await measure_asset(
+                ctx.deps,
+                ctx.operation,
+                entity,
+                ctx.query_ctx,
+                label="current",
+                window=ctx.window,
+                refused=ctx._search_only,
+            )
+        except (ValueError, SourceError) as exc:
+            raise ToolError(str(exc)) from exc
+        reference = await load_profile(ctx.deps, ctx.operation, entity)
+        return fit_asset_profile(measured, reference, primary=ctx.primary)
 
     # ---------------------------------------------------------------- network evidence
 
@@ -1469,6 +1597,13 @@ def build_worker_tools(ctx: WorkerContext, profile: str) -> list[Tool]:
             A(LongConnArgs),
             long_connections,
         ),
+        Tool(
+            "asset_profile",
+            "What one IP address or host talked to / ran, and what is new compared with its "
+            "stored reference profile.",
+            AssetProfileArgs,
+            asset_profile,
+        ),
     ]
     host = [
         Tool(
@@ -1484,6 +1619,13 @@ def build_worker_tools(ctx: WorkerContext, profile: str) -> list[Tool]:
             process_tree,
         ),
         Tool("first_seen", "First/last time a field value was seen.", A(FirstSeenArgs), first_seen),
+        Tool(
+            "asset_profile",
+            "What one IP address or host talked to / ran, and what is new compared with its "
+            "stored reference profile.",
+            AssetProfileArgs,
+            asset_profile,
+        ),
     ]
     common_tail = [
         Tool(

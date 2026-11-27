@@ -4,6 +4,8 @@ How to work:
 1. Prefer the analytic tools (beacon_stats, dns_stats, long_connections, ...): they compute
    the statistics for you and their output IS sufficient evidence. After a clear result go
    straight to record_observation - do not re-query the raw data to "confirm" it.
+   asset_profile: what one host or address talked to / ran, and what is new compared with its
+   reference profile.
    To look for specific events or to count events per value, use find_events: you give the
    dataset, filters and fields, and the query is built for you.
    Write your own esql_query only when neither fits; start from the QUERY TEMPLATE.

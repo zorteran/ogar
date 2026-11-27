@@ -36,6 +36,14 @@ from ogar.db.models import GraphNodeRow, MissionRow, QueryLedgerRow
 from ogar.db.session import SessionFactory, make_engine, make_session_factory
 from ogar.dco import archive, phases
 from ogar.dco import reports as dco_reports
+from ogar.dco.asset_profile import (
+    ASSET_PROFILER,
+    ProfileDiff,
+    compare_profiles,
+    compute_asset_profile,
+    load_profile,
+    measure_asset,
+)
 from ogar.dco.baseline import anomaly_mission_input, compute_baseline
 from ogar.dco.baseline import diff as baseline_diff_fn
 from ogar.dco.baseline import diff_notes as baseline_diff_notes
@@ -76,6 +84,7 @@ from ogar.evidence.store import FilesystemEvidenceStore
 from ogar.export.docx import markdown_to_docx
 from ogar.graphs import store as graph_store
 from ogar.graphs.kinds import (
+    AssetProfile,
     Baseline,
     Graph,
     KeyTerrain,
@@ -1489,6 +1498,140 @@ def baseline_diff(
                     actor=_actor(),
                 )
                 typer.echo(f"created mission {mission.id} (run it with: ogar mission resume)")
+
+    _run(go)
+
+
+EntityOpt = Annotated[str, typer.Option("--entity", help="IP address or host.name")]
+
+
+def _echo_profile(profile: AssetProfile) -> None:
+    typer.echo(
+        f"{profile.entity_kind} {profile.entity}  label={profile.label}  "
+        f"window {profile.window_from} .. {profile.window_to}"
+    )
+    for src, facets in profile.sources.items():
+        for name, rows in facets.items():
+            cut = "  TRUNCATED" if f"{src}/{name}" in profile.truncated else ""
+            top = ", ".join(f"{k} x{n}" for k, n in rows[:3])
+            typer.echo(f"[{src}] {name:18} {len(rows):>4} keys{cut}   top: {top}")
+    for key, why in profile.skipped.items():
+        typer.echo(f"{key:28} skipped: {why}")
+
+
+def _echo_profile_diff(diff: ProfileDiff, top: int = 15) -> None:
+    typer.echo(
+        f"{diff.entity}: reference {diff.reference_label!r} "
+        f"({diff.reference_window[0]} .. {diff.reference_window[1]}) vs "
+        f"{diff.current_window[0]} .. {diff.current_window[1]}"
+    )
+    for d in diff.facets:
+        head = f"[{d.source}] {d.facet}: {d.keys_now} keys now, {d.keys_reference} in reference"
+        typer.echo(head)
+        for title, rows in (("new", d.new), ("possibly new", d.possibly_new), ("gone", d.gone)):
+            if rows:
+                shown = ", ".join(f"{k} x{n}" for k, n in rows[:top])
+                more = f" (+{len(rows) - top} more)" if len(rows) > top else ""
+                typer.echo(f"    {title}: {shown}{more}")
+    for key, why in diff.uncertain.items():
+        typer.echo(f"uncertain {key}: {why}")
+    for key, why in diff.not_compared.items():
+        typer.echo(f"not compared {key}: {why}")
+
+
+@baseline_app.command("asset-compute")
+def baseline_asset_compute(
+    operation: OperationOpt,
+    entity: EntityOpt,
+    label: Annotated[str, typer.Option("--label")] = "reference",
+    time_from: Annotated[str | None, typer.Option("--from")] = None,
+    time_to: Annotated[str | None, typer.Option("--to")] = None,
+    source: SourcesOpt = None,
+    config: ConfigOpt = None,
+) -> None:
+    """Compute and store the behaviour profile of one IP address or host over a window."""
+    settings = load_settings(config)
+
+    async def go() -> None:
+        async with runtime(settings) as deps:
+            async with deps.sessions() as session:
+                op = await operations.get_operation(session, operation)
+            try:
+                profile = await compute_asset_profile(
+                    deps,
+                    op,
+                    entity,
+                    label=label,
+                    window=_range(time_from, time_to),
+                    sources=source,
+                )
+            except (SourceError, ValueError) as exc:
+                raise _fail(str(exc)) from exc
+            _echo_profile(profile)
+
+    _run(go)
+
+
+@baseline_app.command("asset-show")
+def baseline_asset_show(
+    operation: OperationOpt,
+    entity: EntityOpt,
+    label: Annotated[str, typer.Option("--label")] = "reference",
+    config: ConfigOpt = None,
+) -> None:
+    """Show a stored behaviour profile of an IP address or host."""
+    settings = load_settings(config)
+
+    async def go() -> None:
+        async with runtime(settings) as deps:
+            async with deps.sessions() as session:
+                op = await operations.get_operation(session, operation)
+            try:
+                profile = await load_profile(deps, op, entity, label)
+            except ValueError as exc:
+                raise _fail(str(exc)) from exc
+            if profile is None:
+                raise _fail(f"no profile {label!r} stored for {entity}")
+            _echo_profile(profile)
+
+    _run(go)
+
+
+@baseline_app.command("asset-diff")
+def baseline_asset_diff(
+    operation: OperationOpt,
+    entity: EntityOpt,
+    label: Annotated[str, typer.Option("--label", help="Label of the stored reference")] = (
+        "reference"
+    ),
+    time_from: Annotated[str | None, typer.Option("--from")] = None,
+    time_to: Annotated[str | None, typer.Option("--to")] = None,
+    config: ConfigOpt = None,
+) -> None:
+    """Compare the current window of an IP address or host with its stored reference."""
+    settings = load_settings(config)
+
+    async def go() -> None:
+        async with runtime(settings) as deps:
+            async with deps.sessions() as session:
+                op = await operations.get_operation(session, operation)
+            try:
+                reference = await load_profile(deps, op, entity, label)
+                if reference is None:
+                    raise _fail(f"no profile {label!r} stored for {entity}: run asset-compute")
+                current = (
+                    await measure_asset(
+                        deps,
+                        op,
+                        entity,
+                        QueryContext(operation=op, actor=ASSET_PROFILER),
+                        label="current",
+                        window=_range(time_from, time_to),
+                    )
+                ).profile
+            except (SourceError, ValueError) as exc:
+                raise _fail(str(exc)) from exc
+            _echo_profile_diff(compare_profiles(reference, current))
 
     _run(go)
 
