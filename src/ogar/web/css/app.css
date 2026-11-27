@@ -205,6 +205,10 @@ pre,
   color: var(--cls-0-fg);
 }
 
+#clsbar[hidden] {
+  display: none;
+}
+
 #clsbar[data-level="1"] {
   background: var(--cls-1-bg);
   color: var(--cls-1-fg);

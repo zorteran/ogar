@@ -8,11 +8,20 @@ import { fmt, t, tk } from "./i18n.js";
 
 // ---------------------------------------------------------------- classification
 
-const cls = { levels: [], seen: new Set() };
+const cls = { levels: [], seen: new Set(), marks: false };
 
 export function setClassificationLevels(levels) {
   cls.levels = levels || [];
 }
+
+/** The single switch for every classification mark (strip, badges, table columns): off unless
+ *  the instance asks for them (session.classification_marks). */
+export function setClassificationMarks(on) {
+  cls.marks = Boolean(on);
+  paintClassification();
+}
+
+export const classificationMarks = () => cls.marks;
 
 export function resetClassification() {
   cls.seen.clear();
@@ -27,6 +36,8 @@ function levelIndex(level) {
 function paintClassification() {
   const bar = $("clsbar");
   if (!bar) return;
+  bar.hidden = !cls.marks;
+  if (!cls.marks) return;
   const top = [...cls.seen].sort((a, b) => levelIndex(b) - levelIndex(a))[0];
   bar.dataset.level = String(top ? Math.min(levelIndex(top), 3) : 0);
   bar.textContent = top ? top : t("cls.none");
@@ -35,7 +46,7 @@ function paintClassification() {
 
 /** Classification marker of one object. Also feeds the strip at the top of the page. */
 export function classification(level) {
-  if (!level) return null;
+  if (!cls.marks || !level) return null;
   if (!cls.seen.has(level)) {
     cls.seen.add(level);
     paintClassification();
@@ -345,6 +356,11 @@ export function errorBox(error, retry) {
   return h("div", { class: "errorbox", role: "alert" }, icon("warning"),
     h("div", { class: "grow" }, h("strong", {}, title), h("div", { class: "muted wrap" }, detail), error.path ? h("div", { class: "faint mono" }, error.path) : null),
     retry ? button(t("action.retry"), { glyph: "refresh", onclick: retry }) : null);
+}
+
+/** Small activity indicator with a label, for work that takes seconds (probes). */
+export function spinner(text) {
+  return h("span", { class: "row muted", role: "status" }, h("i", { class: "spinner", "aria-hidden": "true" }), text || t("state.loading"));
 }
 
 export function skeleton(lines = 4) {

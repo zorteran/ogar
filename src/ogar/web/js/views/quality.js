@@ -182,7 +182,7 @@ function schedulesTab(ctx, schedules, titles) {
     { label: t("quality.sched.last_run"), cls: "fit", sort: (s) => s.last_run_at || "", render: (s) => ui.time(s.last_run_at) },
     { label: t("quality.sched.last_mission"), render: (s) => missionLink(ctx, s.last_mission_id, titles) },
     { label: t("quality.sched.by"), cls: "fit", render: (s) => h("span", { class: "row" }, ui.actor(s.created_by), ui.time(s.created_at)) },
-    { label: t("quality.sched.class"), cls: "fit", render: (s) => ui.classification(s.classification) },
+    ...(ui.classificationMarks() ? [{ label: t("quality.sched.class"), cls: "fit", render: (s) => ui.classification(s.classification) }] : []),
   ];
   return [
     ui.note(t("quality.sched_cli"), "", "info"),

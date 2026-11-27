@@ -17,6 +17,7 @@ TEXT_FILES = [*JS, *CSS, WEB / "index.html"]
 #: screens the shell routes to; each must exist as a module exporting ``view``
 SCREENS = (
     "operations",
+    "sources",
     "dashboard",
     "missions",
     "mission",
@@ -142,3 +143,29 @@ def test_review_and_proposal_vocabulary_is_translated() -> None:
     assert sorted(wanted - keys) == []
     review = (WEB / "js" / "review.js").read_text(encoding="utf-8")
     assert "/fact-drafts?reason=" in review and "/review`" in review
+
+
+def test_classification_marks_are_decided_in_one_place() -> None:
+    """The instance setting switches every mark off at once: only ``ui.js`` builds the strip and
+    the badge, and the two tables with a classification column hide it with the same flag."""
+    for path in JS:
+        code = path.read_text(encoding="utf-8")
+        if path.name != "ui.js":
+            assert 'class: "cls"' not in code and '"clsbar"' not in code, _name(path)
+    ui = (WEB / "js" / "ui.js").read_text(encoding="utf-8")
+    assert "if (!cls.marks || !level) return null" in ui
+    assert "bar.hidden = !cls.marks" in ui
+    for view in ("intel", "quality"):
+        code = (WEB / "js" / "views" / f"{view}.js").read_text(encoding="utf-8")
+        assert "ui.classificationMarks()" in code, view
+
+
+def test_sources_and_wizard_never_hold_a_secret_or_address() -> None:
+    """The source form sends the key and never reads one back; nothing lab-specific is baked in."""
+    sources = (WEB / "js" / "views" / "sources.js").read_text(encoding="utf-8")
+    assert "api_key: null" in sources and "ca_pem: null" in sources  # toggling keeps stored secrets
+    assert 'type: "password"' in sources
+    for path in TEXT_FILES:
+        assert not re.search(r"\b10\.\d+\.\d+\.\d+\b", path.read_text(encoding="utf-8")), _name(
+            path
+        )
