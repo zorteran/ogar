@@ -8,6 +8,34 @@ Testy: 277 jednostkowych/kontraktowych/architektury + 22 integracyjne; ruff i my
 Legenda weryfikacji: **LAB** = sprawdzone na labie z prawdziwym modelem i prawdziwymi usługami;
 **TEST** = tylko testy automatyczne (mock LLM / atrapa API).
 
+## Werdykt na dwóch osiach: sprawdzenie na pilocie i zawężenia — 2026-11-27
+
+Decyzja: [ADR-023](adr/ADR-023-werdykt-na-dwoch-osiach.md). Uzupełnia wpis poniżej (backend).
+
+- Propozycje faktów z powtarzalności zawężone po próbie na danych pilota (pierwsza wersja
+  proponowała m.in. wyjaśnienie zrzutu LSASS na `castelblack` i fakty o `powershell.exe`):
+  podmiotem może być tylko host albo adres znany inwentarzowi, a każda technika musi mieć
+  wyłącznie taktyki `discovery` / `lateral-movement` / `execution`. Reszty program nie proponuje;
+  człowiek nadal może taki fakt wpisać sam.
+- Ustalenie zapisane bez encji jest dopasowywane do faktów po hostach swojej hipotezy.
+- UI: druga plakietka (złośliwa / wyjaśniona / nieoceniona) przy werdykcie hipotezy, znacznik
+  „wyjaśnione faktem" na ustaleniu, czwarty wynik „wyjaśniony" na ekranie alertów, kolumna
+  „wyjaśnia" i pole technik w formularzu faktu, ostrzeżenie przy akceptacji propozycji.
+- **LAB (pilot GOAD, Qwen 27B):** fakt na hoście `winterfell` (bot labu: `qwinsta`, RDP) z listą
+  technik, potem trzy ponowne oceny grupy „Windows Account or Group Discovery". Fakt był za
+  każdym razem przypięty do ustaleń jako kontekst, ale **grupa ani razu nie dostała wyniku
+  „wyjaśniony"**: model w każdym przebiegu przypisał ustaleniom inny zestaw technik i zawsze
+  któraś wychodziła poza listę faktu (kolejno: T1016/T1021.001/T1072, potem T1059.001/T1053.005).
+  Reguła zadziałała tak, jak ją zapisano (lepiej nie wyjaśnić niż wyjaśnić błędnie), ale przy
+  tym modelu druga oś w praktyce zależy od oceny analityka.
+  Skan powtarzalności na danych pilota po zawężeniu: 0 propozycji.
+  **TEST:** ścieżka „wyjaśniona" od faktu do wyniku kolejki — tylko testy jednostkowe.
+  W przeglądarce na pilocie obejrzane: ekran wiedzy z kolumną „wyjaśnia" i filtr „wyjaśniony"
+  na ekranie alertów; plakietki oceny na misji podwykonawca obejrzał na danych testowych.
+- **Znane:** 13 odrzuconych propozycji w środowisku `goad` to mój przebieg próbny; fakt przyjęty
+  po zapisaniu ustalenia nie wyjaśnia go wstecz; powtórzenie tego samego huntu na tym samym
+  oknie liczy się do powtarzalności jak nowe wystąpienie.
+
 ## Werdykt na dwóch osiach, fakty wyjaśniające (ADR-023) — 2026-11-27
 
 - Fakt ma opcjonalne `explains_techniques` (migracja 0012; id sprawdzane z lokalnym STIX, wielkie
