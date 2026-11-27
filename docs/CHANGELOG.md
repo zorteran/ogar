@@ -45,6 +45,42 @@ Decyzje: [ADR-014](adr/ADR-014-frontend.md) (zastępuje ADR-005), projekt: [UX.m
   zapisy z UI (decyzja o akcji, fakt, notatka, trop, nowa misja, czat) i generowanie raportów
   operacji — na labie celowo niewykonywane; aktualizacja misji faktycznie biegnącej.
 
+## Po Etapie 7 — wiele źródeł i środowisk w jednej instancji — 2026-11-26
+
+ADR-013, krok (b).
+
+- **Źródła i środowiska — LAB.** `sources:` (połączenie SIEM z własnym kluczem i CA, opcjonalnie
+  Kibana i Arkime) i `environments:` (zestaw źródeł ze źródłem głównym) w konfiguracji; stare
+  pliki bez tych sekcji działają bez zmian jako źródło `default`. Klucz per źródło:
+  `OGAR_SOURCES__<NAZWA>__SIEM__ELASTIC__API_KEY`. Zakres operacji wymienia wzorce per źródło
+  (`ogar operation create -i … --source-index sonda=filebeat-*`); guard sprawdza cel względem
+  wzorców adresowanego źródła, ledger ma kolumnę `source` (migracja 0007), budżety zapytań
+  liczą się łącznie po wszystkich źródłach.
+- Na labie (klaster główny + klaster-sonda jako drugie połączenie): discovery po obu źródłach,
+  dataset obecny na obu to jeden węzeł z licznikami per źródło; `FROM logs-*` na źródle `sonda`
+  odrzucone (`rejected_scope`), nieznane źródło odrzucone, stare operacje działają. Misja po
+  obu źródłach: ok. 22 zapytania do centrali i 24 do sondy, każde z jawnym źródłem, bez
+  pomyłek co do źródła.
+- Narzędzia workera ustalają źródło z datasetu (jedno źródło → automatycznie, kilka → wymagany
+  argument `source`); przy jednym źródle argument w ogóle nie istnieje, prompty bez zmian.
+- **Sprawdzenie ES|QL na zdalnych klastrach.** Discovery wykonuje próbne zapytanie (dry-run,
+  bez danych) do każdego połączonego zdalnego klastra i zapisuje `esql: ok | blocked | unknown`.
+  Zablokowany klaster jest oznaczony w przeglądzie środowiska, odrzucenie dostaje podpowiedź, że
+  to limit licencji, a hipoteza, której dane leżą wyłącznie tam, nie może być `refuted`.
+  Zmierzone na ES 9.3.0: centrala Basic → blokada; centrala trial + sonda Basic → działa
+  (dokumentacja Elastica mówi o Enterprise po obu stronach; Platinum nie sprawdzono). Na labie
+  `sonda01` = `ok`; ścieżka `blocked` ma tylko testy. Wyjątek od zasady 6: discovery woła
+  `backend.validate` bezpośrednio (tylko dry-run), test architektury to dopuszcza.
+- **Regresja: golden hunty 11 × 2 na `eval-4` — 21 z 22.** Odrzucenia 21 z 295 zapytań (7%).
+  Jedyny niezaliczony przebieg to fałszywy alarm modelu, nie skutek przebudowy: w scenariuszu
+  „zaplanowane zadania w całym środowisku" worker uznał cykliczne `inventory.ps1` (szum tła
+  labu) za wzorzec zadania i zapisał ustalenie.
+
+Ograniczenia: detekcje, baseline, alerty i emulacja używają wyłącznie źródła głównego (po
+wszystkich chodzą discovery i sweep IOC); Arkime per źródło ma tylko testy (lab ma jedną
+instancję); oba źródła labu mają te same dane; fragment promptu o języku zapytań pochodzi od
+źródła głównego; UI pokazuje źródła tylko w linii zakresu.
+
 ## Po Etapie 7 — zdalne klastry, wiedza o środowisku, jakość detekcji — 2026-11-26
 
 Projekt: ADR-013. Zrobiony krok (a): zdalne klastry na jednym źródle i wiedza o środowisku.
