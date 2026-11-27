@@ -241,6 +241,27 @@ services:
     volumes:
       - ./lab/pcap:/pcap
 
+  # Lab directory for sign-in tests (ADR-019): ldap://127.0.0.1:1389, base dc=lab,dc=test,
+  # users ewa / szef / kadry from lab/ldap/seed.ldif (memberOf overlay is on in this image).
+  #   docker compose -f docker-compose.lab.yml --profile ldap up -d ldap
+  ldap:
+    image: osixia/openldap:1.5.0
+    profiles: [ldap]
+    command: ["--copy-service"]
+    environment:
+      LDAP_ORGANISATION: OGAR Lab
+      LDAP_DOMAIN: lab.test
+      LDAP_ADMIN_PASSWORD: ${LAB_LDAP_ADMIN_PASSWORD:-ogar-lab-ldap}
+      LDAP_READONLY_USER: "true"
+      LDAP_READONLY_USER_USERNAME: ogar-reader
+      LDAP_READONLY_USER_PASSWORD: ${LAB_LDAP_READER_PASSWORD:-ogar-lab-reader}
+      LDAP_TLS_VERIFY_CLIENT: never
+    volumes:
+      - ./lab/ldap/seed.ldif:/container/service/slapd/assets/config/bootstrap/ldif/custom/50-ogar.ldif:ro
+    ports:
+      - "127.0.0.1:1389:389"
+      - "127.0.0.1:1636:636"
+
 networks:
   emulation:
     internal: true

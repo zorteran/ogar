@@ -16,12 +16,13 @@ Things that go wrong with LDAP sign-in and are handled here on purpose:
 
 from __future__ import annotations
 
+import math
 import ssl
 from dataclasses import dataclass
 from typing import Any
 
 from ldap3 import BASE, SUBTREE, Connection, Server, Tls
-from ldap3.core.exceptions import LDAPBindError, LDAPException
+from ldap3.core.exceptions import LDAPBindError, LDAPException, LDAPInvalidCredentialsResult
 from ldap3.utils.conv import escape_filter_chars
 from ldap3.utils.dn import escape_rdn
 
@@ -57,6 +58,8 @@ def role_for(groups: tuple[str, ...], role_groups: dict[str, list[str]]) -> str 
 class LdapDirectory:
     def __init__(self, config: LdapConfig) -> None:
         self._cfg = config
+        #: ldap3 packs socket timeouts as whole seconds
+        self._timeout = max(1, math.ceil(config.timeout_s))
 
     def _server(self) -> Server:
         cfg = self._cfg
@@ -68,15 +71,16 @@ class LdapDirectory:
                 ca_certs_file=str(cfg.ca_file) if cfg.ca_file else None,
                 version=ssl.PROTOCOL_TLS_CLIENT,
             )
-        return Server(cfg.url, tls=tls, connect_timeout=cfg.timeout_s, get_info="NO_INFO")
+        return Server(cfg.url, tls=tls, connect_timeout=self._timeout, get_info="NO_INFO")
 
     def _connect(self, user: str, password: str) -> Connection:
-        """A bound connection, or LDAPBindError for wrong credentials."""
+        """A bound connection, or LDAPBindError when the server refuses the credentials.
+        Every other failure (network, TLS, protocol) propagates as it is."""
         conn = Connection(
             self._server(),
             user=user,
             password=password,
-            receive_timeout=self._cfg.timeout_s,
+            receive_timeout=self._timeout,
             raise_exceptions=True,
             read_only=True,
             auto_bind="NONE",
@@ -84,7 +88,13 @@ class LdapDirectory:
         conn.open()
         if self._cfg.start_tls:
             conn.start_tls()
-        conn.bind()
+        try:
+            bound = conn.bind()
+        except LDAPInvalidCredentialsResult as exc:
+            # how the server says "wrong password" (also: unknown, locked or disabled user)
+            raise LDAPBindError("invalid credentials") from exc
+        if not bound:
+            raise LDAPBindError("bind refused")
         return conn
 
     def _entry(self, conn: Connection, base: str, scope: Any, flt: str) -> tuple[str, list[str]]:
@@ -153,6 +163,9 @@ class LdapDirectory:
             raise DirectoryError(f"directory unavailable: {type(exc).__name__}") from exc
         except OSError as exc:
             raise DirectoryError(f"directory unreachable: {type(exc).__name__}") from exc
+        except Exception as exc:
+            # anything unexpected from the client library is "could not ask", never "accepted"
+            raise DirectoryError(f"directory client error: {type(exc).__name__}") from exc
 
 
 def _base_from_upn(upn: str) -> str:

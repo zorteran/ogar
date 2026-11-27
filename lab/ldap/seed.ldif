@@ -1,0 +1,45 @@
+# Lab directory for OGAR sign-in tests (compose profile `ldap`). Throw-away accounts only.
+dn: ou=people,dc=lab,dc=test
+objectClass: organizationalUnit
+ou: people
+
+dn: ou=groups,dc=lab,dc=test
+objectClass: organizationalUnit
+ou: groups
+
+dn: uid=ewa,ou=people,dc=lab,dc=test
+objectClass: inetOrgPerson
+uid: ewa
+cn: Ewa Analityk
+sn: Analityk
+userPassword: ewa-lab-password-1
+
+dn: uid=szef,ou=people,dc=lab,dc=test
+objectClass: inetOrgPerson
+uid: szef
+cn: Szef Zmiany
+sn: Zmiany
+userPassword: szef-lab-password-1
+
+dn: uid=kadry,ou=people,dc=lab,dc=test
+objectClass: inetOrgPerson
+uid: kadry
+cn: Kadry Bezdostepu
+sn: Bezdostepu
+userPassword: kadry-lab-password-1
+
+dn: cn=soc,ou=groups,dc=lab,dc=test
+objectClass: groupOfUniqueNames
+cn: soc
+uniqueMember: uid=ewa,ou=people,dc=lab,dc=test
+uniqueMember: uid=szef,ou=people,dc=lab,dc=test
+
+dn: cn=soc-leads,ou=groups,dc=lab,dc=test
+objectClass: groupOfUniqueNames
+cn: soc-leads
+uniqueMember: uid=szef,ou=people,dc=lab,dc=test
+
+dn: cn=hr,ou=groups,dc=lab,dc=test
+objectClass: groupOfUniqueNames
+cn: hr
+uniqueMember: uid=kadry,ou=people,dc=lab,dc=test

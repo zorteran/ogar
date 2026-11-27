@@ -49,6 +49,12 @@ api:
   host: 127.0.0.1
   port: 8787
   auth: token                   # token | none (none only on loopback); tokens: ogar user add
+  # session_hours: 12            # lifetime of a signed-in session (accounts: ogar user create)
+  # ldap:                         # optional directory sign-in next to local accounts (ADR-019)
+  #   url: ldaps://dc01.example.internal:636
+  #   ca_file: /etc/ogar/ca.pem
+  #   user_dn_template: "{username}@example.internal"
+  #   role_groups: {analyst: ["CN=SOC,OU=Groups,DC=example,DC=internal"]}
   # tls_cert: /etc/ogar/tls/ogar.crt
   # tls_key: /etc/ogar/tls/ogar.key
 

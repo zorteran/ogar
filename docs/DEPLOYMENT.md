@@ -228,6 +228,55 @@ jest idempotentny i weryfikuje sumy kontrolne przed zapisem.
 
 `docker compose --profile scheduler up -d` albo cron/timer wołający `ogar schedule run-due`.
 
+## Logowanie: konta lokalne i LDAP / Active Directory (ADR-019)
+
+```bash
+uv run ogar user create anna --role analyst      # hasło w ukrytym monicie (min. 12 znaków)
+uv run ogar user create breakglass --role admin  # konto awaryjne, gdy katalog nie działa
+uv run ogar user passwd anna
+uv run ogar user disable anna                    # kończy też jej sesje
+uv run ogar user list
+uv run ogar user add prometheus --role viewer    # token API dla automatyzacji (jak dotąd)
+```
+
+Role: `viewer` czyta, `analyst` prowadzi hunty i ocenia, `lead` zatwierdza akcje, `admin`
+zarządza. Sesja trwa `api.session_hours` (domyślnie 12 h).
+
+Katalog jest opcjonalny. Wiązanie bezpośrednie (gdy DN albo UPN wynika z nazwy):
+
+```yaml
+api:
+  auth: token
+  session_hours: 12
+  ldap:
+    url: ldaps://dc01.example.internal:636
+    ca_file: /etc/ogar/ca.pem                      # CA, które podpisało certyfikat katalogu
+    user_dn_template: "{username}@example.internal"   # AD (UPN); OpenLDAP: "uid={username},ou=people,dc=…"
+    role_groups:
+      analyst: ["CN=SOC,OU=Groups,DC=example,DC=internal"]
+      lead:    ["CN=SOC-Leads,OU=Groups,DC=example,DC=internal"]
+      admin:   ["CN=OGAR-Admins,OU=Groups,DC=example,DC=internal"]
+```
+
+Albo wyszukanie kontem serwisowym tylko do odczytu (hasło z `OGAR_API__LDAP__BIND_PASSWORD`):
+
+```yaml
+  ldap:
+    url: ldaps://dc01.example.internal:636
+    bind_dn: "CN=ogar-reader,OU=Service,DC=example,DC=internal"
+    user_search_base: "OU=People,DC=example,DC=internal"
+    user_filter: "(sAMAccountName={username})"
+    role_groups: {analyst: ["CN=SOC,OU=Groups,DC=example,DC=internal"]}
+```
+
+- Konto lokalne o danej nazwie ma pierwszeństwo: katalog jest pytany tylko o nazwy bez konta
+  lokalnego.
+- Kto nie należy do żadnej zmapowanej grupy, nie wejdzie (komunikat mówi to wprost).
+- `memberOf` nie zawiera grup zagnieżdżonych ani grupy podstawowej AD — mapuj grupy, do których
+  użytkownicy należą bezpośrednio.
+- Lab: `docker compose -f docker-compose.lab.yml --profile ldap up -d ldap` stawia OpenLDAP na
+  `ldap://127.0.0.1:1389` z użytkownikami z `lab/ldap/seed.ldif` (wymaga `allow_insecure: true`).
+
 ## Kopia zapasowa i odtwarzanie
 
 Stan instancji to dwie rzeczy: baza PostgreSQL i katalog dowodów (`evidence.root`). Konfiguracja
