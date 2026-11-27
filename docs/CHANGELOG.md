@@ -8,6 +8,40 @@ Testy: 277 jednostkowych/kontraktowych/architektury + 22 integracyjne; ruff i my
 Legenda weryfikacji: **LAB** = sprawdzone na labie z prawdziwym modelem i prawdziwymi usługami;
 **TEST** = tylko testy automatyczne (mock LLM / atrapa API).
 
+## Ataki w klonie GOAD, hunty na prawdziwych śladach, inwentaryzacja z AD — 2026-11-27
+
+- **Scenariusze ataków przez bramkę zatwierdzeń.** `ogar emulation scenario` (żądanie niezwiązane
+  z kandydatem detekcji — prawda podstawowa dla huntów), runner SSH bezpieczny dla Windows (test
+  jedzie jako jeden argument base64, więc cytowanie `cmd.exe` go nie zmienia), przełącznik
+  `emulation.allow_elevation` (domyślnie wyłączony).
+  **LAB (odizolowany klon GOAD, Windows Server 2019):** 11 testów Atomic Red Team zażądanych,
+  zatwierdzonych i wykonanych przez SSH na `kingslanding`, `winterfell` i `castelblack`:
+  T1018 (nltest), T1069.002 i T1087.002 (net group / net user /domain, ADSISearcher), T1201,
+  T1135, T1053.005 (schtasks), T1136.001 (konto lokalne), T1003.001 (zrzut LSASS przez
+  `comsvcs.dll`), T1547.001 (klucz Run). Ślady są w telemetrii Defenda. **Niezrobione:** hosty
+  z Windows Server 2016 (`meereen`, `braavos`) — serwer OpenSSH tam nie wystartował; techniki
+  Kerberos (kerberoasting, AS-REP) — wymagają narzędzi spoza katalogu wbudowanego.
+- **Golden hunty na prawdziwej telemetrii** (`evals/golden_goad.yaml`, 6 huntów; Qwen 3.5 27B).
+  Pięć pozytywnych (rozpoznanie AD, zrzut LSASS, zaplanowane zadanie, konto lokalne, klucz Run):
+  **5/5 potwierdzone z właściwym hostem**, 14–23 zapytań i ok. 100–120 s na hunt.
+  Negatywny (usuwanie kopii w tle — nic takiego nie wykonano): bez inwentaryzacji
+  „nierozstrzygnięta"; po imporcie inwentaryzacji 1 z 2 przebiegów dał **fałszywe „potwierdzona"**.
+- **Błąd OGAR-a znaleziony tym huntem:** ściąga ES|QL w prompcie podawała `LOCATE(substr, f)`,
+  a funkcja przyjmuje `LOCATE(tekst, podciąg)`. Model pisał `LOCATE("vssadmin", pole) > 0`, co
+  dla pustej linii poleceń zwraca 1 — i „znalazł" 53 procesy systemowe na wszystkich hostach.
+  Ściąga poprawiona; guard odrzuca teraz `LOCATE` z literałem jako pierwszym argumentem
+  i polem jako drugim (`guard/policy.py::check_esql_pitfalls`). Po poprawce hunt negatywny:
+  3/3 bez fałszywego potwierdzenia.
+- **Inwentaryzacja hostów z Active Directory** (`backends/directory/computers.py`,
+  `dco/directory_sync.py`, `inventory.directories` w konfiguracji, `ogar inventory sync`,
+  zadanie `inventory_sync` w API): odczyt obiektów komputerów kontem tylko do odczytu, konta
+  wyłączone i nieaktywne są pomijane, nieudany odczyt nie kurczy inwentaryzacji, kontrolery
+  domeny trafiają jako **propozycje** faktów. **LAB (trzy domeny GOAD przez tunel SSH):** 5
+  komputerów, 3 kontrolery, pokrycie telemetrią 5/5; hunt negatywny przestał być
+  „nierozstrzygnięty z powodu nieznanej inwentaryzacji".
+- **Dedykowana przestrzeń Kibany `ogar`** w labie: klucz zapisu OGAR-a działa tylko w niej.
+  Zapis reguły do tej przestrzeni nie był jeszcze wykonany.
+
 ## Źródła i operacje z UI, pilotaż na klonie GOAD — 2026-11-27
 
 Decyzja: [ADR-020](adr/ADR-020-zrodla-i-operacje-z-ui.md).

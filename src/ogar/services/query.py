@@ -39,7 +39,12 @@ from ogar.evidence import store as evidence
 from ogar.evidence.summary import ResultSummary, summarize
 from ogar.guard import dsl_inspect, esql_inspect, ppl_inspect
 from ogar.guard.hints import repair_hint
-from ogar.guard.policy import PolicyViolation, check_esql_policy
+from ogar.guard.policy import (
+    PolicyViolation,
+    SuspectQuery,
+    check_esql_pitfalls,
+    check_esql_policy,
+)
 from ogar.guard.scope import ScopeViolation, check_targets, check_time_range, cluster_in_scope
 
 FIELD_CACHE_TTL_S = 300.0
@@ -394,8 +399,11 @@ class QueryService:
             try:
                 info = esql_inspect.inspect(text)
                 check_esql_policy(info)
+                check_esql_pitfalls(info)
             except esql_inspect.EsqlSyntaxError as exc:
                 raise _Rejected(QueryStatus.REJECTED_VALIDATION, f"syntax: {exc}") from exc
+            except SuspectQuery as exc:
+                raise _Rejected(QueryStatus.REJECTED_VALIDATION, str(exc)) from exc
             except PolicyViolation as exc:
                 raise _Rejected(QueryStatus.REJECTED_POLICY, str(exc)) from exc
             targets = info.targets
