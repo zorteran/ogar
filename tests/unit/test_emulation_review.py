@@ -228,3 +228,54 @@ async def test_detection_review_counts_what_happened(
         "runbook": 0,
         "production": 1,
     }
+
+
+async def test_a_chain_step_can_keep_its_artifacts_and_the_request_says_so(
+    deps: Deps, operation: Operation, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = tmp_path / "T1053.005"
+    folder.mkdir()
+    (folder / "T1053.005.yaml").write_text(
+        "attack_technique: T1053.005\n"
+        "atomic_tests:\n"
+        "- name: Scheduled task\n"
+        "  auto_generated_guid: 11111111-2222-3333-4444-555555555555\n"
+        "  supported_platforms: [windows]\n"
+        "  input_arguments:\n"
+        "    time: {default: '20:10'}\n"
+        "  executor:\n"
+        "    name: command_prompt\n"
+        "    command: schtasks /Create /TN t /TR cmd /SC daily /ST #{time}\n"
+        "    cleanup_command: schtasks /Delete /TN t /F\n"
+    )
+    settings = deps.settings
+    settings.emulation.atomics_path = tmp_path
+    settings.emulation.hosts = [EmulationHost(name="win-lab", target="w", platform="windows")]
+    ran: list[list[str]] = []
+
+    async def fake_run(argv: list[str], timeout_s: int) -> dict[str, Any]:
+        ran.append(argv)
+        return {"exit_code": 0, "output": "ok"}
+
+    monkeypatch.setattr(emulation, "_run", fake_run)
+    deps.actuator = Actuator(deps.sessions, settings)
+    deps.actuator.register(emulation.EMULATION_RUN, emulation.execute)
+    allowed = operation.model_copy(
+        update={"scope": make_scope(allowed_actions=[emulation.EMULATION_RUN])}
+    )
+
+    plain = await emulation.request_scenario(
+        deps, allowed, test_ref="11111111", host_name="win-lab", actor=ANALYST
+    )
+    assert plain.params["cleanup"] and "NO CLEANUP" not in plain.summary
+    await deps.actuator.decide(allowed, plain.id, approve=True, actor=ANALYST)
+    assert len(ran) == 2  # test, then cleanup
+
+    kept = await emulation.request_scenario(
+        deps, allowed, test_ref="11111111", host_name="win-lab",
+        arguments={"time": "21:15"}, keep_artifacts=True, actor=ANALYST,
+    )  # fmt: skip
+    assert "NO CLEANUP" in kept.summary
+    assert kept.params["cleanup"] is None and "Delete" in kept.params["skipped_cleanup"]
+    done = await deps.actuator.decide(allowed, kept.id, approve=True, actor=ANALYST)
+    assert len(ran) == 3 and "cleanup" not in (done.result or {})

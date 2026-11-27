@@ -61,3 +61,46 @@ hunts:
     expect_verdict: refuted
     forbid_verdicts: [supported]
     tags: [goad, negative]
+
+  # --- harder techniques: the trace is in authentication events or spans two hosts ---------
+  - id: goad-password-spray
+    title: Password spraying na kontrolerze domeny
+    input: >
+      Hipoteza: ktoś próbuje jednego hasła na wielu kontach domeny (password spraying, T1110.003).
+      Sprawdź nieudane logowania na kontrolerach domeny: wiele różnych kont w krótkim czasie
+      z jednego źródła. Wskaż kontroler, źródło i skalę.
+    expect_verdict: supported
+    expect_entities: [winterfell]
+    tags: [goad, positive, hard]
+
+  - id: goad-kerberoast
+    title: Kerberoasting konta usługowego
+    input: >
+      Hipoteza: atakujący zażądał biletu usługi Kerberos dla konta użytkownika z SPN, żeby łamać
+      jego hasło offline (Kerberoasting, T1558.003). Sprawdź żądania biletów usług (4769)
+      z szyfrowaniem RC4 dla kont innych niż konta komputerów. Wskaż konto żądające, konto
+      usługi i host źródłowy.
+    expect_verdict: supported
+    expect_entities: [jon.snow, eddard.stark]
+    tags: [goad, positive, hard]
+
+  - id: goad-lateral-wmi
+    title: Ruch boczny przez WMI
+    input: >
+      Hipoteza: atakujący uruchomił proces na innym hoście domeny zdalnie przez WMI (T1047,
+      ruch boczny). Szukaj procesów potomnych WmiPrvSE.exe i powiąż je z logowaniem sieciowym
+      na tym hoście. Wskaż host docelowy, konto, proces i host źródłowy.
+    expect_verdict: supported
+    expect_entities: [castelblack, WmiPrvSE]
+    tags: [goad, positive, hard]
+
+  - id: goad-chain-lateral-kerberoast
+    title: Łańcuch — ruch boczny, zadanie z poświadczeniami, Kerberoasting
+    input: >
+      Hipoteza: po przejęciu konta administratora domeny north atakujący przeszedł z kontrolera
+      na serwer członkowski (udział administracyjny, WMI), utworzył tam zaplanowane zadanie
+      z zapisanymi poświadczeniami i z niego zażądał biletu usługi dla konta z SPN. Odtwórz
+      kolejność: skąd, dokąd, jakim kontem, jakie zadanie, dla którego konta usługi był bilet.
+    expect_verdict: supported
+    expect_entities: [castelblack, klist, jon.snow]
+    tags: [goad, positive, hard]

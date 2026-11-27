@@ -56,7 +56,8 @@ def scripted_team() -> ScriptedLLM:
                     data_sources=["zeek.connection"],
                     traffic={"direction": "north-south"},
                 )
-            if done.count("propose_hypothesis") == 1:
+            # the first "telemetry is missing" claim is sent back once; the repeat is accepted
+            if done.count("propose_hypothesis") in (1, 2):
                 return call(
                     "propose_hypothesis",
                     statement="If SMB lateral movement happens, zeek.smb shows admin shares",

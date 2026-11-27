@@ -8,6 +8,37 @@ Testy: 277 jednostkowych/kontraktowych/architektury + 22 integracyjne; ruff i my
 Legenda weryfikacji: **LAB** = sprawdzone na labie z prawdziwym modelem i prawdziwymi usługami;
 **TEST** = tylko testy automatyczne (mock LLM / atrapa API).
 
+## Trudniejsze ataki i łańcuch na klonie GOAD — 2026-11-27
+
+- `ogar emulation scenario --keep-artifacts`: krok łańcucha bez sprzątania (np. zaplanowane
+  zadanie, które ma się wykonać później). Wniosek mówi wprost „NO CLEANUP", pominięte polecenie
+  sprzątające jest zapisane w parametrach akcji.
+- Intake nie przyjmuje już za pierwszym razem deklaracji „tej telemetrii nie ma", jeśli w
+  środowisku są dane: nazwa datasetu nie mówi, jakie zdarzenia zawiera. Pierwsza taka
+  deklaracja wraca z listą datasetów; powtórzona jest przyjmowana, więc prawdziwa luka dalej
+  jest wynikiem. Powód: w pomiarze model dwa razy uznał z góry, że nie ma zdarzeń 4769, choć
+  były w `system.security`.
+- `evals/golden_goad.yaml`: cztery nowe polowania (`hard`): password spraying, Kerberoasting,
+  ruch boczny przez WMI, łańcuch.
+- **LAB (przez bramkę, wszystko na klonach):** password spraying na `winterfell` (15 kont,
+  4625/4776), udział administracyjny i zdalny proces przez WMI z `winterfell` na
+  `castelblack`, zaplanowane zadanie z zapisanymi poświadczeniami na `castelblack`, z którego
+  `klist get` zażądał biletu usługi dla `jon.snow` (4769, RC4).
+- **Pomiar (Qwen 27B, po jednym przebiegu na konfigurację, dwie rundy):** po poprawce intake
+  pojedyncze techniki 3/3 z playbookami i 3/3 bez. Łańcuch 0/4: werdykty cząstkowe są
+  `supported`, ale żaden przebieg nie zebrał wszystkich ogniw naraz (brakuje `klist` albo
+  `jon.snow`). Playbooki: bez różnicy w trafności; zużycie tokenów w drugiej rundzie 1,25 mln
+  z playbookami wobec 1,31 mln bez. Zostają włączone; próba jest za mała na mocniejszy wniosek.
+- **Znane / nie zrobione:**
+  - AS-REP roasting nie wykonany: żaden test Atomic nie działa bez narzędzi z internetu.
+  - Sesja SSH z kluczem nie ma biletu TGT ani poświadczeń sieciowych, więc testy, które ich
+    wymagają, nie działają wprost; działają testy z jawnym kontem i hasłem (w formie UPN,
+    filtr argumentów odrzuca ukośnik wsteczny) albo zadanie z zapisanymi poświadczeniami.
+  - Na `castelblack` zostało zadanie „Atomic task" (codziennie 21:05, `klist get`).
+  - SSH na dwóch klonach z Server 2016 nadal nie zainstalowany.
+  - Po zrzucie LSASS `castelblack` przestał uwierzytelniać i przez ok. godzinę wysyłał kilka
+    zdarzeń na kwadrans; OGAR tego nie zauważył. Nie ma wykrywania hosta, który zamilkł.
+
 ## Kolejka alertów z automatycznym triage'em — 2026-11-27
 
 Decyzja: [ADR-022](adr/ADR-022-kolejka-alertow.md).

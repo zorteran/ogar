@@ -1898,6 +1898,10 @@ def emulation_scenario(
     host: Annotated[str, typer.Option("--host", help="Host name from emulation.hosts")],
     arg: Annotated[list[str] | None, typer.Option("--arg", help="name=value test argument")] = None,
     note: Annotated[str, typer.Option("--note", help="Why this run (shown in the request)")] = "",
+    keep_artifacts: Annotated[
+        bool,
+        typer.Option("--keep-artifacts", help="Skip the test's cleanup (a step of a chain)"),
+    ] = False,
     config: ConfigOpt = None,
 ) -> None:
     """Request an emulation test that is not tied to a detection: ground truth for hunts.
@@ -1912,7 +1916,7 @@ def emulation_scenario(
             try:
                 row = await request_scenario(
                     deps, op, test_ref=test, host_name=host, arguments=arguments, note=note,
-                    actor=_actor(),
+                    keep_artifacts=keep_artifacts, actor=_actor(),
                 )  # fmt: skip
             except (EmulationError, ActionError) as exc:
                 raise _fail(str(exc)) from exc

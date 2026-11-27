@@ -130,11 +130,16 @@ async def request_scenario(
     host_name: str,
     arguments: dict[str, str] | None = None,
     note: str = "",
+    keep_artifacts: bool = False,
     actor: Actor,
 ) -> ActionRequestRow:
     """Queue one emulation test that is not tied to a detection candidate: ground truth for
     hunts ("this technique ran on this host at this time"). Same allowlist, same approval gate
-    and the same executor as a candidate's test."""
+    and the same executor as a candidate's test.
+
+    ``keep_artifacts`` skips the test's cleanup command, for steps of a chain whose effect must
+    outlive the request (a scheduled task that fires later). The request says so, so the
+    approver sees that something stays on the lab host."""
     assert deps.actuator is not None
     host = allowed_host(deps.settings, host_name)
     try:
@@ -149,12 +154,14 @@ async def request_scenario(
         operation,
         kind=EMULATION_RUN,
         summary=f"Scenario: {test.technique_id} '{test.name}' on lab host {host.name}"
+        + (" - NO CLEANUP, artifacts stay on the host" if keep_artifacts and cleanup else "")
         + (f" ({note.strip()[:120]})" if note.strip() else ""),
         params={
             "host": host.name,
             "executor": test.executor,
             "command": command,
-            "cleanup": cleanup,
+            "cleanup": None if keep_artifacts else cleanup,
+            "skipped_cleanup": cleanup if keep_artifacts else None,
             "test_name": test.name,
             "test_guid": test.guid,
             "technique_id": test.technique_id,

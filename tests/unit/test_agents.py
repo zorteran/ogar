@@ -546,3 +546,29 @@ async def test_intake_cannot_pad_the_mission_with_hypotheses(
     )
     refused = [s for s in result.steps if s.kind == "tool" and not s.ok]
     assert "maximum" in refused[0].text and "done" in refused[0].text
+
+
+async def test_intake_sends_an_unverified_missing_telemetry_claim_back_once(
+    deps: Deps, operation: Operation
+) -> None:
+    """A gap decided from dataset names alone is challenged once; repeating it is accepted."""
+    mission_id = await _mission(deps, operation)
+
+    def script(messages: list[Any], tools: list[dict[str, Any]]) -> Any:
+        if sum(1 for m in messages if m["role"] == "tool") < 2:
+            return call(
+                "propose_hypothesis",
+                statement="If kerberoasting happens, 4769 with RC4 shows it",
+                data_sources=[],
+                missing_telemetry="windows security log",
+            )
+        return call("done")
+
+    llm = ScriptedLLM(script)
+    deps.llm = llm
+    await roles.run_intake(deps, operation, mission_id)
+    results = [str(m["content"]) for m in llm.calls[-1][1] if m["role"] == "tool"]
+    assert "without looking at the data" in results[0] and "zeek.connection" in results[0]
+    assert "INCONCLUSIVE" in results[1]
+    snap = await deps.hunt.snapshot(mission_id)
+    assert len(snap.of("hypothesis")) == 1 and len(snap.of("gap")) == 1

@@ -96,9 +96,31 @@ async def run_intake(deps: Deps, operation: Operation, mission_id: uuid.UUID) ->
     env = await deps.env_overview(operation)
 
     created = 0
+    challenged: set[str] = set()
+    populated = [
+        str(s["dataset"]) for s in env.sources if s.get("doc_count", 0) > 0 and s.get("dataset")
+    ]
 
     async def propose(args: ProposeHypothesisArgs) -> str:
         nonlocal created
+        claim = " ".join(args.technique_ids) or args.statement[:80]
+        # "the telemetry does not exist" decided from dataset NAMES alone is a guess: a name
+        # does not list the event types inside (Kerberos ticket requests live in a Windows
+        # security-log dataset). The first such claim is sent back once; repeating it is
+        # accepted, so a real gap stays a result.
+        unverified = args.missing_telemetry and not args.data_sources and populated
+        if unverified and claim not in challenged:
+            challenged.add(claim)
+            raise ToolError(
+                "You declared the telemetry missing without looking at the data. A dataset "
+                "name does not list the event types it holds: a Windows event-log dataset "
+                "holds every event ID of its channel (logons, Kerberos tickets, account "
+                "changes ...), a network dataset every protocol the sensor parses. "
+                f"Datasets with data here: {', '.join(populated[:14])}. If one of them MAY "
+                "hold the events, call propose_hypothesis again with it in data_sources - "
+                "the workers check the fields and report a gap if they are absent. If none "
+                "can, repeat this call unchanged."
+            )
         if created >= MAX_INTAKE_HYPOTHESES:
             # the prompt says 1-2 (3 for clearly separate behaviours); a model that pads past
             # that multiplies the whole mission, so the program stops it
