@@ -945,7 +945,8 @@ kbd {
   color: var(--sev-low);
 }
 
-.sev[data-sev="info"] {
+.sev[data-sev="info"],
+.sev[data-sev="unknown"] {
   color: var(--sev-info);
 }
 

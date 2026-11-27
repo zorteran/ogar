@@ -10,6 +10,8 @@ import * as router from "./router.js";
 import * as ui from "./ui.js";
 import * as operationsView from "./views/operations.js";
 import * as dashboardView from "./views/dashboard.js";
+import { newCount } from "./alerts.js";
+import * as alertsView from "./views/alerts.js";
 import * as missionsView from "./views/missions.js";
 import * as missionView from "./views/mission.js";
 import * as ledgerView from "./views/ledger.js";
@@ -29,6 +31,7 @@ const ROLES = ["viewer", "analyst", "lead", "admin"];
 const SCREENS = [
   { id: "dashboard", icon: "dashboard", key: "d" },
   { id: "missions", icon: "missions", key: "m" },
+  { id: "alerts", icon: "alerts", key: "w" },
   { id: "ledger", icon: "ledger", key: "l" },
   { id: "actions", icon: "actions", key: "a" },
   { id: "detections", icon: "detections", key: "t" },
@@ -47,6 +50,7 @@ const VIEWS = {
   sources: sourcesView,
   dashboard: dashboardView,
   missions: missionsView,
+  alerts: alertsView,
   mission: missionView,
   ledger: ledgerView,
   actions: actionsView,
@@ -322,6 +326,13 @@ function paintRail(route) {
     if (!link || !proposals.length || link.querySelector(".count")) return;
     link.querySelector("kbd").before(h("span", { class: "count alert", title: t("knowledge.proposals_title", { n: proposals.length }) }, String(proposals.length)));
   }).catch(() => {});
+  // alert groups waiting for triage (those the queue works on): visible from every screen
+  api.get(`/api/operations/${route.op.id}/alerts?state=new&limit=1000`).then((groups) => {
+    const waiting = newCount(groups);
+    const link = rail.querySelector('[data-screen="alerts"]');
+    if (!link || !waiting || link.querySelector(".count")) return;
+    link.querySelector("kbd").before(h("span", { class: "count alert", title: t("alerts.rail_title", { n: waiting }) }, String(waiting)));
+  }).catch(() => {});
 }
 
 function applyRail() {
@@ -399,7 +410,7 @@ async function openPalette() {
 function openHelp() {
   if (ui.dialogOpen()) return;
   const rows = [
-    ["Ctrl K", "help.palette"], ["g d m l a t c", "help.go1"], ["g e k i r q", "help.go2"], ["g o", "help.go_ops"], ["g s", "help.go_sources"],
+    ["Ctrl K", "help.palette"], ["g d m l a t c", "help.go1"], ["g e k i r q w", "help.go2"], ["g o", "help.go_ops"], ["g s", "help.go_sources"],
     ["j  k", "help.move"], ["Enter", "help.open"], ["→  ←", "help.drawer_focus"], ["Esc", "help.close"], ["/", "help.filter"],
     ["[  ]", "help.tabs"], ["1 … 6", "help.tab_n"], ["t", "help.theme"], ["L", "help.lang"], ["?", "help.this"],
   ];

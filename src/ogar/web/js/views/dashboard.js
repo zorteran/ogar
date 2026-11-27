@@ -2,6 +2,7 @@
 // what waits for a human decision.
 
 import * as api from "../api.js";
+import { inQueue } from "../alerts.js";
 import { emit } from "../bus.js";
 import { h, icon } from "../dom.js";
 import { fmt, t, tk } from "../i18n.js";
@@ -44,6 +45,17 @@ function resultsPanel(ctx, s) {
       h("div", { class: "span-4" }, h("h3", { class: "title", style: { "margin-bottom": "6px" } }, t("dash.by_severity")), ui.stackbar(ui.SEVERITY_ORDER.map((v) => ({ label: tk("severity", v), value: s.findings[v] || 0, tone: SEV_TONE[v], icon: "finding" })), t("dash.no_findings"))),
       h("div", { class: "span-4" }, h("h3", { class: "title", style: { "margin-bottom": "6px" } }, t("dash.by_gap")), ui.stackbar(gapParts, t("dash.no_gaps")))),
   ]);
+}
+
+/** One line about the alert queue; nothing at all while the operation has no alert groups. */
+function alertsStrip(ctx, base) {
+  return ui.loader(() => api.get(`${base}/alerts?limit=1000`).catch(() => []), (groups) => {
+    const queue = groups.filter(inQueue);
+    if (!queue.length) return null;
+    const fresh = queue.filter((g) => g.state === "new").length;
+    const real = queue.filter((g) => g.verdict === "true_positive").length;
+    return ui.note([t("dash.alerts", { new: fmt.num(fresh), real: fmt.num(real) }), " ", h("a", { href: ctx.href("alerts", real && !fresh ? { v: "true_positive" } : fresh ? { st: "new" } : {}) }, t("dash.alerts_open"))], fresh || real ? "amber" : "", "alerts");
+  }, { lines: 1 });
 }
 
 function actionsPanel(ctx, base, s) {
@@ -201,6 +213,7 @@ export function view(ctx) {
     }),
     h("div", { class: "grid" },
       h("div", { class: "span-12" }, phasePanel(ctx, base)),
+      h("div", { class: "span-12" }, alertsStrip(ctx, base)),
       ui.loader(() => api.get(`${base}/summary`), (s) => h("div", { class: "grid" },
         h("div", { class: "span-8" }, resultsPanel(ctx, s)),
         h("div", { class: "span-4" }, actionsPanel(ctx, base, s)),

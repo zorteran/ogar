@@ -48,6 +48,7 @@ export const $ = (id) => document.getElementById(id);
 const ICONS = {
   dashboard: "M2.5 2.5h4.5v6h-4.5zM9 2.5h4.5v3.5H9zM9 8h4.5v5.5H9zM2.5 10.5h4.5v3h-4.5z",
   missions: "M8 1.8v2.4M8 11.8v2.4M1.8 8h2.4M11.8 8h2.4M8 4.6a3.4 3.4 0 1 0 0 6.8 3.4 3.4 0 0 0 0-6.8zM8 7.6v.8",
+  alerts: "M4 11V7.500a4 4 0 0 1 8 0V11l1.500 1.500h-11zM6.500 14h3",
   ledger: "M3 2.5h10v11H3zM5.5 5.5h5M5.5 8h5M5.5 10.5h3",
   actions: "M8 1.8l5 2v3.6c0 3-2 5.4-5 6.8-3-1.4-5-3.8-5-6.8V3.800zM5.8 8l1.6 1.6 2.9-3.2",
   detections: "M2 8h2.2l1.6-4 2.6 8 1.8-5.2 1 1.2H14",
