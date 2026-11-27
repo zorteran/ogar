@@ -8,6 +8,32 @@ Testy: 277 jednostkowych/kontraktowych/architektury + 22 integracyjne; ruff i my
 Legenda weryfikacji: **LAB** = sprawdzone na labie z prawdziwym modelem i prawdziwymi usługami;
 **TEST** = tylko testy automatyczne (mock LLM / atrapa API).
 
+## Pętla detekcji na prawdziwej Kibanie — 2026-11-27
+
+- **Przegląd alertów zna silnik detekcji Kibany** (`hunt/alerts.py`): sygnatury z
+  `kibana.alert.rule.name` są listowane obok alertów sond i reguł z logów (wcześniej wybierane
+  było tylko pierwsze znalezione pole, więc alerty Kibany nigdy nie były widoczne); alert hosta
+  bez adresów jest opisywany hostem, kontem, procesem i technikami reguły, a nie przepływami.
+- **LAB (klon GOAD, Kibana 9.5.2, cała pętla na żywo):**
+  1. 188 wbudowanych reguł Elastica (Windows + Defend: poświadczenia, persystencja, rozpoznanie)
+     włączonych w przestrzeni analityków; 7 scenariuszy ataków powtórzonych przez bramkę OGAR-a
+     → 24 prawdziwe alerty (m.in. „LSASS Memory Dump Creation", „Windows Account or Group
+     Discovery", „Enumeration of Administrator Accounts").
+  2. Triage alertu o zrzucie LSASS (`mission from-alert`): werdykt „prawdziwy", z kontem
+     (`eddard.stark`), zdalną sesją SSH, `rundll32` + `comsvcs.dll` i plikiem zrzutu; luki
+     (brak adresu źródłowego sesji, brak zdarzeń Sysmon 10) nazwane w raporcie.
+  3. Inżynier detekcji z ustalenia: reguła ES|QL, Sigma zgodna, backtest 3 trafienia, wszystkie
+     na ustaleniu.
+  4. Publikacja: próba zapisu do przestrzeni analityków **odrzucona przez allowlistę**; zapis do
+     dedykowanej przestrzeni `ogar` przez żądanie i zatwierdzenie — reguła jest tam, wyłączona,
+     i nie ma jej w przestrzeni `default`. Klucz zapisu działa tylko w `space:ogar`.
+  5. Emulacja powiązana z regułą (Atomic T1003.001 na `castelblack`), `emulation verify`:
+     **DETECTED**, 1 trafienie. Przegląd detekcji: 100% kandydatów z instrukcją triage
+     i z wykrytą emulacją.
+- **Niesprawdzone:** informacja zwrotna analityka o alertach reguły OGAR-a (reguła jest
+  wyłączona, więc alertów nie generuje — to celowe), awans reguły do przestrzeni analityków
+  (czynność człowieka w Kibanie), triage alertów sieciowych w tym labie (brak sondy).
+
 ## Playbooki huntów w formacie skilli — 2026-11-27
 
 Decyzja: [ADR-021](adr/ADR-021-playbooki-huntow.md).
