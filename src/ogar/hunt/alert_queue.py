@@ -106,7 +106,8 @@ class Skipped(BaseModel):
     ref: str
     signature: str
     entity: str
-    #: ``severity`` (below alerts.min_severity), ``run_budget`` or ``day_budget``
+    #: ``kind`` (not in alerts.auto_kinds), ``severity`` (below alerts.min_severity),
+    #: ``run_budget`` or ``day_budget``
     reason: str
 
 
@@ -771,7 +772,11 @@ async def triage_next(
             eligible: list[GroupRecord] = []
             for rec in await list_groups(deps.sessions, operation, state="new"):
                 sev = rec.props.severity
-                if sev != UNKNOWN and MIN_SEVERITY_RANK.get(sev, 99) > floor:
+                if rec.props.kind not in cfg.auto_kinds:
+                    # e.g. rule names a Sysmon configuration tags events with: listed, but the
+                    # queue does not spend missions on them unless told to
+                    run.skipped.append(_skip(rec, "kind"))
+                elif sev != UNKNOWN and MIN_SEVERITY_RANK.get(sev, 99) > floor:
                     run.skipped.append(_skip(rec, "severity"))
                 else:
                     eligible.append(rec)

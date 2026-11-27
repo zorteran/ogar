@@ -443,6 +443,13 @@ class AlertsConfig(BaseModel):
     #: groups whose severity ranks below this are not triaged by the queue; a group without a
     #: severity (sensor alerts have none) is always eligible
     min_severity: Literal["low", "medium", "high", "critical"] = "low"
+    #: kinds of alert groups the queue triages by itself. ``log_rule`` (a rule name inside
+    #: ordinary logs, such as the tags of a Sysmon configuration) is listed but left to a human:
+    #: on a real domain those tags fire on everyday activity.
+    auto_kinds: list[Literal["detection_engine", "sensor", "log_rule"]] = [
+        "detection_engine",
+        "sensor",
+    ]
     #: missions the queue may start per call
     max_per_run: int = Field(default=3, ge=1)
     #: missions the queue may start in any rolling 24 hours (counted from groups' ``triaged_at``)
