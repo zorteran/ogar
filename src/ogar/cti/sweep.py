@@ -216,7 +216,20 @@ async def _sweep_arkime(
     arkime = ARKIME_FIELD.get(ioc_type)
     if net is None or arkime is None:
         return
-    instances: list[str | None] = [None] if src in net.sources_with_network(operation) else []
+    instances: list[str | None] = []
+    if src in net.sources_with_network(operation):
+        patterns = operation.scope.patterns_for(src, deps.query.primary_of(operation))
+        if any(":" not in p and not p.startswith("-") for p in patterns):
+            instances.append(None)
+        else:
+            # the source's own Arkime holds the packets of its local data; a scope made only of
+            # remote clusters does not include them
+            note = (
+                f"arkime{tag}: the source's own Arkime was not swept "
+                "(the operation scope has no local index pattern on this source)"
+            )
+            if note not in result.notes:
+                result.notes.append(note)
     instances += net.clusters_with_network(operation, src)
     expression_field, count_fields = arkime
     for cluster in instances:

@@ -103,6 +103,46 @@ Decyzje: [ADR-015](adr/ADR-015-zapytania-bez-esql-i-arkime-per-sonda.md).
 **Testy:** 31 (wybór drogi) + guard koperty + renderer + Arkime per sonda; parytet 49 przypadków
 na prawdziwym ES. ruff i mypy --strict czyste.
 
+## Detekcje, baseline, alerty, emulacja i sweep IOC per źródło — 2026-11-27
+
+Domknięcie ADR-013/015: to, co dotąd pytało tylko źródło główne i tylko w ES|QL.
+
+- `services/events.py` (`EventService`): wybór drogi ES|QL / koperta `_search` wyjęty z workera;
+  korzystają z niego sweep IOC, baseline DCO i przegląd alertów.
+- **Sweep IOC:** każde źródło z zakresu osobno; na sondach bez ES|QL kopertą; Arkime per instancja
+  (źródła i każdej sondy), trafienie nazywa instancję. Arkime źródła jest pomijane, gdy zakres
+  operacji nie ma lokalnych wzorców indeksów (poprawka po próbie na labie).
+- **Baseline DCO:** sekcje liczone per źródło, porównanie źródło do źródła; zapis operacji
+  jednoźródłowych bajt w bajt jak dotąd.
+- **Detekcje:** kandydat ma `source` (bez migracji); sonda zapytania, backtest, weryfikacja
+  emulacji i writer Kibany idą do tego źródła (`ogar detection create --source`). Dla celów, gdzie
+  ES|QL przez klastry jest zablokowany, inżynier dostaje polecenie pisania EQL, a reguła ES|QL jest
+  odrzucana przed sondą. Źródło bez Kibany: publikacja odmawia przy zgłoszeniu.
+- **LAB (klaster z licencją Basic, sondy `sonda02`, `sonda03`):** `ogar baseline compute` — 8
+  zapytań kopertą, 0 odrzuconych; `ogar cti sweep` — 18 zapytań kopertą, 0 odrzuconych, brak
+  trafień zgodnie z danymi (beacon jest tylko na `sonda01`, poza zakresem).
+- **Tylko TEST (40 testów):** detekcje na źródle innym niż główne, reguła EQL zamiast ES|QL,
+  writer Kibany per źródło, baseline wieloźródłowy, sweep kilku instancji Arkime.
+- Zostaje globalne: allowlista space'ów Kibany i klucz zapisu; raporty DCO i pokrycie liczą
+  kandydatów łącznie; kandydat z ustalenia znalezionego na innym źródle domyślnie trafia na główne.
+
+## Ocena ustaleń i propozycje faktów — UI i próby — 2026-11-27
+
+- UI: ocena ustalenia (etykieta, okno z werdyktem, uzasadnieniem i propozycjami faktów), stany
+  „proponowany"/„odrzucony" w Wiedzy z akceptacją i odrzuceniem, lista ocen, podmioty `process`
+  i `domain`, licznik propozycji w nawigacji. **LAB (przeglądarka):** ocena ustalenia z propozycją
+  faktu, odrzucenie propozycji z powodem. **Niesprawdzone:** akceptacja propozycji z UI, widok
+  roli viewer.
+- **Błąd znaleziony próbą na żywo:** blok `KNOWN ASSETS` był doklejany na końcu wyniku narzędzia
+  i przy długich wynikach obcinała go pętla agenta — fakt znikał dokładnie wtedy, gdy danych było
+  dużo. Teraz stoi zaraz po linii nagłówka. Dotyczyło wszystkich faktów od ADR-013.
+- **Eval z faktem** (`neg-host-schtasks-envwide` bez faktu i z faktem o `inventory.ps1`, po 2
+  przebiegi, Qwen 3.5 27B): 4/4 zaliczone. Fałszywy alarm z poprzedniej regresji **nie powtórzył
+  się także bez faktu**, więc ta próba nie pokazuje wpływu faktu; została wykonana przed poprawką
+  obcinania. Mechanizm ma testy jednostkowe.
+- Propozycje faktów z oceny nie podsuwają już ścieżek URL jako procesów. Znane: nazwy sond
+  bywają podsuwane jako hosty.
+
 ## Ocena ustaleń i propozycje faktów (backend) — 2026-11-27
 
 Decyzja: [ADR-016](adr/ADR-016-ocena-ustalen-i-propozycje-faktow.md). Tylko backend; UI później.
