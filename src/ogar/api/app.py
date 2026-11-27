@@ -59,7 +59,7 @@ from ogar.domain.models import Actor, Operation, Scope, TimeRange
 from ogar.export.docx import markdown_to_docx
 from ogar.graphs import store
 from ogar.graphs.kinds import GLOBAL_SCOPE, Graph, finding_match_key
-from ogar.hunt import recurring
+from ogar.hunt import alert_queue, recurring
 from ogar.hunt.lease import MissionBusyError
 from ogar.hunt.service import HuntError, short
 from ogar.knowledge.models import AssetKind, AssetView, FactDraft, FactView
@@ -479,7 +479,7 @@ async def environment(request: Request, operation_id: uuid.UUID) -> dict[str, An
     op = await _operation(deps, operation_id)
     async with deps.sessions() as session:
         nodes = await store.nodes(session, graph=Graph.ENV, scope=str(op.id))
-        shown = [n for n in nodes if n.kind != "ecs_field"]
+        shown = [n for n in nodes if n.kind not in ("ecs_field", "alert_group")]
         edges = await store.edges_of(session, [n.id for n in shown])
     return {
         "nodes": [_node(n) for n in shown],
@@ -1409,6 +1409,32 @@ async def start_job(
     except jobs.JobLimitError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     return job.public()
+
+
+@app.get("/api/operations/{operation_id}/alerts")
+async def list_alert_groups(
+    request: Request,
+    operation_id: uuid.UUID,
+    state: str | None = Query(default=None, max_length=16),
+    verdict: str | None = Query(default=None, max_length=16),
+    limit: int = Query(default=200, ge=1, le=1000),
+) -> list[dict[str, Any]]:
+    """Alert groups (one signature on one host) of the standing triage queue, newest
+    ``last_seen`` first, each with its mission's id and status when it has one."""
+    await _authorize(request)
+    deps = _deps(request)
+    op = await _operation(deps, operation_id)
+    state, verdict = state or None, verdict or None  # a blank filter means "any"
+    if state not in (None, "new", "triaging", "triaged", "failed"):
+        raise HTTPException(status_code=422, detail="state: new, triaging, triaged or failed")
+    if verdict not in (None, "true_positive", "false_positive", "needs_review"):
+        raise HTTPException(
+            status_code=422, detail="verdict: true_positive, false_positive or needs_review"
+        )
+    found = await alert_queue.list_groups(
+        deps.sessions, op, state=state, verdict=verdict, limit=limit
+    )
+    return await alert_queue.group_views(deps.sessions, found)
 
 
 @app.get("/api/operations/{operation_id}/jobs")

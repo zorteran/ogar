@@ -228,6 +228,17 @@ jest idempotentny i weryfikuje sumy kontrolne przed zapisem.
 
 `docker compose --profile scheduler up -d` albo cron/timer wołający `ogar schedule run-due`.
 
+### Stała kolejka triage alertów
+
+Dla operacji z oknem ruchomym (`scope.window_days`) i alertami w scope cron wywołuje synchronizację
+grup alertów i triage w ramach budżetów (`alerts:` w `config.yaml`: `max_per_run`, `max_per_day`,
+`min_severity`, `retriage_hours`, `enabled`). Bezpieczne przy nakładaniu się wywołań (lock per
+operacja); OGAR tylko czyta alerty, niczego w SIEM nie zmienia:
+
+```cron
+*/30 * * * *  cd /opt/ogar && uv run ogar alerts run-due
+```
+
 ## Logowanie: konta lokalne i LDAP / Active Directory (ADR-019)
 
 ```bash

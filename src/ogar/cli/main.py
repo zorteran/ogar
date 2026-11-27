@@ -95,7 +95,7 @@ from ogar.graphs.kinds import (
     SourceBaseline,
     finding_match_key,
 )
-from ogar.hunt import alerts, recurring
+from ogar.hunt import alert_queue, alerts, recurring
 from ogar.hunt.lease import MissionBusyError
 from ogar.hunt.service import HuntError, short
 from ogar.knowledge.importer import import_facts_csv
@@ -137,6 +137,7 @@ terrain_app = typer.Typer(no_args_is_help=True, help="Segments and key terrain")
 inventory_app = typer.Typer(no_args_is_help=True, help="Host inventory (endpoint coverage)")
 emulation_app = typer.Typer(no_args_is_help=True, help="Adversary emulation (lab allowlist only)")
 schedule_app = typer.Typer(no_args_is_help=True, help="Recurring hunts")
+alerts_app = typer.Typer(no_args_is_help=True, help="Standing alert-triage queue (read-only)")
 memory_app = typer.Typer(no_args_is_help=True, help="Hunt memory")
 user_app = typer.Typer(
     no_args_is_help=True,
@@ -162,6 +163,7 @@ app.add_typer(terrain_app, name="terrain")
 app.add_typer(inventory_app, name="inventory")
 app.add_typer(emulation_app, name="emulation")
 app.add_typer(schedule_app, name="schedule")
+app.add_typer(alerts_app, name="alerts")
 app.add_typer(memory_app, name="memory")
 app.add_typer(user_app, name="user")
 app.add_typer(asset_app, name="asset")
@@ -2158,6 +2160,161 @@ def schedule_run_due(config: ConfigOpt = None) -> None:
                         new.id, text="Recurring hunt found something new: " + diff.render(),
                         actor=recurring.SCHEDULER, source="schedule",
                     )  # fmt: skip
+
+    try:
+        _run(go)
+    except asyncio.CancelledError:
+        raise typer.Exit(code=143) from None
+
+
+def _echo_sync(result: alert_queue.SyncResult) -> None:
+    if result.busy:
+        typer.echo("busy: another run holds this operation's alert queue")
+        return
+    typer.echo(
+        f"{result.groups} group(s): {result.new} new, {result.updated} updated, "
+        f"{result.reopened} reopened ({result.queries} query/queries)"
+    )
+    for error in result.errors:
+        typer.secho(f"  query failed: {error}", fg=typer.colors.YELLOW)
+
+
+def _echo_queue(run: alert_queue.QueueRun) -> None:
+    if run.busy:
+        typer.echo("busy: another run holds this operation's alert queue; nothing triaged")
+        return
+    if run.sync is not None:
+        _echo_sync(run.sync)
+    for o in run.triaged:
+        detail = o.error if o.state == "failed" else f"{o.verdict}: {o.verdict_reason}"
+        typer.echo(f"  {o.ref}  {o.state:8} {o.signature} @ {o.entity}  mission {o.mission_id}")
+        typer.echo(f"      {detail}")
+    for sk in run.skipped:
+        typer.echo(f"  {sk.ref}  skipped ({sk.reason}): {sk.signature} @ {sk.entity}")
+    typer.echo(f"triaged {len(run.triaged)}; {run.day_used}/{run.day_max} in the last 24 h")
+
+
+@alerts_app.command("sync")
+def alerts_sync(operation: OperationOpt, config: ConfigOpt = None) -> None:
+    """Read the alerts of the operation window into alert groups (read-only)."""
+    settings = load_settings(config)
+
+    async def go() -> None:
+        async with runtime(settings) as deps:
+            async with deps.sessions() as session:
+                op = await operations.get_operation(session, operation)
+            try:
+                _echo_sync(await alert_queue.sync(deps, op, _actor()))
+            except alerts.AlertError as exc:
+                raise _fail(str(exc)) from exc
+
+    _run(go)
+
+
+@alerts_app.command("list")
+def alerts_list(
+    operation: OperationOpt,
+    state: Annotated[
+        str | None, typer.Option("--state", help="new | triaging | triaged | failed")
+    ] = None,
+    limit: Annotated[int, typer.Option("--limit")] = 100,
+    config: ConfigOpt = None,
+) -> None:
+    """Alert groups, newest first: severity, state, verdict, count, last seen, mission."""
+    settings = load_settings(config)
+
+    async def go() -> None:
+        async with _db(settings) as sessions:
+            async with sessions() as session:
+                op = await operations.get_operation(session, operation)
+            found = await alert_queue.list_groups(sessions, op, state=state, limit=limit)
+        for g in found:
+            p = g.props
+            last = (alert_queue.parse_ts(p.last_seen) or datetime.now(UTC)).strftime(
+                "%Y-%m-%d %H:%M"
+            )
+            typer.echo(
+                f"{g.ref}  {p.severity:8} {p.state:8} {(p.verdict or '-'):15} {p.count:>6}  "
+                f"{last}  {p.signature} @ {p.entity}  mission={(p.mission_id or '-')[:8]}"
+            )
+
+    _run(go)
+
+
+@alerts_app.command("triage")
+def alerts_triage(
+    operation: OperationOpt,
+    limit: Annotated[
+        int | None, typer.Option("--limit", min=1, help="At most N groups (never above the budget)")
+    ] = None,
+    config: ConfigOpt = None,
+) -> None:
+    """Sync, then triage the most urgent new groups within the budgets, one at a time."""
+    settings = load_settings(config)
+
+    async def go() -> None:
+        async with runtime(settings) as deps:
+            async with deps.sessions() as session:
+                op = await operations.get_operation(session, operation)
+            try:
+                _echo_queue(await alert_queue.triage_next(deps, op, _actor(), limit))
+            except alerts.AlertError as exc:
+                raise _fail(str(exc)) from exc
+
+    _run(go)
+
+
+@alerts_app.command("triage-one")
+def alerts_triage_one(
+    operation: OperationOpt,
+    group: Annotated[str, typer.Argument(help="Alert group id (8-hex prefix from `alerts list`)")],
+    config: ConfigOpt = None,
+) -> None:
+    """Triage one group now, as yourself (outside the queue's budgets)."""
+    settings = load_settings(config)
+
+    async def go() -> None:
+        async with runtime(settings) as deps:
+            async with deps.sessions() as session:
+                op = await operations.get_operation(session, operation)
+            try:
+                _echo_queue(await alert_queue.triage_one(deps, op, group, _actor()))
+            except alerts.AlertError as exc:
+                raise _fail(str(exc)) from exc
+
+    _run(go)
+
+
+@alerts_app.command("run-due")
+def alerts_run_due(config: ConfigOpt = None) -> None:
+    """Sync and triage the queue of every rolling-window operation that has alerts in scope
+    (call from cron / a systemd timer). Safe to overlap: one run per operation at a time."""
+    settings = load_settings(config)
+
+    async def go() -> None:
+        task = asyncio.current_task()
+        assert task is not None
+        asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, task.cancel)
+        if not settings.alerts.enabled:
+            typer.echo("alerts.enabled is false: nothing to do")
+            return
+        async with runtime(settings) as deps:
+            async with deps.sessions() as session:
+                ops = [
+                    o
+                    for o in await operations.list_operations(session)
+                    if o.scope.window_days is not None
+                ]
+            typer.echo(f"{len(ops)} rolling-window operation(s)")
+            for op in ops:
+                try:
+                    if not await alerts.alert_fields(deps.query, op):
+                        typer.echo(f"  {op.name}: no alert indices in scope, skipped")
+                        continue
+                    typer.echo(f"  {op.name}:")
+                    _echo_queue(await alert_queue.triage_next(deps, op, alert_queue.ALERT_TRIAGE))
+                except (alerts.AlertError, SourceError, BackendError) as exc:
+                    typer.secho(f"  {op.name}: {exc}", fg=typer.colors.YELLOW)
 
     try:
         _run(go)

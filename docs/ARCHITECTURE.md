@@ -71,6 +71,44 @@ przez guarda), a każdy start i koniec zadania zostawia wiersz w `audit_log` (`j
 | `POST /api/operations/{id}/detections/{kandydat}/publish` | analyst | jak `ogar detection publish`: tylko tworzy wnioski w bramce zatwierdzeń, niczego nie wykonuje |
 | `GET /api/operations/{id}/findings?review=none\|confirmed\|false_positive\|benign\|any&limit=` | viewer | ustalenia ze wszystkich misji operacji z ostatnią oceną analityka lub `null` |
 
+### Stała kolejka triage alertów (`ogar.hunt.alert_queue`)
+
+Triage jednej sygnatury ręcznie (`ogar mission from-alert`) działa dalej; kolejka robi to samo
+jako stały proces. **Grupa alertów** (węzeł `alert_group` w grafie `env`, scope = id operacji)
+to jedna sygnatura na jednym hoście (alerty sieciowe bez `host.name`: adres źródłowy, inaczej
+`-`); klucz dedup liczy kod z (rodzaj pola sygnatury, sygnatura, encja). Rodzaj: `detection_engine`
+(`kibana.alert.rule.name`), `sensor` (`suricata.eve.alert.signature`), `log_rule` (`rule.name`
+bez dwóch poprzednich). Poziom ważności i techniki bierze się z `kibana.alert.severity` oraz
+`kibana.alert.rule.threat.technique.id` (techniki sprawdzane w lokalnym ATT&CK, nieznane
+odpadają).
+
+- **`sync`**: jedno zapytanie grupujące (ES|QL `STATS ... BY`) na każde pole sygnatury w scope
+  (najwyżej trzy), wyłącznie przez `QueryService.run`; upsert grup, wiersz audytu `alerts.sync`.
+- **Stany:** `new` → `triaging` → `triaged` (z werdyktem `true_positive` / `false_positive` /
+  `needs_review`) albo `failed`. Grupa oznaczana jest `triaging` (z id misji) *przed* pracą;
+  awaria daje `failed`, nigdy wiszące `triaging` (po twardym zabiciu procesu następny przebieg
+  oznacza taką grupę jako `failed`). Werdykt liczy kod z hipotez misji: jakakolwiek `supported`
+  to `true_positive`; wszystkie zamknięte i wszystkie `refuted` to `false_positive`; reszta
+  (inconclusive, mieszane, wymuszone zamknięcie, błąd) to `needs_review`.
+- **Ponowne otwarcie:** grupa `triaged` wraca do `new` tylko gdy jej `last_seen` jest nowszy niż
+  przy triage **i** minęło `alerts.retriage_hours` (domyślnie 24); `failed` jest ponawiana po
+  tym czasie. Hałaśliwa reguła nie spali budżetu.
+- **Budżety** (`alerts:` w `config.yaml`): `max_per_run` (3) i `max_per_day` (20, liczone z
+  `triaged_at` z ostatnich 24 h); kolejność: ważność (critical…low, `unknown` na końcu), potem
+  najnowszy `last_seen`, potem liczba alertów; poniżej `min_severity` (low) grupa jest
+  pomijana, ale `unknown` (alerty sond nie mają ważności) zawsze się kwalifikuje. Misje idą
+  ściśle po jednej; kolejkę danej operacji trzyma advisory lock (`hunt/lease.py`,
+  `queue_lease`), więc dwa równoległe przebiegi (cron, API) nie robią triage tej samej kolejki
+  — drugi zwraca `busy`.
+- **Aktor:** misje z kolejki mają aktora systemowego `alert-triage`, a ręczne `triage-one` —
+  człowieka. Każdy start i koniec triage ma wiersz audytu (`alerts.triage.start` / `.finish`).
+- **OGAR nigdy nie zmienia alertów w SIEM** (nie zamyka ich ani nie zmienia statusu w Kibanie):
+  grupa, stan i werdykt to wyłącznie ewidencja OGAR; SIEM jest czytany tak jak zawsze.
+
+Wejścia: CLI `ogar alerts sync|list|triage|triage-one|run-due`; API `GET
+/api/operations/{id}/alerts?state=&verdict=&limit=` (viewer) oraz zadania `alert_sync` i
+`alert_triage` (analyst; `{"limit": N, "group": "<id>"}`).
+
 ## 3. Potok guarda
 
 Kolejność jest stała. Każda próba — przyjęta czy nie — zostawia jeden wiersz w `query_ledger` i
