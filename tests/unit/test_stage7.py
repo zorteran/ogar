@@ -498,3 +498,39 @@ async def test_diff_falls_back_to_normalised_title_without_techniques_or_entitie
     assert not diff.new_findings and not diff.gone_findings
     diff = await _diff([a], [other])
     assert diff.new_findings == ["Something else"] and diff.gone_findings == ["Odd  Thing "]
+
+
+def test_windows_ssh_runner_sends_the_test_as_one_encoded_argument() -> None:
+    import base64
+
+    from ogar.config import EmulationConfig, EmulationHost, Settings
+    from ogar.emulation.service import _argv
+
+    host = EmulationHost(name="dc", runner="ssh", target="lab\\admin@10.0.0.1", platform="windows")
+    settings = Settings(
+        emulation=EmulationConfig(hosts=[host], ssh_options=["-o", "BatchMode=yes"])
+    )
+    ps = "Get-ADUser -Filter \"name -like 'a*'\" | % { $_.Name }"
+    argv = _argv(settings, host, "powershell", ps)
+    assert argv[:4] == ["ssh", "-o", "BatchMode=yes", "lab\\admin@10.0.0.1"]
+    remote = argv[4]
+    assert remote.startswith("powershell -NoProfile -NonInteractive -EncodedCommand ")
+    assert base64.b64decode(remote.rsplit(" ", 1)[1]).decode("utf-16-le") == ps  # untouched
+    assert "'" not in remote and '"' not in remote  # nothing left for cmd.exe to reinterpret
+    cmd = _argv(settings, host, "command_prompt", 'net group "Domain Admins" /domain\nwhoami /all')
+    script = base64.b64decode(cmd[4].rsplit(" ", 1)[1]).decode("utf-16-le")
+    assert 'net group "Domain Admins" /domain\nwhoami /all' in script and "cmd.exe /c $f" in script
+
+
+def test_elevated_tests_need_an_explicit_lab_switch() -> None:
+    from ogar.config import EmulationConfig, Settings
+    from ogar.emulation.atomics import AtomicTest
+    from ogar.emulation.service import EmulationError, _check_elevation
+
+    test = AtomicTest(
+        technique_id="T1003.001", name="x", guid="g", platforms=["windows"], executor="powershell",
+        command="x", elevation_required=True,
+    )  # fmt: skip
+    with pytest.raises(EmulationError, match="allow_elevation"):
+        _check_elevation(Settings(), test)
+    _check_elevation(Settings(emulation=EmulationConfig(allow_elevation=True)), test)

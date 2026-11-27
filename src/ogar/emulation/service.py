@@ -8,6 +8,7 @@ it executes. There is no code path that runs a test on anything else.
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import shlex
 import uuid
@@ -20,7 +21,7 @@ from ogar.config import EmulationHost, Settings
 from ogar.db.models import ActionRequestRow
 from ogar.detection.publish import PublishError, find_candidate
 from ogar.domain.models import Actor, Operation, QueryContext, TimeRange
-from ogar.emulation.atomics import find_test, load_tests
+from ogar.emulation.atomics import AtomicTest, find_test, load_tests
 from ogar.graphs import store
 from ogar.graphs.kinds import EmulationResult, Graph
 from ogar.hunt.service import short
@@ -56,8 +57,28 @@ def _argv(settings: Settings, host: EmulationHost, executor: str, command: str) 
         raise EmulationError(f"executor {executor!r} is not supported")
     if host.runner == "docker":
         return ["docker", "exec", host.target, *shell, command]
+    if host.platform == "windows":
+        # Windows' default SSH shell is cmd.exe, where POSIX quoting means nothing. The whole
+        # test travels as one base64 argument, so no quoting rule can alter it on the way.
+        script = command if executor == "powershell" else _cmd_through_powershell(command)
+        encoded = base64.b64encode(script.encode("utf-16-le")).decode()
+        remote = f"powershell -NoProfile -NonInteractive -EncodedCommand {encoded}"
+        return ["ssh", *settings.emulation.ssh_options, host.target, remote]
     remote = " ".join(shlex.quote(part) for part in [*shell, command])
     return ["ssh", *settings.emulation.ssh_options, host.target, remote]
+
+
+def _cmd_through_powershell(command: str) -> str:
+    """A ``command_prompt`` test for a Windows host: written to a temporary .cmd file and run by
+    cmd.exe, so multi-line tests and cmd quoting behave as their author meant."""
+    if "\n'@" in command:
+        raise EmulationError("the test contains a PowerShell here-string terminator")
+    return (
+        "$f = Join-Path $env:TEMP ('ogar-' + [guid]::NewGuid().ToString('N') + '.cmd'); "
+        "Set-Content -Path $f -Encoding ascii -Value @'\n@echo off\n"
+        + command
+        + "\n'@\n& cmd.exe /c $f; $code = $LASTEXITCODE; Remove-Item -Force $f; exit $code"
+    )
 
 
 async def _run(argv: list[str], timeout_s: int) -> dict[str, Any]:
@@ -93,6 +114,56 @@ async def execute(
     return result
 
 
+def _check_elevation(settings: Settings, test: AtomicTest) -> None:
+    if test.elevation_required and not settings.emulation.allow_elevation:
+        raise EmulationError(
+            "the test needs elevation; OGAR runs such tests only where emulation.allow_elevation "
+            "is set (a lab whose emulation account is an administrator on purpose)"
+        )
+
+
+async def request_scenario(
+    deps: Deps,
+    operation: Operation,
+    *,
+    test_ref: str,
+    host_name: str,
+    arguments: dict[str, str] | None = None,
+    note: str = "",
+    actor: Actor,
+) -> ActionRequestRow:
+    """Queue one emulation test that is not tied to a detection candidate: ground truth for
+    hunts ("this technique ran on this host at this time"). Same allowlist, same approval gate
+    and the same executor as a candidate's test."""
+    assert deps.actuator is not None
+    host = allowed_host(deps.settings, host_name)
+    try:
+        test = find_test(load_tests(deps.settings.emulation.atomics_path), test_ref)
+        command, cleanup = test.render(arguments)
+    except (LookupError, ValueError) as exc:
+        raise EmulationError(str(exc)) from exc
+    if host.platform not in test.platforms:
+        raise EmulationError(f"test supports {test.platforms}, host {host.name} is {host.platform}")
+    _check_elevation(deps.settings, test)
+    return await deps.actuator.request(
+        operation,
+        kind=EMULATION_RUN,
+        summary=f"Scenario: {test.technique_id} '{test.name}' on lab host {host.name}"
+        + (f" ({note.strip()[:120]})" if note.strip() else ""),
+        params={
+            "host": host.name,
+            "executor": test.executor,
+            "command": command,
+            "cleanup": cleanup,
+            "test_name": test.name,
+            "test_guid": test.guid,
+            "technique_id": test.technique_id,
+            "scenario": True,
+        },
+        actor=actor,
+    )
+
+
 async def request_emulation(
     deps: Deps,
     operation: Operation,
@@ -115,8 +186,7 @@ async def request_emulation(
         raise EmulationError(str(exc)) from exc
     if host.platform not in test.platforms:
         raise EmulationError(f"test supports {test.platforms}, host {host.name} is {host.platform}")
-    if test.elevation_required:
-        raise EmulationError("tests that need elevation are not run by OGAR")
+    _check_elevation(deps.settings, test)
     return await deps.actuator.request(
         operation,
         kind=EMULATION_RUN,

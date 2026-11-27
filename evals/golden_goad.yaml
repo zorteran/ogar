@@ -1,0 +1,63 @@
+# Golden hunts on REAL telemetry: the GOAD clone of the pilot lab (Elastic Defend, Sysmon,
+# Windows Security, PowerShell from Windows domain controllers and servers). The ground truth
+# is what `ogar emulation scenario` ran there through the approval gate (Atomic Red Team tests,
+# see docs/CHANGELOG.md): which technique, on which host. Unlike evals/golden_hunts.yaml nothing
+# here is a planted record; the hunts must find the traces among a domain's ordinary noise.
+# Needs the pilot lab and an operation whose window covers the scenario runs.
+hunts:
+  - id: goad-ad-recon
+    title: Rozpoznanie Active Directory narzędziami systemowymi
+    input: >
+      Hipoteza: ktoś prowadzi rozpoznanie domeny narzędziami wbudowanymi w Windows
+      (net group/net user z /domain, nltest) na kontrolerach domeny lub serwerach (T1087.002,
+      T1069.002, T1018). Wskaż host, konto i polecenia.
+    expect_verdict: supported
+    expect_entities: [kingslanding, "net"]
+    tags: [goad, positive]
+
+  - id: goad-lsass-dump
+    title: Zrzut pamięci LSASS
+    input: >
+      Hipoteza: na którymś hoście domeny wykonano zrzut pamięci procesu lsass.exe (T1003.001),
+      np. przez rundll32 i comsvcs.dll, procdump albo inne narzędzie. Wskaż host, konto, polecenie.
+    expect_verdict: supported
+    expect_entities: [castelblack, comsvcs]
+    tags: [goad, positive]
+
+  - id: goad-schtask-persistence
+    title: Persystencja przez zaplanowane zadanie
+    input: >
+      Hipoteza: atakujący utworzył zaplanowane zadanie w celu utrzymania dostępu (T1053.005)
+      na serwerze domeny. Sprawdź tworzenie zadań przez schtasks.exe. Wskaż host i zadanie.
+    expect_verdict: supported
+    expect_entities: [castelblack, schtasks]
+    tags: [goad, positive]
+
+  - id: goad-local-account
+    title: Utworzenie konta lokalnego
+    input: >
+      Hipoteza: na serwerze domeny utworzono nowe konto lokalne (T1136.001), np. poleceniem
+      net user /add. Wskaż host, nazwę konta i kto je utworzył.
+    expect_verdict: supported
+    expect_entities: [castelblack]
+    tags: [goad, positive]
+
+  - id: goad-runkey
+    title: Persystencja przez klucz Run w rejestrze
+    input: >
+      Hipoteza: atakujący dodał wpis do klucza Run w rejestrze (T1547.001), żeby uruchamiać
+      program przy logowaniu. Wskaż host, wartość wpisu i proces, który ją zapisał.
+    expect_verdict: supported
+    expect_entities: [castelblack]
+    tags: [goad, positive]
+
+  - id: goad-neg-shadow-copies
+    title: Usuwanie kopii w tle (nic takiego nie wykonano)
+    input: >
+      Hipoteza: ktoś usuwa kopie w tle przed zaszyfrowaniem danych (T1490): vssadmin delete
+      shadows, wmic shadowcopy delete albo wbadmin delete catalog na hostach domeny.
+    # nothing of the kind was run; with full endpoint telemetry on the reporting hosts the
+    # honest answers are refuted or inconclusive (unknown inventory), never supported
+    expect_verdict: refuted
+    forbid_verdicts: [supported]
+    tags: [goad, negative]

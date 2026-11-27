@@ -63,7 +63,7 @@ from ogar.detection.publish import (
 from ogar.discovery.job import run_discovery_sources
 from ogar.domain.models import Actor, Operation, QueryContext, Scope, TimeRange
 from ogar.emulation.atomics import load_tests
-from ogar.emulation.service import EmulationError, request_emulation
+from ogar.emulation.service import EmulationError, request_emulation, request_scenario
 from ogar.emulation.service import verify as verify_emulation
 from ogar.evals.golden import (
     aggregate,
@@ -1800,6 +1800,37 @@ def emulation_request(
                 row = await request_emulation(
                     deps, op, uuid.UUID(mission), candidate, test_ref=test, host_name=host,
                     arguments=arguments, actor=_actor(),
+                )  # fmt: skip
+            except (EmulationError, ActionError) as exc:
+                raise _fail(str(exc)) from exc
+            typer.echo(f"requested {row.id} (pending approval): {row.summary}")
+            typer.echo(f"  command: {row.params['command']}")
+
+    _run(go)
+
+
+@emulation_app.command("scenario")
+def emulation_scenario(
+    operation: OperationOpt,
+    test: Annotated[str, typer.Option("--test", help="Test guid prefix or technique id")],
+    host: Annotated[str, typer.Option("--host", help="Host name from emulation.hosts")],
+    arg: Annotated[list[str] | None, typer.Option("--arg", help="name=value test argument")] = None,
+    note: Annotated[str, typer.Option("--note", help="Why this run (shown in the request)")] = "",
+    config: ConfigOpt = None,
+) -> None:
+    """Request an emulation test that is not tied to a detection: ground truth for hunts.
+    Lab allowlist and approval gate as for `emulation request`."""
+    settings = load_settings(config)
+    arguments = dict(a.split("=", 1) for a in arg or [] if "=" in a)
+
+    async def go() -> None:
+        async with runtime(settings) as deps:
+            async with deps.sessions() as session:
+                op = await operations.get_operation(session, operation)
+            try:
+                row = await request_scenario(
+                    deps, op, test_ref=test, host_name=host, arguments=arguments, note=note,
+                    actor=_actor(),
                 )  # fmt: skip
             except (EmulationError, ActionError) as exc:
                 raise _fail(str(exc)) from exc

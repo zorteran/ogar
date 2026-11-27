@@ -209,6 +209,9 @@ class EmulationConfig(BaseModel):
     #: Atomic Red Team "atomics" directory from the offline bundle (optional)
     atomics_path: Path | None = None
     command_timeout_s: int = 120
+    #: run Atomic tests marked `elevation_required` (off: such tests are refused). Only for a
+    #: lab where the emulation account is an administrator on purpose.
+    allow_elevation: bool = False
     #: local command run after a test so telemetry reaches the SIEM (lab: replay captured PCAP)
     post_command: list[str] = Field(default_factory=list)
     ssh_options: list[str] = Field(
