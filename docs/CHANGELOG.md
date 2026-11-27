@@ -8,6 +8,30 @@ Testy: 277 jednostkowych/kontraktowych/architektury + 22 integracyjne; ruff i my
 Legenda weryfikacji: **LAB** = sprawdzone na labie z prawdziwym modelem i prawdziwymi usługami;
 **TEST** = tylko testy automatyczne (mock LLM / atrapa API).
 
+## Kolejka alertów z automatycznym triage'em — 2026-11-27
+
+Decyzja: [ADR-022](adr/ADR-022-kolejka-alertow.md).
+
+- `hunt/alert_queue.py`: grupy alertów (sygnatura + host), stany `new → triaging → triaged |
+  failed`, synchronizacja jednym zapytaniem grupującym na pole sygnatury, triage grupy jako
+  misja ograniczona do jej hosta, werdykt grupy liczony przez kod z werdyktów hipotez, kolejka
+  z budżetem na przebieg i na dobę, karencja ponownej oceny, blokada na operację. Grupy z nazw
+  reguł w zwykłych logach (`log_rule`, np. tagi konfiguracji Sysmona) są listowane, ale kolejka
+  sama ich nie ocenia (`alerts.auto_kinds`). OGAR niczego nie zmienia w SIEM-ie.
+- CLI `ogar alerts sync | list | triage | triage-one | run-due` (cron); API
+  `GET …/alerts`, zadania `alert_sync` i `alert_triage`; ekran „Alerty" w UI.
+- **LAB (klon GOAD, prawdziwe alerty Kibany):** synchronizacja dała 92 grupy (14 z reguł
+  silnika detekcji, 78 z tagów Sysmona). Przebieg kolejki z limitem 3: ocenione w kolejności
+  ważności „LSASS Memory Dump Creation" i „Potential Credential Access via Windows Utilities"
+  na `castelblack` oraz „Windows Account or Group Discovery" na `winterfell` — wszystkie
+  `true_positive`, z kontem, linią poleceń i odwołaniami do obserwacji; pozostałe grupy
+  pominięte z powodem (budżet przebiegu, rodzaj), licznik dobowy 3/20. Trzecia grupa to nie mój
+  scenariusz, tylko powtarzalne `qwinsta` uruchamiane przez skrypt wbudowany w GOAD.
+  **TEST:** karencja i ponowne otwarcie grupy, budżet dobowy, blokada przy dwóch przebiegach
+  naraz (na Postgresie tylko w testach jednostkowych z atrapą), `run-due` z crona.
+- **Znane:** kolejka czyta tylko źródło główne operacji; przy ponad 10 tys. wierszy grupowania
+  liczniki są częściowe i nie ma o tym znacznika.
+
 ## Pętla detekcji na prawdziwej Kibanie — 2026-11-27
 
 - **Przegląd alertów zna silnik detekcji Kibany** (`hunt/alerts.py`): sygnatury z
