@@ -21,6 +21,8 @@ siem:
     verify_tls: true
     # ca_path: /etc/ogar/ca.pem
     timestamp_field: "@timestamp"
+    # auto | esql | search - how structured tools query remote clusters (ADR-015)
+    remote_query: auto
 
 classification:
   levels: [JAWNE, ZASTRZEZONE]
@@ -80,6 +82,17 @@ network:                        # Arkime through the viewer API; omit to run wit
     url: https://arkime.example.internal:8005
     auth: digest                # digest | basic | header | none
     username: ogar-ro           # password: OGAR_NETWORK__ARKIME__PASSWORD
+  # One more Arkime per remote cluster (sensor) of this source, keyed by the cluster alias
+  # (ADR-015). `arkime` above holds the PCAP of the source's own data; a flow seen on a sensor
+  # is looked up in that sensor's Arkime - a cluster without an entry here is reported as "no
+  # Arkime", never answered by another instance. The source needs no `backend` for this.
+  # sensors:
+  #   sonda01:
+  #     url: https://arkime-sonda01.example.internal:8005
+  #     username: ogar-ro       # password: OGAR_NETWORK__SENSORS__SONDA01__PASSWORD
+  #   sonda02: {url: "https://arkime-sonda02.example.internal:8005", username: ogar-ro}
+  # (env names are lower-cased: use lower-case aliases; for a source from `sources:` the
+  # variable is OGAR_SOURCES__<NAME>__NETWORK__SENSORS__<ALIAS>__PASSWORD)
 
 detection:
   repo_path: var/detections-repo

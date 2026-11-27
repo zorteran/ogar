@@ -787,8 +787,20 @@ async def test_environments_endpoint_never_exposes_connection_details(
     prod = body[0]
     assert prod["primary"] == "central"
     assert prod["sources"] == [
-        {"name": "central", "kind": "memory", "primary": True, "network": False},
-        {"name": "sonda", "kind": "memory", "primary": False, "network": False},
+        {
+            "name": "central",
+            "kind": "memory",
+            "primary": True,
+            "network": False,
+            "network_clusters": [],
+        },
+        {
+            "name": "sonda",
+            "kind": "memory",
+            "primary": False,
+            "network": False,
+            "network_clusters": [],
+        },
     ]
     assert "url" not in response.text and "key" not in response.text.lower()
     ops = listing.json()

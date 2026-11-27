@@ -319,6 +319,7 @@
   "env.unknown": "unknown",
   "env.unknown_title": "Not described: “unknown” never counts as “sees”",
   "environment.arkime": "Arkime",
+  "environment.arkime_sensor_title": "Arkime of this sensor (remote cluster); the community-id pivot asks the Arkime of the cluster the flow came from",
   "environment.cid_title": "Share of documents with a Community ID: network-to-endpoint correlation works only where it is present",
   "environment.community_id": "Community ID",
   "environment.coverage_note": "Coverage is the inventoried hosts that report to a dataset. A host with no telemetry is a gap: “nothing found” says nothing about it.",

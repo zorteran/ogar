@@ -106,6 +106,8 @@ class RemoteCluster(Props):
     #: backend refused definitively (e.g. licence); anything unproven stays "unknown"
     esql: Literal["ok", "blocked", "unknown"] = "unknown"
     esql_reason: str | None = None
+    #: does the structured search path (ADR-015) work across this cluster? Probed the same way.
+    search: Literal["ok", "unknown"] = "unknown"
 
     def dedup_key(self) -> str:
         return source_key(self.source, self.alias.lower())

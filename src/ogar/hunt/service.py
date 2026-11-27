@@ -55,6 +55,10 @@ GapKind = Literal[
 ]
 _NAME_LIST_CAP = 20
 _OVERVIEW_MISSING_CAP = 10
+#: caps that keep the environment overview short with dozens of sensors (ADR-015)
+_OVERVIEW_CLUSTER_CAP = 40
+_OVERVIEW_PER_CLUSTER_CAP = 5
+_OVERVIEW_SENSOR_CAP = 8
 
 
 @dataclass(frozen=True)
@@ -131,6 +135,8 @@ class EnvOverview:
     #: configured sources of a multi-source operation: name, kind, primary (empty = one source,
     #: nothing about sources is rendered)
     source_infos: list[dict[str, Any]] = field(default_factory=list)
+    #: which clusters have PCAP (one Arkime per sensor, ADR-015); None = not rendered
+    pcap_line: str | None = None
 
     @property
     def _multi_source(self) -> bool:
@@ -155,34 +161,83 @@ class EnvOverview:
         return self._primary()  # discovered before multi-source support
 
     def _clusters_line(self) -> str | None:
+        """Remote clusters, written for dozens of them: every alias once (workers need the names
+        to narrow a query), states only where they differ from "connected and queryable"."""
         if not self.clusters:
             return None
-        parts = [
-            (f"{c['source']}/" if c.get("source") else "")
-            + f"{c['alias']} "
-            + (
-                ("connected, ES|QL BLOCKED: licence" if c.get("esql") == "blocked" else "connected")
-                if c.get("connected", True)
-                else "DISCONNECTED"
+
+        def name(c: dict[str, Any]) -> str:
+            return (f"{c['source']}/" if c.get("source") else "") + str(c["alias"])
+
+        ordered = sorted(self.clusters, key=name)
+        names = [name(c) for c in ordered]
+        shown = ", ".join(names[:_OVERVIEW_CLUSTER_CAP])
+        if len(names) > _OVERVIEW_CLUSTER_CAP:
+            shown += f", ... (+{len(names) - _OVERVIEW_CLUSTER_CAP} more)"
+        lines = [f"CLUSTERS: (local) and {len(names)} remote: {shown}"]
+        down = [name(c) for c in ordered if not c.get("connected", True)]
+        if down:
+            lines.append(
+                f"DISCONNECTED: {', '.join(down)} - expect gaps: no data comes from a "
+                "DISCONNECTED cluster"
             )
-            for c in sorted(self.clusters, key=lambda c: str(c["alias"]))
-        ]
-        down = any(not c.get("connected", True) for c in self.clusters)
-        tail = " - expect gaps: no data comes from a DISCONNECTED cluster" if down else ""
-        line = "CLUSTERS: (local), " + ", ".join(parts) + tail
-        blocked = [str(c["alias"]) for c in self.clusters if c.get("esql") == "blocked"]
-        if blocked:
-            line += (
-                f"\nES|QL queries naming {', '.join(blocked)} will be rejected (licence): data "
-                "living only there cannot be queried by the ES|QL tools - record a gap instead "
-                "of retrying."
+        blocked = [c for c in ordered if c.get("esql") == "blocked" and c.get("connected", True)]
+        usable = [name(c) for c in blocked if c.get("search") == "ok"]
+        dead = [name(c) for c in blocked if c.get("search") != "ok"]
+        if usable:
+            lines.append(
+                f"ES|QL BLOCKED (licence) on {', '.join(usable)}: find_events and the analytic "
+                "tools still work there (they switch to plain search by themselves); only "
+                "esql_query is rejected - do not retry it on these clusters."
             )
-        return line
+        if dead:
+            lines.append(
+                f"ES|QL BLOCKED (licence) on {', '.join(dead)} and no other query path is "
+                "confirmed: data living only there cannot be queried - record a gap instead of "
+                "retrying."
+            )
+        return "\n".join(lines)
 
     @staticmethod
     def _per_cluster(source: dict[str, Any]) -> str:
         counts = source.get("clusters") or {}
-        return ", ".join(f"{alias}={n}" for alias, n in sorted(counts.items()))
+        top = sorted(counts.items(), key=lambda kv: (-int(kv[1]), kv[0]))
+        text = ", ".join(f"{alias}={n}" for alias, n in top[:_OVERVIEW_PER_CLUSTER_CAP])
+        if len(top) > _OVERVIEW_PER_CLUSTER_CAP:
+            text += f", +{len(top) - _OVERVIEW_PER_CLUSTER_CAP} more clusters"
+        return text
+
+    def _sensor_lines(self, multi: bool, msrc: bool) -> list[str]:
+        """One line per sensor, or - past a handful - one line per distinct description, so
+        thirty identically described sensors do not cost thirty lines of context."""
+
+        def where(s: dict[str, Any]) -> str:
+            return (f"{s.get('source')}/" if msrc and s.get("source") else "") + str(
+                s.get("cluster") or "(local)"
+            )
+
+        if len(self.sensors) <= _OVERVIEW_SENSOR_CAP:
+            return [
+                f"- {s['name']} | {s['sensor_kind']} | {s['direction']} | {s['tls_visibility']} | "
+                f"{s['segment'] or '?'}"
+                + (f" | {s.get('cluster') or '(local)'}" if multi else "")
+                + (f" | {s.get('source') or self._primary()}" if msrc else "")
+                for s in self.sensors
+            ]
+        groups: dict[tuple[str, str, str, str], list[dict[str, Any]]] = {}
+        for s in self.sensors:
+            key = (s["sensor_kind"], s["direction"], s["tls_visibility"], s["segment"] or "?")
+            groups.setdefault(key, []).append(s)
+        lines = []
+        for (kind, direction, tls, segment), members in sorted(groups.items()):
+            names = sorted(f"{m['name']}@{where(m)}" if multi else str(m["name"]) for m in members)
+            shown = ", ".join(names[:_OVERVIEW_SENSOR_CAP])
+            if len(names) > _OVERVIEW_SENSOR_CAP:
+                shown += f", ... (+{len(names) - _OVERVIEW_SENSOR_CAP} more)"
+            lines.append(
+                f"- {len(members)} sensors | {kind} | {direction} | {tls} | {segment} : {shown}"
+            )
+        return lines
 
     def _coverage_lines(self) -> list[str]:
         lines = []
@@ -215,6 +270,8 @@ class EnvOverview:
         clusters_line = self._clusters_line()
         if clusters_line:
             lines.append(clusters_line)
+        if self.pcap_line:
+            lines.append(self.pcap_line)
         multi = bool(self.clusters) or any(
             # "<source>/(local)" is another source's own cluster, not a remote one
             len([k for k in (s.get("clusters") or {}) if not k.endswith("/(local)")]) > 1
@@ -240,13 +297,7 @@ class EnvOverview:
             + (" | source" if msrc else "")
             + "):"
         )
-        lines += [
-            f"- {s['name']} | {s['sensor_kind']} | {s['direction']} | {s['tls_visibility']} | "
-            f"{s['segment'] or '?'}"
-            + (f" | {s.get('cluster') or '(local)'}" if multi else "")
-            + (f" | {s.get('source') or self._primary()}" if msrc else "")
-            for s in self.sensors
-        ] or ["- (none)"]
+        lines += self._sensor_lines(multi, msrc) or ["- (none)"]
         lines += self._coverage_lines()
         return "\n".join(lines)
 
@@ -379,6 +430,20 @@ class HuntService:
             )
         return sorted(
             str(n.props.get("alias", n.dedup_key)) for n in nodes if n.props.get("source") == source
+        )
+
+    async def esql_blocked_aliases(
+        self, operation: Operation, source: str | None = None
+    ) -> list[str]:
+        """Aliases of the remote clusters of one source where discovery saw ES|QL refused."""
+        async with self._sessions() as session:
+            nodes = await store.nodes(
+                session, graph=Graph.ENV, scope=str(operation.id), kind="remote_cluster"
+            )
+        return sorted(
+            str(n.props.get("alias", n.dedup_key))
+            for n in nodes
+            if n.props.get("source") == source and n.props.get("esql") == "blocked"
         )
 
     async def dataset_sources(self, operation: Operation, dataset: str) -> list[str] | None:
@@ -587,8 +652,8 @@ class HuntService:
         if blocked_only:
             problems.append(
                 VisibilityProblem(
-                    f"cluster(s) {', '.join(blocked_only)} cannot be queried with ES|QL under "
-                    "the current licence, and its data sources live only there",
+                    f"cluster(s) {', '.join(blocked_only)} cannot be queried (ES|QL refused by "
+                    "the licence, search path not confirmed), and its data sources live only there",
                     "sensor_visibility",
                     subject=", ".join(blocked_only),
                 )
@@ -616,15 +681,16 @@ class HuntService:
     async def _esql_blocked_only(
         session: AsyncSession, op_scope: str, sources: Iterable[GraphNodeRow]
     ) -> list[str]:
-        """Aliases of ES|QL-blocked remotes holding data sources that exist on no queryable
-        cluster (local or an ``ok``/``unknown`` remote). Empty when nothing is blocked."""
+        """Aliases of remotes with no working query path (ES|QL refused and the search path of
+        ADR-015 not confirmed) holding data sources that exist on no queryable cluster (local
+        or any other remote). Empty when nothing is blocked."""
         blocked = {
             (f"{n.props['source']}/" if n.props.get("source") else "")
             + str(n.props.get("alias", "")).lower(): str(n.props.get("alias", ""))
             for n in await store.nodes(
                 session, graph=Graph.ENV, scope=op_scope, kind="remote_cluster"
             )
-            if n.props.get("esql") == "blocked"
+            if n.props.get("esql") == "blocked" and n.props.get("search") != "ok"
         }
         if not blocked:
             return []

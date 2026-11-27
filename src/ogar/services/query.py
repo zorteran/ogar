@@ -37,7 +37,7 @@ from ogar.db.session import SessionFactory
 from ogar.domain.models import Operation, QueryContext, TimeRange
 from ogar.evidence import store as evidence
 from ogar.evidence.summary import ResultSummary, summarize
-from ogar.guard import esql_inspect, ppl_inspect
+from ogar.guard import dsl_inspect, esql_inspect, ppl_inspect
 from ogar.guard.hints import repair_hint
 from ogar.guard.policy import PolicyViolation, check_esql_policy
 from ogar.guard.scope import ScopeViolation, check_targets, check_time_range, cluster_in_scope
@@ -380,6 +380,14 @@ class QueryService:
                 raise _Rejected(QueryStatus.REJECTED_VALIDATION, f"syntax: {exc}") from exc
             except PolicyViolation as exc:
                 raise _Rejected(QueryStatus.REJECTED_POLICY, str(exc)) from exc
+        elif language is QueryLanguage.DSL:
+            try:
+                referenced = dsl_inspect.inspect(text).referenced_fields
+            except dsl_inspect.DslSyntaxError as exc:
+                raise _Rejected(QueryStatus.REJECTED_VALIDATION, f"syntax: {exc}") from exc
+            except PolicyViolation as exc:
+                raise _Rejected(QueryStatus.REJECTED_POLICY, str(exc)) from exc
+            targets = [t.strip() for t in (target or "").split(",") if t.strip()]
         else:
             targets = [t.strip() for t in (target or "").split(",") if t.strip()]
 
@@ -414,6 +422,10 @@ class QueryService:
             known = await self._fields([t for t in targets if not t.startswith("-")], source)
             unknown = sorted(f for f in referenced if f not in known)
         hint = self._suggest(unknown, known) if unknown else ""
+        if unknown and language is QueryLanguage.DSL:
+            # a search on an unmapped field matches nothing instead of failing: the dry-run
+            # cannot catch it, so the field check decides (exact here, the envelope is JSON)
+            raise _Rejected(QueryStatus.REJECTED_VALIDATION, f"unknown fields{hint}")
         if caps.dry_run:
             try:
                 verdict = await backend.validate(request)

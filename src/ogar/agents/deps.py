@@ -13,12 +13,14 @@ from ogar.config import Settings
 from ogar.db.models import AgentStepRow
 from ogar.db.session import SessionFactory
 from ogar.domain.models import Operation
+from ogar.guard.scope import cluster_in_scope
 from ogar.hunt.service import EnvOverview, HuntService
 from ogar.knowledge.service import KnowledgeService
 from ogar.llm.client import LLMClient
 from ogar.services.network import NetworkService
-from ogar.services.query import QueryService
+from ogar.services.query import QueryService, SourceError
 
+_PCAP_CAP = 12
 LANGUAGE_NAMES = {"pl": "Polish", "en": "English"}
 
 
@@ -47,7 +49,49 @@ class Deps:
         infos = await self.query.source_infos(operation)
         if len(infos) > 1:
             overview.source_infos = infos
+        overview.pcap_line = await self.pcap_line(operation)
         return overview
+
+    async def pcap_line(self, operation: Operation) -> str | None:
+        """Which clusters have their own Arkime (PCAP); only when sensor Arkimes exist, so
+        single-Arkime deployments keep their prompts unchanged."""
+        if self.net is None:
+            return None
+        try:
+            sources = self.query.sources_for(operation)
+        except SourceError:
+            return None
+        primary = self.query.primary_of(operation)
+        multi = len(sources) > 1
+        have: list[str] = []
+        lacking: list[str] = []
+        sensors_exist = False
+        for src in sources:
+            prefix = f"{src}/" if multi and src != primary else ""
+            sensors = self.net.clusters_with_network(operation, src)
+            sensors_exist = sensors_exist or bool(sensors)
+            if src in self.net.sources_with_network(operation):
+                have.append(f"{prefix}(local)")
+            have += [prefix + c for c in sensors]
+            aliases = await self.hunt.remote_cluster_aliases(
+                operation, None if src == primary else src
+            )
+            patterns = operation.scope.patterns_for(src, primary)
+            lacking += [
+                prefix + a for a in aliases if a not in sensors and cluster_in_scope(a, patterns)
+            ]
+        if not sensors_exist:
+            return None
+
+        def cap(names: list[str]) -> str:
+            names = sorted(names)
+            more = f" +{len(names) - _PCAP_CAP} more" if len(names) > _PCAP_CAP else ""
+            return ", ".join(names[:_PCAP_CAP]) + more
+
+        line = f"PCAP (Arkime): {cap(have)}"
+        if lacking:
+            line += f"; none for: {cap(lacking)}"
+        return line
 
     def language_directive(self) -> str:
         """Appended by code to every system prompt (internal prompts stay English)."""

@@ -178,6 +178,10 @@ async def environments(request: Request) -> list[dict[str, Any]]:
                     "kind": kind,
                     "primary": name == env.primary,
                     "network": name in with_network,
+                    # remote clusters with an Arkime of their own (aliases only, ADR-015)
+                    "network_clusters": (
+                        deps.net.sensor_clusters(name) if deps.net is not None else []
+                    ),
                 }
             )
         out.append({"name": env.name, "primary": env.primary, "sources": sources})

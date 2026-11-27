@@ -73,13 +73,102 @@ tylko Basic, ES|QL działa. Dokumentacja Elastica wymaga Enterprise po obu stron
 był testowany. `ogar discover` sprawdza każdy połączony zdalny klaster jednym dry-runem
 (`FROM alias:wzorzec | LIMIT 0`, bez pobierania danych) i zapisuje wynik na węźle `RemoteCluster`
 (`esql`: `ok`/`blocked`/`unknown`, `esql_reason`), wypisuje ostrzeżenie dla każdego
-zablokowanego klastra, a planista i workerzy widzą go w linii `CLUSTERS:`. Hipotezy, których
-dane leżą tylko na zablokowanym klastrze, nie mogą zostać `refuted` (luka `sensor_visibility`).
+zablokowanego klastra, a planista i workerzy widzą go w opisie środowiska.
+
+**Gdy ES|QL jest zablokowany, narzędzia przechodzą na `_search` (ADR-015).** Discovery sprawdza
+na każdym zdalnym klastrze także drugą drogę (`search`: `ok`/`unknown`). Narzędzia strukturalne
+workera (`find_events` i analityki) wybierają drogę same; model nie pisze zapytań DSL. Sterowanie:
+
+```yaml
+siem:                     # albo sources.<nazwa>.siem
+  elastic:
+    remote_query: auto    # auto (domyślnie) | esql | search
+```
+
+- `auto` — ES|QL, chyba że discovery (albo odmowa licencyjna w trakcie) mówi, że na docelowym
+  zdalnym klastrze jest zablokowany;
+- `search` — zawsze `_search` dla celów zdalnych (np. gdy nie chcesz czekać na pierwszą odmowę);
+- `esql` — nigdy `_search`; dane leżące tylko na zablokowanym klastrze kończą jako luka.
+
+Zapytania lokalne (bez `alias:`) zawsze idą przez ES|QL. Klucz API nie wymaga nowych uprawnień:
+`_search` i `_resolve/cluster` działają z kluczem read-only; `_remote/info` i `_license` wymagają
+`monitor` i OGAR ich nie potrzebuje. Hipotezy, których dane leżą tylko na klastrze bez żadnej
+działającej drogi, nie mogą zostać `refuted` (luka `sensor_visibility`).
+
+**Wiele sond naraz.** Widoczność opisuje się wzorcami:
+`ogar sensor set -o <operacja> --name '*' --cluster 'sonda1?' --direction both --tls metadata`.
+Skalę discovery i opisu środowiska można sprawdzić na labie: `lab/scale_remotes.sh 30`
+(30 aliasów wskazujących na jedną sondę), `lab/scale_remotes.sh --remove`.
 
 W runtime OGAR łączy się wyłącznie z: Postgresem, SIEM-em, viewerem Arkime, endpointem LLM
 oraz — tylko po zatwierdzeniu akcji — z GitLabem / Kibaną (space z allowlisty). Klienci HTTP
 ignorują zmienne proxy środowiska. Test `tests/arch` pilnuje, że kod spoza `backends/`, `llm/`
 i `actuator/` nie otwiera połączeń.
+
+## Laboratorium CCS: trzy sondy z różnymi danymi
+
+`lab/setup_ccs.sh` (profil compose `ccs`) stawia trzy jednowęzłowe klastry-sondy
+(`sonda-es`, `sonda02-es`, `sonda03-es`; porty administracyjne 9201-9203, po 512 MB sterty),
+rejestruje je w klastrze głównym jako klastry zdalne `sonda01`, `sonda02`, `sonda03` i kopiuje do
+każdego **inny** fragment danych z `filebeat-*` klastra głównego (`lab/ccs_copy.py`; dane głównego
+klastra nie są zmieniane). Podział jest deterministyczny, `observer.name` to `sonda-lab-01/02/03`,
+znaczniki czasu pozostają bez zmian. Skrypt jest idempotentny: każde uruchomienie odbudowuje dane
+sond od zera, więc dokumenty się nie dublują.
+
+| Sonda | Segment | Scenariusze widoczne tylko tam |
+|---|---|---|
+| `sonda01` | stacje robocze 10.10.1.0/24, resolver, zakres C2 203.0.113.0/24 | beacon HTTP 10.10.1.23 -> 203.0.113.7:80, tunelowanie DNS (`t.example-tunnel.test`), ruch emulacji |
+| `sonda02` | DMZ: serwer WWW 10.10.1.25, srv-02 10.10.1.50 i ich peery z 192.0.2.0/24 | sondowanie portów z 192.0.2.211 i .233, sesje SSH admina z 192.0.2.200, zwykły ruch przychodzący HTTP/HTTPS |
+| `sonda03` | oddział 10.10.3.0/24 (przemapowana kopia ruchu niegroźnego) | wyłącznie tło: przeglądanie WWW, zwykłe zapytania DNS (`example.test`), ruch przychodzący do serwera WWW; bez beaconu, tunelu, sond i SSH |
+
+Dokumenty wg `event.dataset` (zmierzone na sondach po uruchomieniu skryptu):
+
+| `event.dataset` | sonda01 | sonda02 | sonda03 |
+|---|---:|---:|---:|
+| `suricata.eve` | 2754 | 76 | 413 |
+| `zeek.connection` | 481 | 27 | 43 |
+| `zeek.dns` | 321 | 1 | 81 |
+| `zeek.files` | 232 | 6 | 41 |
+| `zeek.http` | 232 | 6 | 41 |
+| `zeek.ssl` | 0 | 14 | 14 |
+| `zeek.weird` | 0 | 1 | 0 |
+| razem | 4020 | 131 | 633 |
+
+Dlaczego `sonda03` jest przemapowaną kopią: w danych źródłowych jeden klient (10.10.1.23)
+niesie wszystkie scenariusze, więc trzeciego segmentu bez scenariuszy nie da się wyciąć bez
+zmiany adresów. Skrypt kopiuje niegroźny ruch z deterministyczną zamianą adresów
+(10.10.1.23 -> 10.10.3.23, 10.10.1.1 -> 10.10.3.1, 10.10.1.25 -> 10.10.3.25) i przelicza
+Community ID oraz adresy w surowym `event.original`.
+
+Sprawdzone przez klaster główny kluczem tylko do odczytu
+(`lab/make_api_key.sh 'filebeat-*,logs-*,sonda01:filebeat-*,sonda02:filebeat-*,sonda03:filebeat-*'`):
+`_search` po `sonda*:filebeat-*` i ES|QL (licencja trial klastra głównego) zwracają te same
+liczby, a adres 203.0.113.7 występuje wyłącznie na `sonda01` (1174 dokumenty, w których jest źródłem
+lub celem, z tego 964 jako cel).
+
+```bash
+lab/setup_ccs.sh                        # wszystkie trzy sondy (powtórne uruchomienie nic nie dubluje)
+lab/setup_ccs.sh --stop-sensor sonda02  # bez nazwy: sonda01
+lab/setup_ccs.sh --start-sensor sonda02
+lab/setup_ccs.sh --status               # wszystkie klastry zdalne
+```
+
+### Klaster pytający na licencji Basic (`ccs-basic`)
+
+`lab/setup_ccs_basic.sh` (profil compose `ccs-basic`) uruchamia `centrala-basic-es`
+(127.0.0.1:9210, 512 MB sterty, bez własnych danych, licencja **basic**) i rejestruje na nim
+`sonda02` i `sonda03` jako klastry zdalne. Służy do testu przypadku klienta bez licencji
+Enterprise/trial na klastrze pytającym: ES|QL przez klastry jest tam odrzucany ("A valid Enterprise
+license is required to run ES|QL cross-cluster searches"), a `_search`, EQL, `_field_caps` i
+`_resolve/cluster` działają. Sondy nie wymagają zmian ani restartu (ten sam model zaufania).
+Klucz tylko do odczytu: `lab/make_api_key.sh --url http://127.0.0.1:9210 'sonda02:filebeat-*,sonda03:filebeat-*'`.
+Nigdy nie uruchamiaj na nim triala. Koszt pamięci: ok. 1 GB RSS kontenera.
+
+```bash
+lab/setup_ccs_basic.sh           # start + rejestracja sonda02/sonda03 (idempotentne)
+lab/setup_ccs_basic.sh --status  # typ licencji i klastry zdalne
+lab/setup_ccs_basic.sh --down    # zatrzymanie i usunięcie tylko tego kontenera (wolumen zostaje)
+```
 
 ## TLS do Elasticsearch / OpenSearch
 

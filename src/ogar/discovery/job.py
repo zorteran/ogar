@@ -5,9 +5,10 @@ recognised from the data itself (module, dataset prefix, observer vendor, vendor
 
 from __future__ import annotations
 
+import asyncio
 import uuid
-from collections.abc import Mapping, Sequence
-from typing import Literal
+from collections.abc import Awaitable, Mapping, Sequence
+from typing import Literal, TypeVar
 
 from pydantic import BaseModel
 
@@ -48,6 +49,9 @@ Family = Literal["zeek", "suricata", "endpoint", "other"]
 
 #: share of documents that must carry network.community_id for the capability to be "yes"
 COMMUNITY_ID_MIN_RATIO = 0.5
+#: remote clusters probed at the same time during discovery
+PROBE_CONCURRENCY = 8
+_T = TypeVar("_T")
 _ENDPOINT_MODULES = {"endpoint", "sysmon", "windows", "auditd", "system", "crowdstrike"}
 
 
@@ -190,13 +194,9 @@ async def run_discovery_sources(
     return out
 
 
-async def _probe_esql(
-    backend: SiemBackend, alias: str, patterns: list[str], window: TimeRange
-) -> tuple[Literal["ok", "blocked", "unknown"], str | None]:
-    """One ES|QL dry-run (``LIMIT 0``, no data fetched) across one remote cluster.
-
-    "blocked" only for the definite licence refusal; every other failure stays "unknown"."""
-    index = next(
+def _probe_index(alias: str, patterns: list[str]) -> str | None:
+    """Index part of the first scope pattern that covers this remote cluster."""
+    return next(
         (
             split_cluster(p)[1]
             for p in patterns
@@ -204,6 +204,15 @@ async def _probe_esql(
         ),
         None,
     )
+
+
+async def _probe_esql(
+    backend: SiemBackend, alias: str, patterns: list[str], window: TimeRange
+) -> tuple[Literal["ok", "blocked", "unknown"], str | None]:
+    """One ES|QL dry-run (``LIMIT 0``, no data fetched) across one remote cluster.
+
+    "blocked" only for the definite licence refusal; every other failure stays "unknown"."""
+    index = _probe_index(alias, patterns)
     if index is None:
         return "unknown", None
     request = QueryRequest(
@@ -220,6 +229,28 @@ async def _probe_esql(
     if ESQL_CCS_LICENCE_RE.search(error):
         return "blocked", ESQL_CCS_LICENCE_REASON
     return "unknown", error[:200]
+
+
+_SEARCH_PROBE = '{"search":{"query":{"match_all":{}},"size":0}}'
+
+
+async def _probe_search(
+    backend: SiemBackend, alias: str, patterns: list[str], window: TimeRange
+) -> Literal["ok", "unknown"]:
+    """One dry-run of the structured search path (ADR-015) across one remote cluster."""
+    index = _probe_index(alias, patterns)
+    if index is None:
+        return "unknown"
+    request = QueryRequest(
+        language=QueryLanguage.DSL,
+        text=_SEARCH_PROBE,
+        time_range=window,
+        target=f"{alias}:{index}",
+    )
+    try:
+        return "ok" if (await backend.validate(request)).ok else "unknown"
+    except BackendError:
+        return "unknown"
 
 
 async def run_discovery(
@@ -262,18 +293,34 @@ async def run_discovery(
                 "discovery and from every query until it is back"
             )
     esql_probe: dict[str, tuple[Literal["ok", "blocked", "unknown"], str | None]] = {}
+    search_probe: dict[str, Literal["ok", "unknown"]] = {}
+    live = [r.alias for r in remotes if r.connected]
+    gate = asyncio.Semaphore(PROBE_CONCURRENCY)  # dozens of sensors: probe them side by side
+
+    async def gated(probe: Awaitable[_T]) -> _T:
+        async with gate:
+            return await probe
+
     if caps.dry_run and QueryLanguage.ESQL in caps.languages:
-        for remote in remotes:
-            if remote.connected:
-                esql_probe[remote.alias] = await _probe_esql(
-                    backend, remote.alias, patterns, window
-                )
+        results = await asyncio.gather(
+            *(gated(_probe_esql(backend, alias, patterns, window)) for alias in live)
+        )
+        esql_probe = dict(zip(live, results, strict=True))
+    if caps.dry_run and QueryLanguage.DSL in caps.languages:
+        found = await asyncio.gather(
+            *(gated(_probe_search(backend, alias, patterns, window)) for alias in live)
+        )
+        search_probe = dict(zip(live, found, strict=True))
     for alias, (state, reason) in esql_probe.items():
         if state == "blocked":
             summary.esql_blocked_clusters.append(alias)
             summary.warnings.append(
-                f"remote cluster {alias}: ES|QL is BLOCKED ({reason}); ES|QL queries naming it "
-                "will be rejected"
+                f"remote cluster {alias}: ES|QL is BLOCKED ({reason}); "
+                + (
+                    "the structured tools use the search path there"
+                    if search_probe.get(alias) == "ok"
+                    else "and the search path is not confirmed: its data cannot be queried"
+                )
             )
     for result in report.cluster_results:
         if result.status != "successful" and result.alias not in summary.disconnected_clusters:
@@ -312,6 +359,7 @@ async def run_discovery(
                     source=tag,
                     esql=esql_probe.get(r.alias, ("unknown", None))[0],
                     esql_reason=esql_probe.get(r.alias, ("unknown", None))[1],
+                    search=search_probe.get(r.alias, "unknown"),
                 )
                 for r in remotes
             ],

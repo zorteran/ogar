@@ -319,6 +319,7 @@
   "env.unknown": "nieznane",
   "env.unknown_title": "Nieopisane: „nieznane” nigdy nie liczy się jako „widzi”",
   "environment.arkime": "Arkime",
+  "environment.arkime_sensor_title": "Arkime tej sondy (zdalnego klastra); pivot po Community ID pyta Arkime klastra, z którego pochodzi przepływ",
   "environment.cid_title": "Odsetek dokumentów z Community ID: korelacja sieć–endpoint działa tylko tam, gdzie jest",
   "environment.community_id": "Community ID",
   "environment.coverage_note": "Pokrycie to hosty z inwentarza, które raportują do danego zbioru danych. Host z brakiem telemetrii jest luką: „nic nie znaleziono” nic o nim nie mówi.",

@@ -554,6 +554,7 @@ async def test_discovery_records_remote_clusters_and_links_sensors(
         "source": None,  # the primary source
         "esql": "ok",
         "esql_reason": None,
+        "search": "unknown",
     }
     sources = await _env(sessions, ccs_operation, "data_source")
     assert sources[ZEEK]["clusters"] == {"(local)": 10, "sonda01": 6}
@@ -637,8 +638,8 @@ def test_env_overview_shows_clusters_and_per_dataset_counts() -> None:
         ],
     ).render()
     lines = text.splitlines()
-    assert lines[0].startswith("CLUSTERS: (local), sonda01 connected, sonda02 DISCONNECTED")
-    assert "expect gaps" in lines[0]
+    assert lines[0] == "CLUSTERS: (local) and 2 remote: sonda01, sonda02"
+    assert lines[1].startswith("DISCONNECTED: sonda02") and "expect gaps" in lines[1]
     assert f"- {ZEEK} | zeek | 16 | yes | (local)=10, sonda01=6" in text
     assert "- sonda01 | zeek | unknown | unknown | ? | sonda01" in text
     # a single cluster keeps the compact old format
@@ -918,15 +919,55 @@ def test_env_overview_marks_blocked_cluster_with_one_extra_line() -> None:
         {"alias": "sonda02", "connected": True, "esql": "ok"},
     ]
     lines = EnvOverview(sources=[], sensors=[], clusters=clusters).render().splitlines()
-    assert (
-        lines[0]
-        == "CLUSTERS: (local), sonda01 connected, ES|QL BLOCKED: licence, sonda02 connected"
-    )
-    assert lines[1].startswith("ES|QL queries naming sonda01 will be rejected")
+    assert lines[0] == "CLUSTERS: (local) and 2 remote: sonda01, sonda02"
+    # no other query path confirmed: the data cannot be reached
+    assert lines[1].startswith("ES|QL BLOCKED (licence) on sonda01 and no other query path")
     assert "record a gap" in lines[1]
+    # the search path works there (ADR-015): only esql_query is off
+    usable = [{**clusters[0], "search": "ok"}, clusters[1]]
+    text = EnvOverview(sources=[], sensors=[], clusters=usable).render()
+    assert "find_events and the analytic tools still work there" in text
+    assert "record a gap" not in text
     ok = [{"alias": "sonda01", "connected": True, "esql": "ok"}]
     assert len(EnvOverview(sources=[], sensors=[], clusters=ok).render().splitlines()[0:2]) <= 2
     assert "BLOCKED" not in EnvOverview(sources=[], sensors=[], clusters=ok).render()
+
+
+def test_env_overview_stays_short_with_dozens_of_sensors() -> None:
+    aliases = [f"sonda{i:02d}" for i in range(1, 61)]
+    clusters = [{"alias": a, "connected": a != "sonda07", "esql": "ok"} for a in aliases]
+    sources = [
+        {
+            "dataset": ds,
+            "family": "zeek",
+            "doc_count": 60_000,
+            "community_id": True,
+            "clusters": {a: 1000 + i for i, a in enumerate(aliases)},
+        }
+        for ds in ("zeek.connection", "zeek.dns", "zeek.http", "zeek.ssl", "suricata.eve")
+    ]
+    sensors = [
+        {
+            "name": a,
+            "sensor_kind": "zeek",
+            "direction": "north-south" if a == "sonda01" else "unknown",
+            "tls_visibility": "unknown",
+            "segment": None,
+            "cluster": a,
+        }
+        for a in aliases
+    ]
+    text = EnvOverview(sources=sources, sensors=sensors, clusters=clusters).render()
+    lines = text.splitlines()
+    assert lines[0].startswith("CLUSTERS: (local) and 60 remote: sonda01, sonda02")
+    assert "(+20 more)" in lines[0]
+    assert lines[1].startswith("DISCONNECTED: sonda07")
+    # the largest clusters of a dataset, then a count - not sixty numbers per dataset
+    assert "sonda60=1059, sonda59=1058" in text and "+55 more clusters" in text
+    # sensors with the same description share a line; the one that differs keeps its own
+    assert "- 59 sensors | zeek | unknown | unknown | ? : sonda02@sonda02" in text
+    assert "- 1 sensors | zeek | north-south | unknown | ? : sonda01@sonda01" in text
+    assert len(lines) < 20 and len(text) < 3000
 
 
 async def test_query_rejected_by_licence_gets_a_licence_hint(

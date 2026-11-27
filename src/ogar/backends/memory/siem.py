@@ -273,8 +273,18 @@ class MemorySiemBackend:
                 f"License mode is [basic]; remote cluster [{blocked[0]}]"
             )
         known = self._known_fields(patterns)
+        # `FROM ... METADATA _index`: the index key a document is stored under (``alias:index``
+        # for a remote cluster, as in Elasticsearch)
+        with_index = any(t.text.upper() == "METADATA" for t in info.commands[0].tokens)
+        if with_index:
+            known["_index"] = FieldInfo(name="_index", types=("keyword",))
         rows: list[Doc] = (
-            [] if dry else [doc for _, doc in self._docs(patterns, request.time_range)]
+            []
+            if dry
+            else [
+                {**doc, "_index": name} if with_index else doc
+                for name, doc in self._docs(patterns, request.time_range)
+            ]
         )
         columns: list[str] | None = None
         available = set(known)

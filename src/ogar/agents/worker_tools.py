@@ -19,11 +19,22 @@ from ogar.agents.deps import Deps
 from ogar.agents.loop import Tool, ToolError
 from ogar.analytics import primitives
 from ogar.analytics.community_id import community_id_v1
-from ogar.analytics.query_builder import BuildError, Filter, Op, build_events_query
+from ogar.analytics.query_builder import (
+    INDEX_COLUMN,
+    MAX_SHOW,
+    BuildError,
+    EventQuery,
+    Filter,
+    Op,
+    build_events_query,
+    render_dsl,
+)
 from ogar.analytics.render import render_cell, render_outcome, short_id, with_hint
-from ogar.backends.base import LOCAL_CLUSTER, FieldInfo, NetSession, QueryLanguage
+from ogar.backends.base import LOCAL_CLUSTER, FieldInfo, NetSession, QueryLanguage, cluster_of
 from ogar.db.models import AgentStepRow, GraphNodeRow
 from ogar.domain.models import Actor, Operation, QueryContext, TimeRange
+from ogar.guard import esql_inspect
+from ogar.guard.hints import ESQL_CCS_LICENCE_RE
 from ogar.guard.scope import cluster_in_scope
 from ogar.hunt.service import HuntError, short
 from ogar.knowledge.context import with_known_assets
@@ -54,6 +65,10 @@ _BOILERPLATE = (
 _STRING_TYPES = frozenset({"keyword", "text", "wildcard", "constant_keyword", "match_only_text"})
 MAX_CARD_FIELDS = 60
 MAX_CARD_DATASETS = 4
+#: dataset prefixes written by network sensors (the ones with a PCAP next to them)
+_SENSOR_DATASETS = ("zeek.", "suricata.")
+#: clusters a flow pivot asks the Arkime of, at most (a flow seen on more is listed, not queried)
+MAX_PIVOT_CLUSTERS = 3
 
 
 #: the only field types the tools build queries on (geo, flattened, nested... are left out)
@@ -120,6 +135,27 @@ def with_source(model: type[BaseModel]) -> type[BaseModel]:
     )
 
 
+_CLUSTER_DESC = (
+    "Remote cluster (sensor) whose Arkime to ask; names from the PCAP line. Omit it for the "
+    "Arkime of the central cluster's own data."
+)
+
+
+def with_cluster(model: type[BaseModel]) -> type[BaseModel]:
+    """The same argument model plus an optional ``cluster`` (only operations with a sensor
+    Arkime get it, so single-Arkime tool schemas stay exactly as before)."""
+    return create_model(
+        model.__name__,
+        __base__=model,
+        cluster=(str | None, Field(default=None, description=_CLUSTER_DESC)),
+    )
+
+
+def _clu(args: BaseModel) -> str | None:
+    value = getattr(args, "cluster", None)
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
 def _src(args: BaseModel) -> str | None:
     value = getattr(args, "source", None)
     return value if isinstance(value, str) and value.strip() else None
@@ -158,6 +194,8 @@ class WorkerContext:
         self.net_refs: dict[str, list[dict[str, Any]]] = {}
         #: dataset (lower case) -> populated field names from discovery; [] = not known
         self._populated: dict[str, list[str]] = {}
+        #: sources where ES|QL across clusters was refused during this intent (ADR-015)
+        self._search_only: set[str] = set()
 
     def from_for(self, source: str | None = None) -> str:
         """FROM targets of the scope on one source (None = primary)."""
@@ -165,6 +203,15 @@ class WorkerContext:
             return ", ".join(self.deps.query.targets_for(self.operation, source or self.primary))
         except SourceError as exc:
             raise ToolError(str(exc)) from exc
+
+    def has_remote(self, source: str) -> bool:
+        """Does the scope reach remote clusters (``alias:index`` patterns) on this source?"""
+        return any(":" in p for p in self.operation.scope.patterns_for(source, self.primary))
+
+    def sensor_clusters(self, source: str) -> list[str]:
+        """Remote clusters of a source that have their own Arkime and are in scope."""
+        net = self.deps.net
+        return net.clusters_with_network(self.operation, source) if net is not None else []
 
     def label(self, source: str | None) -> str:
         """Head-line suffix naming the source of a result when it is not the primary one."""
@@ -286,6 +333,111 @@ class WorkerContext:
             analytic=analytic,
             source=source,
         )
+
+    # ------------------------------------------------------------------ query path (ADR-015)
+
+    def _remote_mode(self, source: str) -> str:
+        try:
+            return self.deps.settings.source(source).siem.elastic.remote_query
+        except KeyError:  # a source that exists only as an injected backend (tests)
+            return "auto"
+
+    async def uses_search(self, source: str, targets: str) -> bool:
+        """Must this call go through plain search instead of ES|QL? Decided by code: the
+        source's ``remote_query`` setting, then what discovery (or an earlier refusal in this
+        intent) says about ES|QL on the remote clusters the call targets."""
+        remote = {t.partition(":")[0].strip() for t in targets.split(",") if ":" in t}
+        mode = self._remote_mode(source)
+        if not remote or mode == "esql":
+            return False
+        caps = await self.deps.query.backend_capabilities(source)
+        if QueryLanguage.DSL not in caps.languages:
+            return False
+        if mode == "search" or source in self._search_only:
+            return True
+        tag = None if source == self.primary else source
+        blocked = await self.deps.hunt.esql_blocked_aliases(self.operation, tag)
+        return any(cluster_in_scope(alias, [f"{r}:x" for r in remote]) for alias in blocked)
+
+    async def search(
+        self,
+        query: EventQuery,
+        *,
+        source: str,
+        targets: str,
+        dataset: str | None = None,
+        time_range: TimeRange | None = None,
+        analytic: bool = False,
+        max_show: int | None = None,
+    ) -> QueryOutcome:
+        """Run a structured query through the search envelope (never written by the model).
+
+        ``max_show`` lifts the cap on ``show`` for tools that build their own list; the cap
+        exists for lists the model supplies."""
+        limits = self.operation.scope.limits
+        cap = limits.max_rows_analytics if analytic else limits.max_rows
+        try:
+            text = render_dsl(
+                # a fixed tool limit above a tightened operation cap is cut, as LIMIT is in ES|QL
+                query.model_copy(update={"limit": min(query.limit, cap)}),
+                fields=await self.fields(source),
+                populated=(await self.populated(dataset) or None) if dataset else None,
+                max_limit=cap,
+                max_show=MAX_SHOW if max_show is None else max_show,
+            )
+        except BuildError as exc:
+            raise ToolError(str(exc)) from exc
+        return await self.deps.query.run(
+            self.query_ctx,
+            language=QueryLanguage.DSL,
+            text=text,
+            target=",".join(t.strip() for t in targets.split(",")),
+            time_range=time_range or self.window,
+            analytic=analytic,
+            source=source,
+        )
+
+    async def events(
+        self,
+        query: EventQuery,
+        esql_text: str,
+        *,
+        source: str,
+        targets: str,
+        dataset: str | None = None,
+        time_range: TimeRange | None = None,
+        analytic: bool = False,
+        max_show: int | None = None,
+    ) -> tuple[QueryOutcome, bool]:
+        """One structured query on the path that works for its targets. Returns the outcome
+        and whether plain search was used (column names of derived values differ there).
+
+        ES|QL first unless it is known to be blocked; a licence refusal at run time (stale
+        discovery) switches this intent to search and repeats the call - both rows stay in
+        the ledger."""
+        if not await self.uses_search(source, targets):
+            outcome = await self.esql(
+                esql_text, time_range=time_range, analytic=analytic, source=source
+            )
+            refused = not outcome.ok and ESQL_CCS_LICENCE_RE.search(outcome.reason or "")
+            caps = await self.deps.query.backend_capabilities(source)
+            if (
+                not refused
+                or self._remote_mode(source) != "auto"
+                or QueryLanguage.DSL not in caps.languages
+            ):
+                return outcome, False
+            self._search_only.add(source)
+        outcome = await self.search(
+            query,
+            source=source,
+            targets=targets,
+            dataset=dataset,
+            time_range=time_range,
+            analytic=analytic,
+            max_show=max_show,
+        )
+        return outcome, True
 
     def rows(self, outcome: QueryOutcome) -> tuple[list[str], list[list[object]]]:
         if not outcome.ok or outcome.evidence_ref is None:
@@ -469,8 +621,25 @@ def build_worker_tools(ctx: WorkerContext, profile: str) -> list[Tool]:
         """Argument model of a tool: gets the optional ``source`` only on multi-source scopes."""
         return with_source(model) if ctx.multi else model
 
+    #: the Arkime tools take a ``cluster`` only when some in-scope source has a sensor Arkime
+    has_sensor_arkime = any(ctx.sensor_clusters(s) for s in ctx.sources)
+
+    def AN(model: type[BaseModel]) -> type[BaseModel]:
+        """Argument model of an Arkime tool: ``A`` plus ``cluster`` when sensor Arkimes exist."""
+        return A(with_cluster(model) if has_sensor_arkime else model)
+
     async def esql_query(args: EsqlArgs) -> str:
         src = await ctx.pick_source(None, _src(args))
+        try:
+            named = ", ".join(esql_inspect.inspect(args.query).targets)
+        except esql_inspect.EsqlSyntaxError:
+            named = ""  # the guard rejects it with the syntax error
+        if named and await ctx.uses_search(src, named):
+            raise ToolError(
+                "ES|QL is not available on the remote cluster(s) this query names (licence). "
+                "Use find_events and the analytic tools - they work there - or name only "
+                "local indices."
+            )
         return render_outcome(await ctx.esql(args.query, source=src), ctx.label(src))
 
     async def find_fields(args: FindFieldsArgs) -> str:
@@ -495,6 +664,8 @@ def build_worker_tools(ctx: WorkerContext, profile: str) -> list[Tool]:
                 )
             return "\n".join(lines)
         listing = "\n".join(_typed(n, fields) for n in matches[:40])
+        if await ctx.uses_search(src, ctx.from_for(src)):
+            return f"{listing}\n(population unknown: run discovery to sample this dataset)"
         counted = matches[:15]
         stats = ", ".join(f"c{i} = COUNT({f})" for i, f in enumerate(counted))
         outcome = await ctx.esql(
@@ -530,11 +701,19 @@ def build_worker_tools(ctx: WorkerContext, profile: str) -> list[Tool]:
             ][:10]
         )
         source = await ctx.source_for(args.clusters, src)
+        filters = [Filter(field=f.field, op=f.op, values=f.values) for f in args.filters]
+        query = EventQuery(
+            dataset=args.dataset,
+            filters=filters,
+            group_by=list(args.group_by),
+            show=list(show),
+            rare=args.rare,
+        )
         try:
             text = build_events_query(
                 source=source,
                 dataset=args.dataset,
-                filters=[Filter(field=f.field, op=f.op, values=f.values) for f in args.filters],
+                filters=filters,
                 fields=fields,
                 populated=populated or None,
                 group_by=args.group_by,
@@ -543,7 +722,10 @@ def build_worker_tools(ctx: WorkerContext, profile: str) -> list[Tool]:
             )
         except BuildError as exc:
             raise ToolError(str(exc)) from exc
-        rendered = render_outcome(await ctx.esql(text, source=src), ctx.label(src))
+        outcome, _ = await ctx.events(
+            query, text, source=src, targets=source, dataset=_dataset(args.dataset)
+        )
+        rendered = render_outcome(outcome, ctx.label(src))
         used = [f.field for f in args.filters] + list(args.group_by)
         empty = sorted({n for n in used if populated and n not in populated})
         if empty:
@@ -558,12 +740,37 @@ def build_worker_tools(ctx: WorkerContext, profile: str) -> list[Tool]:
     async def beacon_stats(args: BeaconArgs) -> str:
         src = await ctx.pick_source(_dataset(args.dataset), _src(args))
         where = f" AND ({args.where})" if args.where else ""
-        outcome = await ctx.esql(
-            f"FROM {ctx.from_for(src)} | WHERE event.dataset == {_quote(_dataset(args.dataset))}{where} "
-            "| KEEP @timestamp, source.ip, destination.ip, destination.port | SORT @timestamp ASC",
-            analytic=True,
-            source=src,
+        targets = ctx.from_for(src)
+        text = (
+            f"FROM {targets} | WHERE event.dataset == {_quote(_dataset(args.dataset))}{where} "
+            "| KEEP @timestamp, source.ip, destination.ip, destination.port | SORT @timestamp ASC"
         )
+        if args.where:  # a free-text condition exists only in ES|QL
+            if await ctx.uses_search(src, targets):
+                raise ToolError(
+                    "`where` is ES|QL, which is not available on the remote cluster(s) in "
+                    "scope (licence); call beacon_stats without `where`"
+                )
+            outcome = await ctx.esql(text, analytic=True, source=src)
+        else:
+            query = EventQuery(
+                dataset=args.dataset,
+                filters=[
+                    Filter(field="source.ip", op="exists"),
+                    Filter(field="destination.ip", op="exists"),
+                ],
+                show=["source.ip", "destination.ip", "destination.port"],
+                sort=("@timestamp", "asc"),
+                limit=ctx.operation.scope.limits.max_rows_analytics,
+            )
+            outcome, _ = await ctx.events(
+                query,
+                text,
+                source=src,
+                targets=targets,
+                dataset=_dataset(args.dataset),
+                analytic=True,
+            )
         columns, rows = ctx.rows(outcome)
         idx = {name: i for i, name in enumerate(columns)}
         events = [
@@ -599,11 +806,20 @@ def build_worker_tools(ctx: WorkerContext, profile: str) -> list[Tool]:
         known = await ctx.fields(src)
         reg = "dns.question.registered_domain"
         by = f"dns.question.name, {reg}" if reg in known else "dns.question.name"
-        outcome = await ctx.esql(
-            f"FROM {ctx.from_for(src)} | WHERE event.dataset == {_quote(_dataset(args.dataset))} "
+        targets = ctx.from_for(src)
+        outcome, _ = await ctx.events(
+            EventQuery(
+                dataset=args.dataset,
+                filters=[Filter(field="dns.question.name", op="exists")],
+                group_by=by.split(", "),
+                limit=ctx.operation.scope.limits.max_rows_analytics,
+            ),
+            f"FROM {targets} | WHERE event.dataset == {_quote(_dataset(args.dataset))} "
             f"AND dns.question.name IS NOT NULL | STATS count = COUNT(*) BY {by} | SORT count DESC",
-            analytic=True,
             source=src,
+            targets=targets,
+            dataset=_dataset(args.dataset),
+            analytic=True,
         )
         columns, rows = ctx.rows(outcome)
         idx = {name: i for i, name in enumerate(columns)}
@@ -634,15 +850,35 @@ def build_worker_tools(ctx: WorkerContext, profile: str) -> list[Tool]:
     async def long_connections(args: LongConnArgs) -> str:
         src = await ctx.pick_source(_dataset(args.dataset), _src(args))
         nanos = args.min_seconds * 1_000_000_000
-        outcome = await ctx.esql(
-            f"FROM {ctx.from_for(src)} | WHERE event.dataset == {_quote(_dataset(args.dataset))} "
+        targets = ctx.from_for(src)
+        known = await ctx.fields(src)
+        wanted = (
+            "source.ip",
+            "destination.ip",
+            "destination.port",
+            "event.duration",
+            "network.bytes",
+            "network.community_id",
+        )
+        outcome, searched = await ctx.events(
+            EventQuery(
+                dataset=args.dataset,
+                filters=[Filter(field="event.duration", op="gte", values=[str(nanos)])],
+                show=[f for f in wanted if f in known],
+                sort=("event.duration", "desc"),
+            ),
+            f"FROM {targets} | WHERE event.dataset == {_quote(_dataset(args.dataset))} "
             f"AND event.duration >= {nanos} "
             "| EVAL seconds = event.duration / 1000000000 "
             "| KEEP @timestamp, source.ip, destination.ip, destination.port, seconds, "
             "network.bytes, network.community_id | SORT seconds DESC | LIMIT 25",
             source=src,
+            targets=targets,
+            dataset=_dataset(args.dataset),
+            max_show=len(wanted),
         )
-        return render_outcome(outcome, ctx.label(src))
+        note = "\nNOTE: event.duration is in nanoseconds (1 s = 1000000000)" if searched else ""
+        return render_outcome(outcome, ctx.label(src)) + note
 
     async def timeline_around(args: TimelineArgs) -> str:
         src = await ctx.pick_source(None, _src(args))
@@ -657,36 +893,87 @@ def build_worker_tools(ctx: WorkerContext, profile: str) -> list[Tool]:
         window = TimeRange(
             start=max(centre - delta, scope.time_from), end=min(centre + delta, scope.time_to)
         )
-        outcome = await ctx.esql(
-            f"FROM {ctx.from_for(src)} | WHERE host.name == {_quote(args.host)} "
+        targets = ctx.from_for(src)
+        known = await ctx.fields(src)
+        wanted = (
+            "event.dataset",
+            "event.action",
+            "process.name",
+            "process.command_line",
+            "process.parent.name",
+            "user.name",
+            "destination.ip",
+            "file.path",
+        )
+        outcome, _ = await ctx.events(
+            EventQuery(
+                filters=[Filter(field="host.name", op="eq", values=[args.host])],
+                show=[f for f in wanted if f in known],
+                sort=("@timestamp", "asc"),
+                limit=200,
+            ),
+            f"FROM {targets} | WHERE host.name == {_quote(args.host)} "
             "| KEEP @timestamp, event.dataset, event.action, process.name, process.command_line, "
             "process.parent.name, user.name, destination.ip, file.path "
             "| SORT @timestamp ASC | LIMIT 200",
-            time_range=window,
             source=src,
+            targets=targets,
+            time_range=window,
+            max_show=len(wanted),
         )
         return render_outcome(outcome, ctx.label(src))
 
     async def process_tree(args: ProcessTreeArgs) -> str:
         src = await ctx.pick_source(None, _src(args))
         eid = _quote(args.entity_id)
-        outcome = await ctx.esql(
-            f"FROM {ctx.from_for(src)} | WHERE process.entity_id == {eid} "
+        targets = ctx.from_for(src)
+        known = await ctx.fields(src)
+        wanted = (
+            "host.name",
+            "process.entity_id",
+            "process.parent.entity_id",
+            "process.name",
+            "process.command_line",
+            "process.parent.name",
+            "user.name",
+            "event.action",
+        )
+        outcome, _ = await ctx.events(
+            EventQuery(
+                any_of=[
+                    Filter(field="process.entity_id", op="eq", values=[args.entity_id]),
+                    Filter(field="process.parent.entity_id", op="eq", values=[args.entity_id]),
+                ],
+                show=[f for f in wanted if f in known],
+                sort=("@timestamp", "asc"),
+                limit=100,
+            ),
+            f"FROM {targets} | WHERE process.entity_id == {eid} "
             f"OR process.parent.entity_id == {eid} "
             "| KEEP @timestamp, host.name, process.entity_id, process.parent.entity_id, "
             "process.name, process.command_line, process.parent.name, user.name, event.action "
             "| SORT @timestamp ASC | LIMIT 100",
             source=src,
+            targets=targets,
+            max_show=len(wanted),
         )
         return render_outcome(outcome, ctx.label(src))
 
     async def first_seen(args: FirstSeenArgs) -> str:
         src = await ctx.pick_source(_dataset(args.dataset), _src(args))
-        outcome = await ctx.esql(
-            f"FROM {ctx.from_for(src)} | WHERE event.dataset == {_quote(_dataset(args.dataset))} "
+        targets = ctx.from_for(src)
+        outcome, _ = await ctx.events(
+            EventQuery(
+                dataset=args.dataset,
+                filters=[Filter(field=_field(args.field), op="eq", values=[args.value])],
+                stats_only=True,
+            ),
+            f"FROM {targets} | WHERE event.dataset == {_quote(_dataset(args.dataset))} "
             f"AND {_field(args.field)} == {_quote(args.value)} "
             "| STATS first_seen = MIN(@timestamp), last_seen = MAX(@timestamp), count = COUNT(*)",
             source=src,
+            targets=targets,
+            dataset=_dataset(args.dataset),
         )
         return render_outcome(outcome, ctx.label(src))
 
@@ -707,36 +994,69 @@ def build_worker_tools(ctx: WorkerContext, profile: str) -> list[Tool]:
             f"bytes={f.get('network.bytes')} community_id={f.get('network.community_id')} {extra}"
         ).rstrip()
 
+    def _ref_dict(sess: NetSession, deep_link: str | None, cluster: str | None) -> dict[str, Any]:
+        ref = session_ref(sess, deep_link).model_dump()
+        if cluster:  # which sensor's PCAP holds the session
+            ref["cluster"] = cluster
+        return ref
+
     def _net() -> NetworkService:
         if ctx.deps.net is None:
             raise ToolError("no network-evidence backend (Arkime) is configured")
         return ctx.deps.net
+
+    def _which(src: str, args: BaseModel) -> str | None:
+        """Cluster whose Arkime a call asks. Without ``cluster`` the source's own Arkime is
+        used; when the source has none but its sensors do, the model must choose one."""
+        cluster = _clu(args)
+        if cluster is not None:
+            return cluster
+        sensors = ctx.sensor_clusters(src)
+        net = ctx.deps.net
+        if sensors and (net is None or src not in net.sources_with_network(ctx.operation)):
+            raise ToolError(
+                f"source {src!r} has no Arkime of its own; give cluster= one of: "
+                f"{', '.join(sensors)}"
+            )
+        return None
+
+    def _where(src: str, cluster: str | None) -> str:
+        return ctx.label(src) + (f" | cluster: {cluster}" if cluster else "")
 
     def _net_fail(outcome: NetOutcome) -> ToolError:
         return ToolError(f"ledger_id: {short_id(outcome.ledger_id)} REJECTED: {outcome.reason}")
 
     async def arkime_sessions(args: ArkimeSessionsArgs) -> str:
         src = await ctx.pick_source(None, _src(args))
+        cluster = _which(src, args)
         outcome = await _net().sessions(
-            ctx.query_ctx, args.expression, fields=args.fields, limit=args.limit, source=src
+            ctx.query_ctx,
+            args.expression,
+            fields=args.fields,
+            limit=args.limit,
+            source=src,
+            cluster=cluster,
         )
         if not outcome.ok:
             raise _net_fail(outcome)
         key = short_id(outcome.ledger_id)
         ctx.net_refs[key] = [
-            session_ref(s, outcome.deep_link).model_dump() for s in outcome.sessions[:10]
+            _ref_dict(s, outcome.deep_link, cluster) for s in outcome.sessions[:10]
         ]
-        lines = [f"ledger_id: {key}{ctx.label(src)} | sessions: {len(outcome.sessions)}"]
+        lines = [f"ledger_id: {key}{_where(src, cluster)} | sessions: {len(outcome.sessions)}"]
         lines += [_session_line(s) for s in outcome.sessions[:20]]
         return "\n".join(lines)
 
     async def arkime_unique(args: ArkimeUniqueArgs) -> str:
         src = await ctx.pick_source(None, _src(args))
-        outcome = await _net().unique(ctx.query_ctx, args.field, args.expression, source=src)
+        cluster = _which(src, args)
+        outcome = await _net().unique(
+            ctx.query_ctx, args.field, args.expression, source=src, cluster=cluster
+        )
         if not outcome.ok:
             raise _net_fail(outcome)
         lines = [
-            f"ledger_id: {short_id(outcome.ledger_id)}{ctx.label(src)} | "
+            f"ledger_id: {short_id(outcome.ledger_id)}{_where(src, cluster)} | "
             f"distinct values: {len(outcome.unique)}"
         ]
         lines += [f"  {v.value} x{v.count}" for v in outcome.unique]
@@ -744,23 +1064,27 @@ def build_worker_tools(ctx: WorkerContext, profile: str) -> list[Tool]:
 
     async def arkime_session_detail(args: ArkimeSessionArgs) -> str:
         src = await ctx.pick_source(None, _src(args))
-        outcome = await _net().session_detail(ctx.query_ctx, args.node, args.session_id, source=src)
+        cluster = _which(src, args)
+        outcome = await _net().session_detail(
+            ctx.query_ctx, args.node, args.session_id, source=src, cluster=cluster
+        )
         if not outcome.ok:
             raise _net_fail(outcome)
         fields = outcome.sessions[0].fields
         body = "\n".join(f"  {k}: {render_cell(v)}" for k, v in sorted(fields.items()))
-        return f"ledger_id: {short_id(outcome.ledger_id)}{ctx.label(src)}\n{body}"[:4000]
+        return f"ledger_id: {short_id(outcome.ledger_id)}{_where(src, cluster)}\n{body}"[:4000]
 
     async def arkime_payload_preview(args: ArkimePayloadArgs) -> str:
         src = await ctx.pick_source(None, _src(args))
+        cluster = _which(src, args)
         outcome = await _net().payload_preview(
-            ctx.query_ctx, args.node, args.session_id, args.max_bytes, source=src
+            ctx.query_ctx, args.node, args.session_id, args.max_bytes, source=src, cluster=cluster
         )
         if not outcome.ok or outcome.payload is None:
             raise _net_fail(outcome)
         text = "".join(chr(b) if 32 <= b < 127 or b in (10, 13) else "." for b in outcome.payload)
         return (
-            f"ledger_id: {short_id(outcome.ledger_id)}{ctx.label(src)} | first {len(outcome.payload)} bytes "
+            f"ledger_id: {short_id(outcome.ledger_id)}{_where(src, cluster)} | first {len(outcome.payload)} bytes "
             f"(client side, non-printable shown as '.'):\n{text}"
         )
 
@@ -797,18 +1121,75 @@ def build_worker_tools(ctx: WorkerContext, profile: str) -> list[Tool]:
             five = " AND ".join(f"{f} == {v}" for f, v in parts.items() if f in known)
             if five:
                 cond = f"({cond}) OR ({five})"
-        outcome = await ctx.esql(
-            f"FROM {ctx.from_for(src)} | WHERE {cond} | KEEP {', '.join(keep)} "
+        targets = ctx.from_for(src)
+        show = [f for f in keep if f != "@timestamp"]
+        five_tuple = [
+            Filter(field=f, op="eq", values=[str(v)])
+            for f, v in (
+                ("source.ip", args.source_ip),
+                ("destination.ip", args.destination_ip),
+                ("source.port", args.source_port),
+                ("destination.port", args.destination_port),
+            )
+            if tuple_given and f in known
+        ]
+        by_cid = [Filter(field="network.community_id", op="eq", values=[cid])]
+        # plain search has no OR of AND-groups: there the 5-tuple is a second query, sent only
+        # when the community id finds nothing (or the source does not carry one)
+        first = by_cid if "network.community_id" in known or not five_tuple else five_tuple
+        # with remote clusters in scope the hits also say which cluster (sensor) saw the flow
+        remote = ctx.has_remote(src)
+        columns_kept = [*keep, INDEX_COLUMN] if remote else keep
+        meta = f" METADATA {INDEX_COLUMN}" if remote else ""
+        outcome, searched = await ctx.events(
+            EventQuery(
+                filters=first,
+                show=show,
+                sort=("@timestamp", "asc"),
+                limit=200,
+                with_index=remote,
+            ),
+            f"FROM {targets}{meta} | WHERE {cond} | KEEP {', '.join(columns_kept)} "
             "| SORT @timestamp ASC | LIMIT 200",
             source=src,
+            targets=targets,
+            max_show=len(show),
         )
         columns, rows = ctx.rows(outcome)
+        if searched and not rows and five_tuple and first is by_cid:
+            outcome = await ctx.search(
+                EventQuery(
+                    filters=five_tuple,
+                    show=show,
+                    sort=("@timestamp", "asc"),
+                    limit=200,
+                    with_index=remote,
+                ),
+                source=src,
+                targets=targets,
+                max_show=len(show),
+            )
+            columns, rows = ctx.rows(outcome)
         docs = [dict(zip(columns, row, strict=False)) for row in rows]
+        seen_on: list[str | None] = []
+        if remote:
+            # None = the central cluster's own data; local first, then the sensors by name
+            # only a network sensor's own record says where the packets were captured: an
+            # endpoint event with the same community id says nothing about any Arkime
+            found_on = {
+                cluster_of(index)
+                for d in docs
+                if (index := d.pop(INDEX_COLUMN, None)) is not None
+                and str(d.get("event.dataset") or "").startswith(_SENSOR_DATASETS)
+            }
+            seen_on = sorted(found_on, key=lambda c: (c is not None, c or ""))
         key = short_id(outcome.ledger_id)
         lines = [
             f"ledger_id: {key}{ctx.label(src)} | community_id: {cid} | "
             f"correlated log events: {len(docs)}"
         ]
+        if seen_on:
+            lines.append("flow seen on: " + ", ".join(c or LOCAL_CLUSTER for c in seen_on))
         by_dataset: dict[str, list[dict[str, Any]]] = {}
         for doc in docs:
             by_dataset.setdefault(str(doc.get("event.dataset")), []).append(doc)
@@ -833,10 +1214,12 @@ def build_worker_tools(ctx: WorkerContext, profile: str) -> list[Tool]:
             lines.append("no endpoint event carries this flow: process attribution not possible")
         refs: list[dict[str, Any]] = []
         net = ctx.deps.net
-        if net is not None and src not in net.sources_with_network(ctx.operation):
-            lines.append(f"Arkime is not configured for source {src}: no PCAP-level evidence")
-        elif net is not None:
-            exp = await net.community_id_expression(ctx.operation, src)
+
+        async def lookup(cluster: str | None, prefix: str) -> None:
+            """Sessions (and PCAP) of this flow in the Arkime of one cluster. ``prefix``
+            labels the output lines with the cluster when there are several to tell apart."""
+            assert net is not None
+            exp = await net.community_id_expression(ctx.operation, src, cluster)
             if exp is not None:
                 expression = f'{exp} == "{cid}"'
             elif tuple_given:
@@ -846,34 +1229,86 @@ def build_worker_tools(ctx: WorkerContext, profile: str) -> list[Tool]:
                 )
             else:
                 expression = ""
-            if expression:
-                found = await net.sessions(ctx.query_ctx, expression, limit=10, source=src)
-                if found.ok:
-                    sessions = found.sessions
-                    pcap_ref = None
-                    if sessions:
-                        node = sessions[0].node
-                        ids = [s.id for s in sessions if s.node == node][:5]
-                        pcap = await net.export_pcap(
-                            ctx.query_ctx, node, ids, max_bytes=5_000_000, source=src
-                        )
-                        pcap_ref = pcap.evidence_ref if pcap.ok else None
-                    for sess in sessions:
-                        ref = session_ref(sess, found.deep_link)
-                        ref.pcap_evidence_ref = pcap_ref
-                        refs.append(ref.model_dump())
-                    lines.append(
-                        f"Arkime sessions: {len(sessions)} (arkime ledger_id "
-                        f"{short_id(found.ledger_id)})"
-                        + (f", PCAP stored sha256 {pcap_ref[:16]}…" if pcap_ref else "")
-                    )
-                    lines += [_session_line(s) for s in sessions[:5]]
-                    if found.deep_link:
-                        lines.append(f"  Arkime UI: {found.deep_link}")
-                else:
-                    lines.append(f"Arkime lookup rejected: {found.reason}")
-        else:
+            if not expression:
+                return
+            found = await net.sessions(
+                ctx.query_ctx, expression, limit=10, source=src, cluster=cluster
+            )
+            if not found.ok:
+                lines.append(f"{prefix}Arkime lookup rejected: {found.reason}")
+                return
+            sessions = found.sessions
+            pcap_ref = None
+            if sessions:
+                node = sessions[0].node
+                ids = [s.id for s in sessions if s.node == node][:5]
+                pcap = await net.export_pcap(
+                    ctx.query_ctx, node, ids, max_bytes=5_000_000, source=src, cluster=cluster
+                )
+                pcap_ref = pcap.evidence_ref if pcap.ok else None
+            for sess in sessions:
+                ref = session_ref(sess, found.deep_link)
+                ref.pcap_evidence_ref = pcap_ref
+                refs.append(_with_cluster(ref.model_dump(), cluster))
+            lines.append(
+                f"{prefix}Arkime sessions: {len(sessions)} (arkime ledger_id "
+                f"{short_id(found.ledger_id)})"
+                + (f", PCAP stored sha256 {pcap_ref[:16]}…" if pcap_ref else "")
+            )
+            lines.extend(f"{prefix}{_session_line(s)}" for s in sessions[:5])
+            if found.deep_link:
+                lines.append(f"{prefix}  Arkime UI: {found.deep_link}")
+
+        def _with_cluster(ref: dict[str, Any], cluster: str | None) -> dict[str, Any]:
+            return {**ref, "cluster": cluster} if cluster else ref
+
+        if not remote:
+            # one Arkime per source, as before sensors existed
+            if net is not None and src not in net.sources_with_network(ctx.operation):
+                lines.append(f"Arkime is not configured for source {src}: no PCAP-level evidence")
+            elif net is not None:
+                await lookup(None, "")
+            else:
+                lines.append("Arkime is not configured: no PCAP-level evidence")
+        elif net is None:
             lines.append("Arkime is not configured: no PCAP-level evidence")
+        elif not seen_on:
+            # no event says which sensor saw the flow: asking any Arkime would prove nothing
+            hint = (
+                " arkime_sessions with cluster=<alias> can search one sensor's PCAP "
+                f"(PCAP available for: {', '.join(ctx.sensor_clusters(src)) or 'none'})."
+                if ctx.sensor_clusters(src)
+                else ""
+            )
+            lines.append(
+                "no network-sensor event carries this flow, so the sensor that saw it is unknown: "
+                "no Arkime was queried." + hint
+            )
+        else:
+            for cluster in seen_on[:MAX_PIVOT_CLUSTERS]:
+                name = cluster or LOCAL_CLUSTER
+                prefix = f"[{name}] "
+                if cluster is None:
+                    if src in net.sources_with_network(ctx.operation):
+                        await lookup(None, prefix)
+                    else:
+                        lines.append(
+                            f"{prefix}Arkime is not configured for source {src}: "
+                            "no PCAP-level evidence for the flow seen there"
+                        )
+                elif cluster in ctx.sensor_clusters(src):
+                    await lookup(cluster, prefix)
+                else:
+                    lines.append(
+                        f"no Arkime is configured for cluster {cluster}: no PCAP-level "
+                        "evidence for the flow seen there"
+                    )
+            skipped = seen_on[MAX_PIVOT_CLUSTERS:]
+            if skipped:
+                lines.append(
+                    f"flow also seen on {len(skipped)} more cluster(s), not looked up: "
+                    + ", ".join(c or LOCAL_CLUSTER for c in skipped)
+                )
         ctx.net_refs[key] = refs
         return "\n".join(lines)
 
@@ -1092,22 +1527,22 @@ def build_worker_tools(ctx: WorkerContext, profile: str) -> list[Tool]:
         Tool(
             "arkime_sessions",
             "Search Arkime sessions (full packet capture index).",
-            A(ArkimeSessionsArgs),
+            AN(ArkimeSessionsArgs),
             arkime_sessions,
         ),
         Tool(
-            "arkime_unique", "Count values of an Arkime field.", A(ArkimeUniqueArgs), arkime_unique
+            "arkime_unique", "Count values of an Arkime field.", AN(ArkimeUniqueArgs), arkime_unique
         ),
         Tool(
             "arkime_session_detail",
             "All decoded fields of one Arkime session.",
-            A(ArkimeSessionArgs),
+            AN(ArkimeSessionArgs),
             arkime_session_detail,
         ),
         Tool(
             "arkime_payload_preview",
             "First bytes the client sent in one session.",
-            A(ArkimePayloadArgs),
+            AN(ArkimePayloadArgs),
             arkime_payload_preview,
         ),
     ]

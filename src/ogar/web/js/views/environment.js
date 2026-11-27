@@ -79,7 +79,7 @@ function sourcesPanel(ctx, envs) {
     : ui.table([
       { label: t("scope.source"), cls: "fit", render: (s) => h("span", { class: "row" }, mono(s.name), s.primary ? ui.tag(t("scope.primary_tag"), "accent") : null) },
       { label: t("scope.backend"), cls: "fit", render: (s) => h("span", { class: "chip" }, s.kind) },
-      { label: t("environment.arkime"), cls: "fit", title: t("scope.network_title"), render: (s) => yesNo(s.network) },
+      { label: t("environment.arkime"), cls: "fit", title: t("scope.network_title"), render: (s) => h("span", { class: "row" }, yesNo(s.network), ...(s.network_clusters || []).map((c) => h("span", { class: "chip", title: t("environment.arkime_sensor_title") }, c))) },
       {
         label: t("scope.patterns"),
         render: (s) => {

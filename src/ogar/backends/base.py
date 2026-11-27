@@ -23,6 +23,8 @@ class QueryLanguage(StrEnum):
     KQL = "kql"
     LUCENE = "lucene"
     PPL = "ppl"
+    #: OGAR's restricted search envelope (ADR-015): built by code, never written by a model
+    DSL = "dsl"
 
 
 class BackendError(Exception):
@@ -319,3 +321,11 @@ def split_cluster(name: str) -> tuple[str, str]:
     """``alias:index`` -> (alias, index); a name without a cluster part -> (LOCAL_CLUSTER, name)."""
     cluster, sep, rest = name.partition(":")
     return (cluster, rest) if sep else (LOCAL_CLUSTER, name)
+
+
+def cluster_of(index_value: object) -> str | None:
+    """Remote cluster an ``_index`` value (``alias:index``) belongs to; None = the local one."""
+    if not isinstance(index_value, str):
+        return None
+    cluster, sep, _ = index_value.partition(":")
+    return cluster if sep and cluster else None

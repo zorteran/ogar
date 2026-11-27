@@ -11,12 +11,13 @@ from __future__ import annotations
 
 import difflib
 import ipaddress
+import json
 import re
 from collections.abc import Collection, Mapping, Sequence
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from ogar.backends.base import FieldInfo
 
@@ -39,6 +40,8 @@ MAX_GROUP_BY = 3
 MAX_SHOW = 12
 MAX_LIMIT = 100
 MAX_SUGGESTIONS = 6
+#: metadata column naming the index (``alias:index`` on a remote cluster) a row came from
+INDEX_COLUMN = "_index"
 
 _FIELD_RE = re.compile(r"^[@A-Za-z_][A-Za-z0-9_.@]*$")
 _DATASET_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
@@ -187,13 +190,11 @@ def _string_expr(f: str, op: str, values: Sequence[str]) -> str:
     return _group(parts)
 
 
-def _number_expr(f: str, op: str, values: Sequence[str]) -> str:
-    if op in _LIKE_PATTERN:
-        raise BuildError(f"Field '{f}' is numeric; use eq/ne/gt/gte/lt/lte.")
-    nums: list[str] = []
+def _parse_numbers(f: str, values: Sequence[str]) -> list[int | float]:
+    nums: list[int | float] = []
     for v in values:
         try:
-            nums.append(str(int(v.strip())))
+            nums.append(int(v.strip()))
         except ValueError:
             try:
                 n = float(v.strip())
@@ -201,7 +202,14 @@ def _number_expr(f: str, op: str, values: Sequence[str]) -> str:
                 raise BuildError(f"Field '{f}' is numeric; '{v}' is not a number.") from None
             if n != n or n in (float("inf"), float("-inf")):
                 raise BuildError(f"Field '{f}' is numeric; '{v}' is not a finite number.") from None
-            nums.append(repr(n))
+            nums.append(n)
+    return nums
+
+
+def _number_expr(f: str, op: str, values: Sequence[str]) -> str:
+    if op in _LIKE_PATTERN:
+        raise BuildError(f"Field '{f}' is numeric; use eq/ne/gt/gte/lt/lte.")
+    nums = [repr(n) if isinstance(n, float) else str(n) for n in _parse_numbers(f, values)]
     if op == "eq":
         return _in_or_eq(f, nums)
     if op == "ne":
@@ -210,12 +218,14 @@ def _number_expr(f: str, op: str, values: Sequence[str]) -> str:
     return _group([f"{f} {_COMPARE[op]} {n}" for n in nums])
 
 
-def _ip_expr(f: str, op: str, values: Sequence[str]) -> str:
-    if op not in ("eq", "ne"):
-        raise BuildError(
-            f"Field '{f}' is an ip; only eq/ne are supported. Use eq with a CIDR such as "
-            "10.0.0.0/8 for ranges."
-        )
+_IP_ONLY_EQ = (
+    "Field '{f}' is an ip; only eq/ne are supported. Use eq with a CIDR such as "
+    "10.0.0.0/8 for ranges."
+)
+
+
+def _parse_ips(f: str, values: Sequence[str]) -> tuple[list[str], list[str]]:
+    """Validated (plain IPs, CIDRs), stripped, in input order."""
     ips: list[str] = []
     nets: list[str] = []
     for v in values:
@@ -223,15 +233,24 @@ def _ip_expr(f: str, op: str, values: Sequence[str]) -> str:
         try:
             if "/" in v:
                 ipaddress.ip_network(v, strict=False)
-                nets.append(_quote(v))
+                nets.append(v)
             else:
                 ipaddress.ip_address(v)
-                ips.append(_quote(v))
+                ips.append(v)
         except ValueError:
             raise BuildError(
                 f"Field '{f}' is an ip; '{v}' is not a valid IP or CIDR. Wildcards are not "
                 "supported; use a CIDR such as 10.0.0.0/8."
             ) from None
+    return ips, nets
+
+
+def _ip_expr(f: str, op: str, values: Sequence[str]) -> str:
+    if op not in ("eq", "ne"):
+        raise BuildError(_IP_ONLY_EQ.format(f=f))
+    plain, cidrs = _parse_ips(f, values)
+    ips = [_quote(v) for v in plain]
+    nets = [_quote(v) for v in cidrs]
     parts: list[str] = []
     if ips:
         parts.append(_in_or_eq(f, ips))
@@ -241,10 +260,8 @@ def _ip_expr(f: str, op: str, values: Sequence[str]) -> str:
     return pos if op == "eq" else f"({f} IS NULL OR NOT {pos})"
 
 
-def _date_expr(f: str, op: str, values: Sequence[str]) -> str:
-    if op not in _COMPARE:
-        raise BuildError(f"Field '{f}' is a date; use gt/gte/lt/lte/exists/missing.")
-    parts: list[str] = []
+def _parse_dates(f: str, values: Sequence[str]) -> list[str]:
+    out: list[str] = []
     for v in values:
         try:
             dt = datetime.fromisoformat(v.strip().replace("Z", "+00:00"))
@@ -254,18 +271,29 @@ def _date_expr(f: str, op: str, values: Sequence[str]) -> str:
             ) from None
         if dt.tzinfo is None:
             raise BuildError(f"Date '{v}' needs a timezone, e.g. 2025-01-01T00:00:00Z.")
-        parts.append(f"{f} {_COMPARE[op]} {_quote(v.strip())}")
-    return _group(parts)
+        out.append(v.strip())
+    return out
 
 
-def _bool_expr(f: str, op: str, values: Sequence[str]) -> str:
-    if op not in ("eq", "ne"):
-        raise BuildError(f"Field '{f}' is boolean; use eq/ne with true or false.")
+def _date_expr(f: str, op: str, values: Sequence[str]) -> str:
+    if op not in _COMPARE:
+        raise BuildError(f"Field '{f}' is a date; use gt/gte/lt/lte/exists/missing.")
+    return _group([f"{f} {_COMPARE[op]} {_quote(v)}" for v in _parse_dates(f, values)])
+
+
+def _parse_bools(f: str, values: Sequence[str]) -> list[str]:
     lits: list[str] = []
     for v in values:
         if v.strip().lower() not in ("true", "false"):
             raise BuildError(f"Field '{f}' is boolean; value must be true or false.")
         lits.append(v.strip().lower())
+    return lits
+
+
+def _bool_expr(f: str, op: str, values: Sequence[str]) -> str:
+    if op not in ("eq", "ne"):
+        raise BuildError(f"Field '{f}' is boolean; use eq/ne with true or false.")
+    lits = _parse_bools(f, values)
     if op == "eq":
         return _group([f"{f} == {x}" for x in lits])
     return "(" + f"{f} IS NULL OR " + " AND ".join(f"{f} != {x}" for x in lits) + ")"
@@ -280,9 +308,10 @@ _RENDER = {
 }
 
 
-def _render_filter(
+def _precheck(
     flt: Filter, fields: Mapping[str, FieldInfo], populated: Collection[str] | None
-) -> str:
+) -> tuple[FieldInfo, str]:
+    """Shared validation of one filter; returns the field info and its type family."""
     name = flt.field
     if name == "@timestamp":
         raise BuildError("Do not filter on @timestamp; the time window is applied automatically.")
@@ -292,10 +321,142 @@ def _render_filter(
     if flt.op in ("exists", "missing"):
         if flt.values:
             raise BuildError(f"Op '{flt.op}' takes no values (field '{name}').")
-        return f"{name} IS NOT NULL" if flt.op == "exists" else f"{name} IS NULL"
-    if not flt.values:
+    elif not flt.values:
         raise BuildError(f"Op '{flt.op}' on '{name}' needs at least one value.")
-    return _RENDER[_family(name, info)](name, flt.op, flt.values)
+    return info, _family(name, info)
+
+
+def _render_filter(
+    flt: Filter, fields: Mapping[str, FieldInfo], populated: Collection[str] | None
+) -> str:
+    _info, family = _precheck(flt, fields, populated)
+    name = flt.field
+    if flt.op in ("exists", "missing"):
+        return f"{name} IS NOT NULL" if flt.op == "exists" else f"{name} IS NULL"
+    return _RENDER[family](name, flt.op, flt.values)
+
+
+class EventQuery(BaseModel):
+    """Backend-neutral structured event query; rendered to ES|QL or to a Search API body."""
+
+    model_config = ConfigDict(frozen=True)
+
+    #: None = no event.dataset condition
+    dataset: str | None = None
+    filters: list[Filter] = Field(default_factory=list)
+    #: one extra OR-group ANDed with everything else; empty = absent
+    any_of: list[Filter] = Field(default_factory=list)
+    group_by: list[str] = Field(default_factory=list)
+    rare: bool = False
+    #: no grouping: one row with count, first_seen, last_seen
+    stats_only: bool = False
+    show: list[str] = Field(default_factory=list)
+    #: ordering of row queries (field, direction)
+    sort: tuple[str, Literal["asc", "desc"]] = ("@timestamp", "desc")
+    limit: int = 25
+    #: row queries also return the index each document came from (``alias:index`` on a remote
+    #: cluster): how a caller learns which sensor saw an event
+    with_index: bool = False
+
+
+def _validate(
+    query: EventQuery,
+    fields: Mapping[str, FieldInfo],
+    populated: Collection[str] | None,
+    max_limit: int,
+    max_show: int = MAX_SHOW,
+) -> list[str]:
+    """Limits and group/show/sort checks shared by both renderers.
+
+    Returns the de-duplicated group_by list (empty for row queries). Filters are validated
+    by the renderers themselves, in condition order.
+    """
+    if query.dataset is not None and not _DATASET_RE.match(query.dataset):
+        raise BuildError(f"Invalid dataset '{query.dataset}'.")
+    if len(query.filters) > MAX_FILTERS or len(query.any_of) > MAX_FILTERS:
+        raise BuildError(f"At most {MAX_FILTERS} filters are allowed.")
+    if len(query.group_by) > MAX_GROUP_BY:
+        raise BuildError(f"At most {MAX_GROUP_BY} group_by fields are allowed.")
+    if len(query.show) > max_show:
+        raise BuildError(f"At most {max_show} show fields are allowed.")
+    if not 1 <= query.limit <= max_limit:
+        raise BuildError(f"limit must be between 1 and {max_limit}.")
+    if query.stats_only and (query.group_by or query.show):
+        raise BuildError("stats_only cannot be combined with group_by or show.")
+    return list(dict.fromkeys(query.group_by))
+
+
+def _check_group_by(
+    group_by: Sequence[str], fields: Mapping[str, FieldInfo], populated: Collection[str] | None
+) -> None:
+    for g in group_by:
+        fam = _family(g, _check_field(g, fields, populated))
+        if fam == "date" or set(fields[g].types) <= _TEXT_ONLY:
+            raise BuildError(f"Field '{g}' cannot be used in group_by (date or text-only).")
+
+
+def _row_columns(
+    query: EventQuery, fields: Mapping[str, FieldInfo], populated: Collection[str] | None
+) -> tuple[list[str], str, Literal["asc", "desc"]]:
+    """Columns to return for a row query (always including @timestamp and the sort field)."""
+    for s in query.show:
+        if s != "@timestamp":
+            _check_field(s, fields, populated)
+    sort_field, direction = query.sort
+    if sort_field != "@timestamp":
+        info = _check_field(sort_field, fields, populated)
+        if set(info.types) <= _TEXT_ONLY:
+            raise BuildError(f"Field '{sort_field}' cannot be used for sorting (text-only).")
+    cols = list(query.show) if query.show else [f.field for f in (*query.filters, *query.any_of)]
+    keep = list(dict.fromkeys(["@timestamp", *cols, sort_field]))
+    return keep, sort_field, direction
+
+
+def render_esql(
+    query: EventQuery,
+    *,
+    source: str,
+    fields: Mapping[str, FieldInfo],
+    populated: Collection[str] | None = None,
+    max_limit: int = MAX_LIMIT,
+    max_show: int = MAX_SHOW,
+) -> str:
+    """Render an ES|QL query for the structured event query.
+
+    ``max_show`` caps the ``show`` list; the default is meant for model-supplied lists, tools
+    that build their own list pass their own size.
+    """
+    group_by = _validate(query, fields, populated, max_limit, max_show)
+    conds: list[str] = []
+    if query.dataset is not None:
+        conds.append(f'event.dataset == "{query.dataset}"')
+    conds += [_render_filter(f, fields, populated) for f in query.filters]
+    if query.any_of:
+        conds.append(_group([_render_filter(f, fields, populated) for f in query.any_of]))
+    row_query = not (query.stats_only or group_by)
+    meta = " METADATA _index" if query.with_index and row_query else ""
+    head = f"FROM {source}{meta}" + (f" | WHERE {' AND '.join(conds)}" if conds else "")
+
+    if query.stats_only:
+        return (
+            f"{head} | STATS first_seen = MIN(@timestamp), last_seen = MAX(@timestamp), "
+            "count = COUNT(*)"
+        )
+    if group_by:
+        _check_group_by(group_by, fields, populated)
+        order = "ASC" if query.rare else "DESC"
+        return (
+            f"{head} | STATS count = COUNT(*), first_seen = MIN(@timestamp), "
+            f"last_seen = MAX(@timestamp) BY {', '.join(group_by)} "
+            f"| SORT count {order} | LIMIT {query.limit}"
+        )
+    keep, sort_field, direction = _row_columns(query, fields, populated)
+    if query.with_index:
+        keep.append(INDEX_COLUMN)
+    return (
+        f"{head} | KEEP {', '.join(keep)} | SORT {sort_field} {direction.upper()} "
+        f"| LIMIT {query.limit}"
+    )
 
 
 def build_events_query(
@@ -311,36 +472,185 @@ def build_events_query(
     limit: int = 25,
 ) -> str:
     """Render an ES|QL query for raw rows (no group_by) or counts per group."""
-    if not _DATASET_RE.match(dataset):
-        raise BuildError(f"Invalid dataset '{dataset}'.")
-    if len(filters) > MAX_FILTERS:
-        raise BuildError(f"At most {MAX_FILTERS} filters are allowed.")
-    if len(group_by) > MAX_GROUP_BY:
-        raise BuildError(f"At most {MAX_GROUP_BY} group_by fields are allowed.")
-    if len(show) > MAX_SHOW:
-        raise BuildError(f"At most {MAX_SHOW} show fields are allowed.")
-    if not 1 <= limit <= MAX_LIMIT:
-        raise BuildError(f"limit must be between 1 and {MAX_LIMIT}.")
+    query = EventQuery(
+        dataset=dataset,
+        filters=list(filters),
+        group_by=list(group_by),
+        show=list(show),
+        rare=rare,
+        limit=limit,
+    )
+    return render_esql(query, source=source, fields=fields, populated=populated)
 
-    conds = [f'event.dataset == "{dataset}"']
-    conds += [_render_filter(f, fields, populated) for f in filters]
-    head = f"FROM {source} | WHERE {' AND '.join(conds)}"
 
-    if group_by:
-        for g in group_by:
-            fam = _family(g, _check_field(g, fields, populated))
-            if fam == "date" or set(fields[g].types) <= _TEXT_ONLY:
-                raise BuildError(f"Field '{g}' cannot be used in group_by (date or text-only).")
-        order = "ASC" if rare else "DESC"
-        return (
-            f"{head} | STATS count = COUNT(*), first_seen = MIN(@timestamp), "
-            f"last_seen = MAX(@timestamp) BY {', '.join(dict.fromkeys(group_by))} "
-            f"| SORT count {order} | LIMIT {limit}"
+# ------------------------------------------------------------------ Search API (DSL)
+
+_Clause = dict[str, Any]
+
+
+def _or(clauses: list[_Clause]) -> _Clause:
+    if len(clauses) == 1:
+        return clauses[0]
+    return {"bool": {"should": clauses, "minimum_should_match": 1}}
+
+
+def _term(f: str, values: Sequence[Any]) -> _Clause:
+    if len(values) == 1:
+        return {"term": {f: {"value": values[0]}}}
+    return {"terms": {f: list(values)}}
+
+
+def _check_text(values: Sequence[str]) -> None:
+    for v in values:
+        if any(ord(c) < 32 or ord(c) == 127 for c in v):
+            raise BuildError("Values must not contain newlines or control characters.")
+
+
+def _dsl_string(f: str, op: str, values: Sequence[str], info: FieldInfo) -> tuple[_Clause, bool]:
+    if op in _COMPARE:
+        raise BuildError(f"Field '{f}' is a string; use eq/ne/contains/starts_with/ends_with.")
+    _check_text(values)
+    if set(info.types) <= _TEXT_ONLY:
+        # a term/wildcard query on an analysed field compares tokens, not the stored string:
+        # it would silently match nothing (or, negated, everything)
+        raise BuildError(
+            f"Field '{f}' is text-only; {op} needs a keyword field (e.g. a '.keyword' subfield)."
         )
+    if op in ("eq", "ne"):
+        return _term(f, list(values)), op == "ne"
+    tmpl = _LIKE_PATTERN[op]
+    return _or(
+        [
+            {"wildcard": {f: {"value": tmpl.format(_like_escape(v)), "case_insensitive": True}}}
+            for v in values
+        ]
+    ), False
 
-    for s in show:
-        if s != "@timestamp":
-            _check_field(s, fields, populated)
-    cols = list(show) if show else [f.field for f in filters]
-    keep = list(dict.fromkeys(["@timestamp", *cols]))
-    return f"{head} | KEEP {', '.join(keep)} | SORT @timestamp DESC | LIMIT {limit}"
+
+def _dsl_number(f: str, op: str, values: Sequence[str], info: FieldInfo) -> tuple[_Clause, bool]:
+    if op in _LIKE_PATTERN:
+        raise BuildError(f"Field '{f}' is numeric; use eq/ne/gt/gte/lt/lte.")
+    nums = _parse_numbers(f, values)
+    if op in ("eq", "ne"):
+        return _term(f, nums), op == "ne"
+    return _or([{"range": {f: {op: n}}} for n in nums]), False
+
+
+def _dsl_ip(f: str, op: str, values: Sequence[str], info: FieldInfo) -> tuple[_Clause, bool]:
+    if op not in ("eq", "ne"):
+        raise BuildError(_IP_ONLY_EQ.format(f=f))
+    plain, cidrs = _parse_ips(f, values)
+    # Elasticsearch accepts a CIDR as the value of term/terms on an ip field
+    return _term(f, [*plain, *cidrs]), op == "ne"
+
+
+def _dsl_date(f: str, op: str, values: Sequence[str], info: FieldInfo) -> tuple[_Clause, bool]:
+    if op not in _COMPARE:
+        raise BuildError(f"Field '{f}' is a date; use gt/gte/lt/lte/exists/missing.")
+    return _or([{"range": {f: {op: v}}} for v in _parse_dates(f, values)]), False
+
+
+def _dsl_bool(f: str, op: str, values: Sequence[str], info: FieldInfo) -> tuple[_Clause, bool]:
+    if op not in ("eq", "ne"):
+        raise BuildError(f"Field '{f}' is boolean; use eq/ne with true or false.")
+    lits = [x == "true" for x in _parse_bools(f, values)]
+    return _term(f, lits), op == "ne"
+
+
+_DSL_RENDER = {
+    "string": _dsl_string,
+    "number": _dsl_number,
+    "ip": _dsl_ip,
+    "date": _dsl_date,
+    "boolean": _dsl_bool,
+}
+
+
+def _dsl_filter(
+    flt: Filter, fields: Mapping[str, FieldInfo], populated: Collection[str] | None
+) -> tuple[_Clause, bool]:
+    """One filter as (clause, negated). Negated clauses belong in ``must_not``."""
+    info, family = _precheck(flt, fields, populated)
+    if flt.op in ("exists", "missing"):
+        return {"exists": {"field": flt.field}}, flt.op == "missing"
+    return _DSL_RENDER[family](flt.field, flt.op, flt.values, info)
+
+
+def _positive(clause: _Clause, negated: bool) -> _Clause:
+    return {"bool": {"must_not": [clause]}} if negated else clause
+
+
+def render_dsl(
+    query: EventQuery,
+    *,
+    fields: Mapping[str, FieldInfo],
+    populated: Collection[str] | None = None,
+    timestamp_field: str = "@timestamp",
+    max_limit: int = MAX_LIMIT,
+    max_show: int = MAX_SHOW,
+) -> str:
+    """Render the Search API envelope (canonical JSON) for the structured event query.
+
+    The envelope is ``{"search": <_search body>, "buckets": {...}}``; ``buckets`` is present only
+    for group_by queries (the backend sorts and cuts the composite buckets itself).
+    """
+    group_by = _validate(query, fields, populated, max_limit, max_show)
+    ts = timestamp_field
+
+    def real(name: str) -> str:
+        return ts if name == "@timestamp" else name
+
+    flt_clauses: list[_Clause] = []
+    must_not: list[_Clause] = []
+    if query.dataset is not None:
+        flt_clauses.append({"term": {"event.dataset": {"value": query.dataset}}})
+    for f in query.filters:
+        clause, negated = _dsl_filter(f, fields, populated)
+        (must_not if negated else flt_clauses).append(clause)
+    if query.any_of:
+        parts = [_positive(*_dsl_filter(f, fields, populated)) for f in query.any_of]
+        flt_clauses.append(_or(parts))
+    search: dict[str, Any] = {
+        "query": {"bool": {"filter": flt_clauses, "must_not": must_not}},
+        "track_total_hits": True,
+        "_source": False,
+    }
+    envelope: dict[str, Any] = {"search": search}
+    stat_aggs = {
+        "first_seen": {"min": {"field": ts}},
+        "last_seen": {"max": {"field": ts}},
+    }
+
+    if query.stats_only:
+        search["size"] = 0
+        search["aggs"] = stat_aggs
+    elif group_by:
+        _check_group_by(group_by, fields, populated)
+        search["size"] = 0
+        search["aggs"] = {
+            "groups": {
+                "composite": {
+                    "size": 1000,
+                    "sources": [
+                        {g: {"terms": {"field": g, "missing_bucket": True}}} for g in group_by
+                    ],
+                },
+                "aggs": stat_aggs,
+            }
+        }
+        envelope["buckets"] = {
+            "by": group_by,
+            "order": "asc" if query.rare else "desc",
+            "limit": query.limit,
+        }
+    else:
+        keep, sort_field, direction = _row_columns(query, fields, populated)
+        search["size"] = query.limit
+        search["fields"] = [
+            {"field": ts, "format": "strict_date_optional_time"} if k == "@timestamp" else k
+            for k in keep
+        ]
+        if query.with_index:
+            search["fields"].append(INDEX_COLUMN)
+        search["sort"] = [{real(sort_field): direction}]
+    return json.dumps(envelope, sort_keys=True, separators=(",", ":"))

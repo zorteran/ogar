@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import fnmatch
 import hashlib
 import json
 import signal
@@ -391,7 +392,7 @@ def discover(operation: OperationOpt, config: ConfigOpt = None) -> None:
                 typer.echo(
                     f"WARNING: remote cluster {alias} (source {name}): ES|QL cross-cluster search "
                     "is BLOCKED (needs an Enterprise-level licence on the querying cluster); "
-                    "ES|QL tools cannot query data living only there",
+                    "structured tools use plain search there where it works - see `warnings`",
                     err=True,
                 )
         created, updated = await sync_assets_from_env(sessions, op, actor=_actor())
@@ -693,30 +694,35 @@ def action_tag_sessions(
                 op = await operations.get_operation(session, operation)
             mission_id = uuid.UUID(mission)
             snapshot = await deps.hunt.snapshot(mission_id)
-            ids = sorted(
-                {
-                    ref["arkime_id"]
-                    for obs in snapshot.of("observation")
-                    for ref in obs.props.get("net_session_refs", [])
-                    if ref.get("arkime_id")
-                }
-            )
-            if not ids:
+            # sessions live in the Arkime of one cluster: one action per instance
+            by_cluster: dict[str | None, set[str]] = {}
+            for obs in snapshot.of("observation"):
+                for ref in obs.props.get("net_session_refs", []):
+                    if ref.get("arkime_id"):
+                        by_cluster.setdefault(ref.get("cluster"), set()).add(ref["arkime_id"])
+            if not by_cluster:
                 raise _fail("this mission references no Arkime sessions")
             assert deps.actuator is not None
             tag = f"ogar-mission-{mission_id.hex[:8]}"
-            try:
-                row = await deps.actuator.request(
-                    op,
-                    kind=TAG_SESSIONS,
-                    summary=f"Tag {len(ids)} Arkime session(s) with {tag}",
-                    params={"session_ids": ids, "tags": [tag]},
-                    actor=_actor(),
-                    mission_id=mission_id,
-                )
-            except ActionError as exc:
-                raise _fail(str(exc)) from exc
-            typer.echo(f"requested {row.id} (pending approval): {row.summary}")
+            for cluster, found in sorted(by_cluster.items(), key=lambda kv: kv[0] or ""):
+                ids = sorted(found)
+                where = f" on {cluster}" if cluster else ""
+                try:
+                    row = await deps.actuator.request(
+                        op,
+                        kind=TAG_SESSIONS,
+                        summary=f"Tag {len(ids)} Arkime session(s){where} with {tag}",
+                        params={
+                            "session_ids": ids,
+                            "tags": [tag],
+                            **({"cluster": cluster} if cluster else {}),
+                        },
+                        actor=_actor(),
+                        mission_id=mission_id,
+                    )
+                except ActionError as exc:
+                    raise _fail(str(exc)) from exc
+                typer.echo(f"requested {row.id} (pending approval): {row.summary}")
 
     _run(go)
 
@@ -730,6 +736,9 @@ def action_packet_hunt(
     time_to: Annotated[str | None, typer.Option("--to")] = None,
     mission: Annotated[str | None, typer.Option("--mission", help="Mission id")] = None,
     name: Annotated[str | None, typer.Option("--name")] = None,
+    cluster: Annotated[
+        str | None, typer.Option("--cluster", help="Remote cluster (sensor) whose Arkime to use")
+    ] = None,
     config: ConfigOpt = None,
 ) -> None:
     """Request an Arkime packet search (Hunt) over the sessions a query selects.
@@ -751,7 +760,9 @@ def action_packet_hunt(
             )
             mission_id = uuid.UUID(mission) if mission else None
             ctx = QueryContext(operation=op, actor=_actor(), mission_id=mission_id)
-            found = await deps.net.sessions(ctx, expression, time_range=window, limit=200)
+            found = await deps.net.sessions(
+                ctx, expression, time_range=window, limit=200, cluster=cluster
+            )
             if not found.ok:
                 raise _fail(f"{found.status.value}: {found.reason}")
             if not found.sessions:
@@ -768,6 +779,7 @@ def action_packet_hunt(
                         "time_from": window.start.isoformat(),
                         "time_to": window.end.isoformat(),
                         "total": len(found.sessions),
+                        **({"cluster": cluster} if cluster else {}),
                     },
                     actor=_actor(),
                     mission_id=mission_id,
@@ -783,6 +795,9 @@ def action_packet_hunt(
 def action_hunt_status(
     operation: OperationOpt,
     hunt_id: Annotated[str | None, typer.Option("--id", help="Arkime hunt id")] = None,
+    cluster: Annotated[
+        str | None, typer.Option("--cluster", help="Remote cluster (sensor) whose Arkime to ask")
+    ] = None,
     config: ConfigOpt = None,
 ) -> None:
     """Status and match counts of Arkime packet-search jobs (read only, ledgered)."""
@@ -795,7 +810,7 @@ def action_hunt_status(
             if deps.net is None:
                 raise _fail("no network backend configured")
             outcome = await deps.net.hunt_status(
-                QueryContext(operation=op, actor=_actor()), hunt_id
+                QueryContext(operation=op, actor=_actor()), hunt_id, cluster=cluster
             )
             if not outcome.ok:
                 raise _fail(f"{outcome.status.value}: {outcome.reason}")
@@ -1941,7 +1956,10 @@ def report_docx(
 @sensor_app.command("set")
 def sensor_set(
     operation: OperationOpt,
-    name: Annotated[str, typer.Option("--name", help="Sensor name (observer.name)")],
+    name: Annotated[
+        str,
+        typer.Option("--name", help="Sensor name (observer.name); * and ? match several"),
+    ],
     direction: Annotated[str | None, typer.Option("--direction")] = None,
     tls: Annotated[str | None, typer.Option("--tls", help="metadata|decrypted|none")] = None,
     segment: Annotated[str | None, typer.Option("--segment")] = None,
@@ -1950,11 +1968,17 @@ def sensor_set(
     retention_pcap_days: Annotated[int | None, typer.Option("--retention-pcap-days")] = None,
     cluster: Annotated[
         str | None,
-        typer.Option("--cluster", help="Remote cluster alias, to tell same-named sensors apart"),
+        typer.Option(
+            "--cluster",
+            help="Remote cluster alias, to tell same-named sensors apart; * and ? match several",
+        ),
     ] = None,
     config: ConfigOpt = None,
 ) -> None:
-    """State what a sensor can see. Until someone does, visibility is `unknown`."""
+    """State what a sensor can see. Until someone does, visibility is `unknown`.
+
+    Wildcards describe many sensors at once (`--name '*' --cluster 'sonda1?'`); every changed
+    sensor still gets its own audit row."""
     settings = load_settings(config)
 
     async def go() -> None:
@@ -1965,11 +1989,14 @@ def sensor_set(
                 for n in await graph_store.nodes(
                     session, graph=Graph.ENV, scope=str(op.id), kind="sensor"
                 )
-                if n.props["name"].lower() == name.lower()
-                and (cluster is None or (n.props.get("cluster") or "").lower() == cluster.lower())
+                if fnmatch.fnmatchcase(n.props["name"].lower(), name.lower())
+                and (
+                    cluster is None
+                    or fnmatch.fnmatchcase((n.props.get("cluster") or "").lower(), cluster.lower())
+                )
             ]
             if not nodes:
-                raise _fail(f"no sensor named {name!r}; run discovery first")
+                raise _fail(f"no sensor matches {name!r}; run discovery first")
             changes = {
                 "direction": direction,
                 "tls_visibility": tls,

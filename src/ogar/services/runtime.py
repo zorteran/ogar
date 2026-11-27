@@ -9,7 +9,7 @@ from ogar.actuator import arkime as arkime_actions
 from ogar.actuator import detections as detection_actions
 from ogar.actuator.service import Actuator
 from ogar.agents.deps import Deps
-from ogar.backends.registry import create_network_backend, create_siem_backend
+from ogar.backends.registry import create_network_backends, create_siem_backend
 from ogar.config import Settings
 from ogar.db.session import make_engine, make_session_factory
 from ogar.emulation import service as emulation
@@ -34,10 +34,11 @@ async def runtime(settings: Settings, llm: LLMClient | None = None) -> AsyncIter
     environments = {n: settings.environment_def(n) for n in env_names}
     used = list(dict.fromkeys(src for env in environments.values() for src in env.sources))
     backends = {name: create_siem_backend(settings.source(name)) for name in used}
+    #: (source, cluster) -> network backend; cluster None = the source's local data
     networks = {
-        name: nb
+        (name, cluster): nb
         for name in used
-        if (nb := create_network_backend(settings.source(name))) is not None
+        for cluster, nb in create_network_backends(settings.source(name)).items()
     }
     own_llm = OpenAIChatClient(settings.llm) if llm is None else None
     store = FilesystemEvidenceStore(settings.evidence.root)

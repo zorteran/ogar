@@ -8,6 +8,101 @@ Testy: 277 jednostkowych/kontraktowych/architektury + 22 integracyjne; ruff i my
 Legenda weryfikacji: **LAB** = sprawdzone na labie z prawdziwym modelem i prawdziwymi usługami;
 **TEST** = tylko testy automatyczne (mock LLM / atrapa API).
 
+## Gotowość do pilotażu: sondy bez ES|QL, wiele sond, Arkime per sonda — 2026-11-27
+
+Decyzje: [ADR-015](adr/ADR-015-zapytania-bez-esql-i-arkime-per-sonda.md).
+
+**Droga zapytań bez ES|QL (koperta `dsl`)**
+
+- `analytics/query_builder.py`: `EventQuery` — jeden opis zapytania, dwa renderery
+  (`render_esql`, `render_dsl`). `backends/elastic`: wykonanie koperty przez `_search`
+  (wiersze, grupy przez stronicowane `composite` z sortowaniem po liczności w programie,
+  statystyki), okno czasu dokleja backend. **LAB (ES 9.3 w testcontainers):** 49 przypadków
+  daje te same wiersze w ES|QL i w kopercie (`tests/integration/test_dsl_parity.py`).
+- `guard/dsl_inspect.py`: allowlista koperty klucz po kluczu (skrypty, pola runtime, `terms`
+  lookup, inne agregacje → `rejected_denylist`); nieznane pole odrzuca guard, bo `_search` po
+  niezmapowanym polu zwraca zero trafień zamiast błędu. **TEST.**
+- Narzędzia workera (`find_events`, `beacon_stats`, `dns_stats`, `long_connections`,
+  `timeline_around`, `process_tree`, `first_seen`, `pivot_community_id`) same wybierają drogę:
+  ustawienie `siem.elastic.remote_query` (`auto` | `esql` | `search`), w `auto` wynik sondy z
+  discovery, a przy odmowie licencyjnej w trakcie — powtórka kopertą. `esql_query` na sondzie
+  bez ES|QL zwraca błąd wskazujący narzędzia strukturalne.
+- Discovery sprawdza na każdym zdalnym klastrze obie drogi (`esql`, `search`), równolegle
+  (8 naraz). Hipoteza o danych leżących tylko na sondzie bez ES|QL **może** już zostać odrzucona,
+  jeśli droga `search` tam działa; bez niej — jak dotąd `inconclusive` + luka.
+- **LAB, prawdziwa odmowa licencyjna:** nowy klaster `centrala-basic-es` (licencja Basic,
+  `lab/setup_ccs_basic.sh`) z sondami `sonda02`, `sonda03`. Discovery: `esql: blocked`,
+  `search: ok` na obu. Misja „skan portów / SSH z 192.0.2.0/24": 12 zapytań kopertą, 0 odrzuconych,
+  0 prób ES|QL wysłanych do klastra; skan potwierdzony na `sonda02`, brute force SSH odrzucony
+  na podstawie danych (3 długie sesje z jednego adresu), z luką o braku alertów Suricaty.
+- **LAB, droga wymuszona (`remote_query: search`)** na klastrze głównym z trzema sondami: misja
+  o beaconingu — 19 zapytań kopertą bez odrzuceń; beacon 10.10.1.23 → 203.0.113.7:80 przypisany
+  do `sonda01`, proces `OneDriveUpdater.exe` na `ws-07` z telemetrii hostowej klastra głównego.
+- Błąd znaleziony przez próbę na żywo: `pivot_community_id` na drodze `search` padał na limicie
+  12 pól (limit dotyczył też narzędzi wewnętrznych). Poprawione (`max_show`), z testem na pełnym
+  zestawie pól i ponowną próbą na labie.
+- Różnica zakresu względem ES|QL: pola wyłącznie tekstowe są w kopercie odrzucane (ADR-015).
+
+**Wiele sond**
+
+- Lab: trzy sondy z **różnymi** danymi (`lab/setup_ccs.sh`, `lab/ccs_copy.py --name`): beacon i
+  tunel DNS tylko na `sonda01`, skan portów i SSH tylko na `sonda02`, `sonda03` to ruch tła w
+  innym segmencie (adresy przemapowane, Community ID przeliczone). Dane klastra głównego bez zmian.
+- Podgląd środowiska w prompcie skraca się sam: każdy alias raz, stany tylko odbiegające od
+  „połączony", rozbicie datasetu na 5 największych klastrów, sondy o tym samym opisie w jednej
+  linii. **LAB:** 30 zdalnych klastrów (`lab/scale_remotes.sh 30`, wszystkie wskazują na jedną
+  sondę) — discovery 4 s, 60 węzłów sond, podgląd 2145 znaków w 19 liniach.
+- `ogar sensor set --name '*' --cluster 'sonda1?'` — opis wielu sond jednym poleceniem
+  (wzorce `*`, `?`); każda zmieniona sonda ma własny wiersz audytu. **LAB.**
+
+**Arkime per sonda (ADR-015 §3)**
+
+- `sources.<nazwa>.network.sensors.<alias>` — dodatkowe instancje Arkime przypisane do zdalnych
+  klastrów źródła (alias sprawdzany wyrażeniem regularnym; sekrety z `OGAR_..._SENSORS_<ALIAS>_..`,
+  literówka w zmiennej bez `url` jest odrzucana, nie tworzy Arkime pod domyślnym adresem).
+  `network.arkime` nadal obsługuje dane lokalne źródła.
+- `NetworkService`: każda metoda z `source=` przyjmuje `cluster=`. Alias poza zakresem operacji →
+  `rejected_scope`; brak instancji dla (źródło, klaster) → odrzucenie z nazwą klastra, **nigdy**
+  zapytanie do innej instancji. Wiersz ledgera zapisuje instancję w kolumnie `target`
+  (`arkime` albo `arkime@<alias>`; bez migracji — kolumna była pusta dla zapytań sieciowych).
+- Skąd pochodzi przepływ: `METADATA _index` (ES|QL) / `_index` w `fields` (koperta); backend
+  Elastic czyta `_index` z trafienia, nie z `fields`; `dsl_inspect` dopuszcza go tylko w
+  `fields`. `pivot_community_id` pyta Arkime każdego klastra, na którym widziano przepływ (max 3,
+  lokalny pierwszy, osobny wiersz ledgera na każde zapytanie); klaster bez Arkime → jedna linia
+  „no Arkime is configured for cluster X", bez zapytania. Bez zdarzeń SIEM i z klastrami w
+  zakresie żadne Arkime nie jest pytane. Zakres bez klastrów zdalnych działa jak dotąd.
+- Narzędzia `arkime_*` dostają opcjonalne `cluster` tylko, gdy w zakresie jest Arkime sondy;
+  prompt dostaje jedną linię `PCAP (Arkime): ...`. `/api/environments` zwraca
+  `network_clusters` (same aliasy), UI pokazuje je przy kolumnie Arkime. CLI: `--cluster` w
+  `action packet-hunt` i `action hunt-status`; `tag-sessions` grupuje sesje po klastrze.
+- Poprawka limitu `show`: `render_dsl`/`render_esql` mają `max_show`; narzędzia wewnętrzne
+  (`pivot_community_id`, `timeline_around`, `process_tree`, `long_connections`) przekazują
+  długość własnej listy, `find_events` zostaje przy 12. Test z wszystkimi `PIVOT_FIELDS`.
+- **TEST:** `tests/unit/test_arkime_per_sensor.py`. **LAB:** pivot z jedną instancją Arkime
+  zarejestrowaną jako Arkime `sonda01` (zmienne środowiskowe), operacja `pilot-search`, obie drogi
+  (ES|QL i `remote_query: search`): beacon 10.10.1.23 → 203.0.113.7 pyta Arkime lokalne i `sonda01`
+  (lokalne, bo zdarzenie endpointowe z `ws-07` leży w klastrze głównym), przepływ widoczny tylko
+  na `sonda02` daje „no Arkime is configured for cluster sonda02" i zero zapytań do Arkime.
+
+**Arkime per sonda**
+
+- `network.sensors.<alias>` — instancje Arkime przypisane do zdalnych klastrów źródła; ledger
+  zapisuje, którą zapytano (`arkime` / `arkime@<alias>`, bez migracji). Narzędzia `arkime_*` i
+  `ogar action packet-hunt|hunt-status` dostają `cluster` tylko tam, gdzie takie instancje są.
+- `pivot_community_id` czyta z trafień SIEM (`_index`, obie drogi zapytań), na której sondzie
+  przepływ zarejestrował Zeek/Suricata, i pyta Arkime tej sondy; brak instancji = komunikat, bez
+  odpytywania innej. Zdarzenie z hosta o tym samym Community ID nie wskazuje żadnego Arkime.
+- Operacje bez zdalnych klastrów wysyłają te same zapytania co dotąd.
+- **LAB** (jedyne Arkime labu zarejestrowane dodatkowo jako Arkime sondy `sonda01`): pivot dla
+  beacona pyta `arkime@sonda01` i zapisuje PCAP; pivot dla przepływu widzianego tylko na
+  `sonda02` zgłasza brak Arkime i nie wysyła nic. Na obu drogach zapytań. **Tylko TEST:** kilka
+  różnych instancji Arkime naraz (lab ma jedną), `--cluster` w CLI, zawężenie do zdarzeń sond
+  (dodane po próbie na labie).
+- Nadal tylko Arkime źródła: sweep IOC (`cti/sweep.py`).
+
+**Testy:** 31 (wybór drogi) + guard koperty + renderer + Arkime per sonda; parytet 49 przypadków
+na prawdziwym ES. ruff i mypy --strict czyste.
+
 ## Nowy interfejs WWW — 2026-11-26
 
 Decyzje: [ADR-014](adr/ADR-014-frontend.md) (zastępuje ADR-005), projekt: [UX.md](UX.md).

@@ -33,6 +33,9 @@ class ElasticConfig(BaseModel):
     verify_tls: bool = True
     ca_path: Path | None = None
     timestamp_field: str = "@timestamp"
+    #: how structured tools query remote clusters (ADR-015): "auto" = ES|QL unless discovery
+    #: (or a licence refusal at run time) says it is blocked there, then plain search
+    remote_query: Literal["auto", "esql", "search"] = "auto"
 
 
 class SiemConfig(BaseModel):
@@ -56,9 +59,27 @@ class ArkimeConfig(BaseModel):
     max_pcap_sessions: int = 50
 
 
+#: remote-cluster alias a sensor Arkime is attached to (conservative: it ends up in a ledger
+#: row, a log line and a tool argument)
+CLUSTER_ALIAS = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_\-]{0,63}$")
+
+
 class NetworkConfig(BaseModel):
     backend: Literal["arkime", "memory"] | None = None
+    #: the Arkime of the source's LOCAL data (used when ``backend`` is set)
     arkime: ArkimeConfig = Field(default_factory=ArkimeConfig)
+    #: extra Arkime instances, one per remote cluster (sensor) of the source, keyed by the
+    #: remote-cluster alias (ADR-015); independent of ``backend``
+    sensors: dict[str, ArkimeConfig] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _sensor_aliases(self) -> NetworkConfig:
+        for alias in self.sensors:
+            if not CLUSTER_ALIAS.match(alias):
+                raise ValueError(
+                    f"network.sensors key {alias!r} must match {CLUSTER_ALIAS.pattern}"
+                )
+        return self
 
 
 SOURCE_NAME = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
@@ -331,8 +352,43 @@ def load_settings(path: Path | None = None) -> Settings:
             raise ValueError(
                 f"environment variables set secrets for unknown source(s): {', '.join(phantom)}"
             )
+    _reject_phantom_sensors(data, overlay)
     merged = _deep_merge(data, overlay)
     return Settings.model_validate(merged)
+
+
+def _reject_phantom_sensors(data: dict[str, Any], overlay: dict[str, Any]) -> None:
+    """Environment variables for a sensor the file does not define would create an Arkime at
+    the default URL (a typo in ``OGAR_..__SENSORS__<ALIAS>__PASSWORD``): refuse it, unless the
+    variables name a ``url`` (then the sensor is declared by the environment, deliberately)."""
+
+    def sensors(tree: Any, *, with_url: bool = False) -> set[str]:
+        net = tree.get("network") if isinstance(tree, dict) else None
+        found = net.get("sensors") if isinstance(net, dict) else None
+        if not isinstance(found, dict):
+            return set()
+        return {
+            a
+            for a, cfg in found.items()
+            if not with_url or (isinstance(cfg, dict) and "url" in cfg)
+        }
+
+    pairs = [
+        ("top-level network", sensors(overlay), sensors(data) | sensors(overlay, with_url=True))
+    ]
+    over_sources = overlay.get("sources") or {}
+    raw_sources = data.get("sources")
+    file_sources: dict[str, Any] = raw_sources if isinstance(raw_sources, dict) else {}
+    for name, tree in over_sources.items():
+        declared = sensors(file_sources.get(name)) | sensors(tree, with_url=True)
+        pairs.append((f"source {name!r}", sensors(tree), declared))
+    for where, from_env, from_file in pairs:
+        phantom = sorted(from_env - from_file)
+        if phantom:
+            raise ValueError(
+                f"environment variables set values for unknown sensor(s) of {where}: "
+                f"{', '.join(phantom)}"
+            )
 
 
 def _deep_merge(base: dict[str, Any], over: dict[str, Any]) -> dict[str, Any]:

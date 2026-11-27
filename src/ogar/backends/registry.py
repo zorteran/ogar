@@ -7,7 +7,7 @@ import importlib
 from typing import Any, cast
 
 from ogar.backends.base import NetworkEvidenceBackend, SiemBackend
-from ogar.config import Settings, SourceConfig
+from ogar.config import ArkimeConfig, NetworkConfig, Settings, SourceConfig
 
 _SIEM_FACTORIES = {
     "elastic": "ogar.backends.elastic:create_backend",
@@ -39,12 +39,43 @@ def create_network_backend(cfg: SourceConfig) -> NetworkEvidenceBackend | None:
     return cast(NetworkEvidenceBackend, factory(cfg))
 
 
-def create_arkime_writer(settings: Settings, source: str | None = None) -> Any:
-    """Write client for the Arkime of ``source`` (None = primary of the default environment) -
-    only the approval-gated actuator may call this."""
+def create_sensor_network_backend(cfg: ArkimeConfig) -> NetworkEvidenceBackend:
+    """Arkime of one remote cluster (sensor) of a source (ADR-015)."""
+    module_name, _, attr = _NETWORK_FACTORIES["arkime"].partition(":")
+    factory = getattr(importlib.import_module(module_name), attr)
+    return cast(
+        NetworkEvidenceBackend,
+        factory(SourceConfig(network=NetworkConfig(backend="arkime", arkime=cfg))),
+    )
+
+
+def create_network_backends(
+    cfg: SourceConfig,
+) -> dict[str | None, NetworkEvidenceBackend]:
+    """Every network-evidence backend of a source: ``None`` = its local data, an alias = the
+    Arkime of that remote cluster."""
+    out: dict[str | None, NetworkEvidenceBackend] = {}
+    if (local := create_network_backend(cfg)) is not None:
+        out[None] = local
+    for alias, arkime in cfg.network.sensors.items():
+        out[alias] = create_sensor_network_backend(arkime)
+    return out
+
+
+def create_arkime_writer(
+    settings: Settings, source: str | None = None, cluster: str | None = None
+) -> Any:
+    """Write client for the Arkime of ``source`` (None = primary of the default environment),
+    or of its remote cluster ``cluster`` (a sensor) - only the approval-gated actuator may
+    call this. A cluster without its own Arkime is an error, never another instance."""
     module = importlib.import_module("ogar.backends.arkime.actuator")
     name = source or settings.primary_source()
-    return module.ArkimeWriter(settings.source(name).network.arkime)
+    network = settings.source(name).network
+    if cluster is None:
+        return module.ArkimeWriter(network.arkime)
+    if cluster not in network.sensors:
+        raise ValueError(f"no Arkime is configured for cluster {cluster!r} of source {name!r}")
+    return module.ArkimeWriter(network.sensors[cluster])
 
 
 def create_kibana_rule_writer(settings: Settings, source: str | None = None) -> Any:

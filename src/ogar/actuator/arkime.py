@@ -24,7 +24,10 @@ PACKET_HUNT = "arkime.hunt"
 async def tag_sessions(
     settings: Settings, operation: Operation, params: dict[str, Any]
 ) -> dict[str, Any]:
-    writer = create_arkime_writer(settings, _primary(settings, operation))
+    cluster = params.get("cluster")  # sessions found in a sensor's Arkime are tagged there
+    writer = create_arkime_writer(
+        settings, _primary(settings, operation), str(cluster) if cluster else None
+    )
     try:
         result: dict[str, Any] = await writer.add_tags(
             list(params["session_ids"]), list(params["tags"])
@@ -41,7 +44,10 @@ async def packet_hunt(
         start=max(datetime.fromisoformat(params["time_from"]), operation.scope.time_from),
         end=min(datetime.fromisoformat(params["time_to"]), operation.scope.time_to),
     )
-    writer = create_arkime_writer(settings, _primary(settings, operation))
+    cluster = params.get("cluster")  # set when the hunt was requested on a sensor's Arkime
+    writer = create_arkime_writer(
+        settings, _primary(settings, operation), str(cluster) if cluster else None
+    )
     try:
         result: dict[str, Any] = await writer.create_hunt(
             name=str(params["name"]),
