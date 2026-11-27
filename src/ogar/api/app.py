@@ -23,7 +23,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi import Path as ApiPath
 from fastapi.responses import FileResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, select, text
 
 from ogar.actuator.service import ActionError
@@ -31,6 +31,7 @@ from ogar.agents import mainagent, roles
 from ogar.agents.deps import Deps
 from ogar.agents.engine import run_mission
 from ogar.agents.reporter import build_report, mission_tokens
+from ogar.api import jobs
 from ogar.backends.base import QueryLanguage, QueryRequest
 from ogar.config import get_settings
 from ogar.coverage import engine as coverage_engine
@@ -48,6 +49,7 @@ from ogar.dco import phases
 from ogar.dco import reports as dco_reports
 from ogar.dco.inventory import coverage as inventory_coverage
 from ogar.detection import review as detection_review
+from ogar.detection.publish import PublishError, request_publication
 from ogar.domain.models import Actor, Operation, TimeRange
 from ogar.export.docx import markdown_to_docx
 from ogar.graphs import store
@@ -73,6 +75,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     async with runtime(get_settings()) as deps:
         app.state.deps = deps
         app.state.tasks = set()
+        app.state.jobs = jobs.JobRegistry()
         yield
         for task in app.state.tasks:
             task.cancel()
@@ -1017,6 +1020,130 @@ async def operation_hunt_nodes(
         ]
     await _attach_reviews(deps, op, found)
     return found
+
+
+# ------------------------------------------------------------------ jobs (sweep, baseline, rules)
+
+
+def _registry(request: Request) -> jobs.JobRegistry:
+    state = request.app.state
+    if not hasattr(state, "jobs"):
+        state.jobs = jobs.JobRegistry()
+    registry: jobs.JobRegistry = state.jobs
+    return registry
+
+
+@app.post("/api/operations/{operation_id}/jobs", status_code=201)
+async def start_job(
+    request: Request, operation_id: uuid.UUID, body: jobs.JobRequest
+) -> dict[str, Any]:
+    """Start an IOC sweep, a baseline computation or detection engineering as a background
+    job (the work the CLI does). Poll ``GET /api/jobs/{id}`` or the operation's job list."""
+    actor = await _authorize(request, "analyst")
+    deps = _deps(request)
+    op = await _operation(deps, operation_id)
+    if isinstance(body, jobs.DetectionJob):
+        mission = await _mission(deps, body.mission_id)
+        if mission.operation_id != op.id:
+            raise HTTPException(status_code=404, detail="mission not found")
+    try:
+        job = await jobs.start_job(
+            deps,
+            op,
+            actor,
+            body,
+            registry=_registry(request),
+            tasks=request.app.state.tasks,
+        )
+    except jobs.JobLimitError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return job.public()
+
+
+@app.get("/api/operations/{operation_id}/jobs")
+async def list_jobs(request: Request, operation_id: uuid.UUID) -> list[dict[str, Any]]:
+    await _authorize(request)
+    await _operation(_deps(request), operation_id)
+    return [j.public() for j in _registry(request).for_operation(operation_id)]
+
+
+@app.get("/api/jobs/{job_id}")
+async def get_job(request: Request, job_id: uuid.UUID) -> dict[str, Any]:
+    await _authorize(request)
+    job = _registry(request).get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="job not found")
+    return job.public()
+
+
+class PublishBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mission_id: uuid.UUID
+    kibana_space: str | None = Field(default=None, max_length=128)
+
+
+@app.post("/api/operations/{operation_id}/detections/{candidate}/publish", status_code=201)
+async def publish_detection(
+    request: Request, operation_id: uuid.UUID, candidate: str, body: PublishBody
+) -> list[dict[str, Any]]:
+    """Queue the repository change (and optionally a disabled Kibana rule) of a detection
+    candidate. Only creates pending action requests; a lead approves them separately."""
+    actor = await _authorize(request, "analyst")
+    deps = _deps(request)
+    op = await _operation(deps, operation_id)
+    mission = await _mission(deps, body.mission_id)
+    if mission.operation_id != op.id:
+        raise HTTPException(status_code=404, detail="mission not found")
+    try:
+        rows = await request_publication(
+            deps, op, body.mission_id, candidate, actor=actor, kibana_space=body.kibana_space
+        )
+    except PublishError as exc:
+        text = str(exc)
+        raise HTTPException(status_code=404 if "not found" in text else 422, detail=text) from exc
+    except ActionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return [
+        {"id": str(r.id), "kind": r.kind, "status": r.status, "summary": r.summary} for r in rows
+    ]
+
+
+@app.get("/api/operations/{operation_id}/findings")
+async def operation_findings(
+    request: Request,
+    operation_id: uuid.UUID,
+    review: Literal["any", "none", "confirmed", "false_positive", "benign"] = "any",
+    limit: int = Query(default=100, ge=1, le=1000),
+) -> list[dict[str, Any]]:
+    """Findings of every mission of the operation, newest first, each with its latest analyst
+    review (or null). ``review`` filters: ``none`` = not reviewed yet, or one verdict."""
+    await _authorize(request)
+    deps = _deps(request)
+    op = await _operation(deps, operation_id)
+    async with deps.sessions() as session:
+        rows = (
+            await session.execute(
+                select(GraphNodeRow)
+                .where(
+                    GraphNodeRow.graph == Graph.HUNT.value,
+                    GraphNodeRow.kind == "finding",
+                    GraphNodeRow.mission_id.in_(
+                        select(MissionRow.id).where(MissionRow.operation_id == op.id)
+                    ),
+                )
+                .order_by(GraphNodeRow.created_at.desc())
+            )
+        ).scalars()
+        found = [
+            _node(r) | {"mission_id": str(r.mission_id) if r.mission_id else None} for r in rows
+        ]
+    await _attach_reviews(deps, op, found)
+    if review == "none":
+        found = [n for n in found if n["review"] is None]
+    elif review != "any":
+        found = [n for n in found if n["review"] and n["review"]["verdict"] == review]
+    return found[:limit]
 
 
 @app.get("/api/operations/{operation_id}/inventory")
