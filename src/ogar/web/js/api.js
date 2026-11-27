@@ -39,6 +39,36 @@ export function setToken(value) {
 
 export const hasToken = () => Boolean(token());
 
+/** Sign in with a local or directory account. Plain fetch: a 401 here is a wrong password,
+ *  not a reason to open the sign-in dialog again. Resolves to {token, user, role, ...}. */
+export async function login(username, password) {
+  let response;
+  try {
+    response = await fetch("/api/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, password }),
+    });
+  } catch {
+    setOffline(true);
+    throw new ApiError(0, "", "/api/login");
+  }
+  setOffline(false);
+  if (!response.ok) throw new ApiError(response.status, await detailOf(response), "/api/login");
+  return response.json();
+}
+
+/** End the session on the server (best effort) and forget the stored token. */
+export async function logout() {
+  try {
+    await fetch("/api/logout", { method: "POST", headers: headers() });
+  } catch {
+    /* the server is unreachable: the token is forgotten here anyway */
+  }
+  setToken(null);
+  cache.clear();
+}
+
 function headers(extra) {
   const out = { ...(extra || {}) };
   const value = token();

@@ -147,8 +147,19 @@ górnym; aktualizacje nie przesuwają przewinięcia ani fokusu i są ogłaszane 
 **Zapisy.** Tylko istniejące endpointy z RBAC: nowa misja, notatka/wskazówka, trop, fakt,
 ocena ustalenia, decyzja o propozycji faktu, decyzja o akcji, wiadomość czatu, zadania
 (sweep IOC, baseline, detekcja) i żądanie publikacji detekcji (sekcja 5b). Przycisk, do którego rola nie wystarcza, jest widoczny, ale
-nieaktywny, z wyjaśnieniem wymaganej roli. Token (tryb `api.auth: token`) wpisuje się w oknie
-UI, trzymany jest w `sessionStorage` i nigdy nie jest wyświetlany.
+nieaktywny, z wyjaśnieniem wymaganej roli.
+
+**Logowanie (tryb `api.auth: token`).** Gdy API odpowie 401, UI otwiera okno „Logowanie” z dwiema
+kartami: „Konto” (nazwa użytkownika i hasło → `POST /api/login`; konto lokalne albo z katalogu,
+bez zgadywania które) i „Token API” (token z `ogar user add`, dla osób, które go mają).
+Komunikaty: tekst serwera przy 401, osobne przy 429 (konto czasowo zablokowane) i 503 (katalog
+niedostępny, konta lokalne działają). Pole hasła jest czyszczone po każdej próbie; pola mają
+`autocomplete` `username` / `current-password`, więc działają menedżery haseł. Zwrócony token
+sesji trzymany jest w `sessionStorage` (ten sam klucz co token API) i nigdy nie jest
+wyświetlany. W pasku górnym widać, kto jest zalogowany, i przycisk „Wyloguj” (`POST /api/logout`,
+zapomnienie tokenu, powrót do okna logowania; to samo w palecie poleceń). Wygaśnięcie sesji w
+trakcie pracy kończy się tym samym oknem, bez zmiany adresu (hash), a po ponownym zalogowaniu UI
+odświeża tożsamość i rolę. Przy `api.auth: none` nie ma logowania ani przycisku „Wyloguj”.
 
 **Bezpieczeństwo treści.** Tekst od agentów i z danych jest wstawiany wyłącznie jako tekst.
 Linki zewnętrzne (Kibana, Arkime) otwierają się w nowej karcie z `rel="noopener noreferrer"`;
@@ -291,8 +302,8 @@ Stany i układy: [pusta lista misji](assets/ui/empty-missions-dark.png),
   `ScriptedLLM`.
 - **Misji faktycznie biegnącej** z napływem nowych węzłów — w labie nie było takiej misji;
   sprawdzony jest strumień i odświeżanie na misji `open` bez nowych zdarzeń.
-- **Trybu `api.auth: token`** w przeglądarce (lab działa z `auth: none`); okno tokenu i role
-  w testach API, w UI bez próby na żywo.
+- **Trybu `api.auth: token`** z katalogiem LDAP w przeglądarce; okno logowania sprawdzono na
+  żywo z kontem lokalnym i tokenem API (bez ścieżek 429 i 503 w przeglądarce).
 - **Czytnika ekranu** — semantyka i fokus są zaimplementowane, ale nie było przejścia z
   VoiceOver/NVDA.
 
