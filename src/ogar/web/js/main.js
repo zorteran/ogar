@@ -282,7 +282,8 @@ function paintTopbar(route) {
     ui.iconButton("lang", t("prefs.lang", { lang: lang() === "pl" ? "English" : "polski" }), { onclick: toggleLang }),
     ui.iconButton(document.documentElement.dataset.theme === "light" ? "moon" : "sun", t("prefs.theme"), { onclick: toggleTheme }),
     ui.iconButton("help", t("help.title"), { onclick: openHelp }),
-    h("span", { class: "chip topbar-optional", title: t("session.title", { actor: app.session.actor, role: tk("role", role), auth: app.session.auth }) }, icon("user"), app.session.actor.replace(/^human:/, ""), " · ", tk("role", role)));
+    h("span", { class: "chip topbar-optional", title: t("session.title", { actor: app.session.actor, role: tk("role", role), auth: app.session.auth }) }, icon("user"), app.session.actor.replace(/^human:/, ""), " · ", tk("role", role)),
+    app.session.auth !== "none" ? h("button", { class: "btn", type: "button", onclick: signOut, title: t("signin.out_title") }, t("signin.out")) : null);
   paintCrumbs(route);
   paintLive();
 }
@@ -345,7 +346,7 @@ async function paletteItems() {
   items.push({ group: t("palette.command"), label: t("prefs.theme"), hint: "t", run: toggleTheme });
   items.push({ group: t("palette.command"), label: t("prefs.lang", { lang: lang() === "pl" ? "English" : "polski" }), hint: "L", run: toggleLang });
   items.push({ group: t("palette.command"), label: t("help.title"), hint: "?", run: openHelp });
-  if (app.session.auth !== "none") items.push({ group: t("palette.command"), label: t("token.change"), run: () => askToken() });
+  if (app.session.auth !== "none") items.push({ group: t("palette.command"), label: t("signin.out"), run: signOut });
   return items;
 }
 
@@ -395,18 +396,93 @@ function openHelp() {
   ] });
 }
 
+// One sign-in dialog at a time, however many requests got a 401 meanwhile.
+let signInPending = null;
+
+/** Resolves to a bearer token (from a sign-in or a pasted API token), or null when dismissed. */
 function askToken() {
+  if (!signInPending) signInPending = openSignIn().then(adoptSession).finally(() => { signInPending = null; });
+  return signInPending;
+}
+
+/** Signing in again mid-work may mean a different user or role: reload who we are and repaint. */
+async function adoptSession(value) {
+  if (!value || !app.session) return value;
+  api.setToken(value.trim());
+  try {
+    app.session = await api.get("/api/session", 0);
+    setTimeout(render, 0);
+  } catch {
+    /* the retried request reports the problem */
+  }
+  return value;
+}
+
+function openSignIn() {
   return new Promise((resolve) => {
-    const input = h("input", { class: "input", type: "password", autocomplete: "off", autofocus: true, style: { width: "100%" } });
     let done = false;
+    let mode = "account";
+    let busy = false;
     const finish = (value) => { if (done) return; done = true; ui.closeDialog(); resolve(value); };
-    const form = h("form", { class: "col", onsubmit: (event) => { event.preventDefault(); finish(input.value); } },
-      h("p", { class: "muted" }, t("token.text")), ui.field(t("token.label"), input, t("token.help")));
-    ui.dialog({ title: t("token.title"), body: form, onClose: () => finish(null), actions: [
-      ui.button(t("action.cancel"), { onclick: () => finish(null) }),
-      ui.button(t("token.submit"), { kind: "primary", onclick: () => finish(input.value) }),
-    ] });
+
+    const message = h("p", { class: "errorbox", role: "alert", hidden: true });
+    const showError = (text) => { message.textContent = text || ""; message.hidden = !text; };
+    const user = h("input", { class: "input", type: "text", name: "username", autocomplete: "username", autocapitalize: "none", spellcheck: "false", autofocus: true, style: { width: "100%" } });
+    const pass = h("input", { class: "input", type: "password", name: "password", autocomplete: "current-password", style: { width: "100%" } });
+    const apiToken = h("input", { class: "input", type: "password", name: "token", autocomplete: "off", style: { width: "100%" } });
+    const accountPane = h("div", { class: "col" }, h("p", { class: "muted" }, t("signin.text")), ui.field(t("signin.user"), user), ui.field(t("signin.password"), pass));
+    const tokenPane = h("div", { class: "col", hidden: true }, h("p", { class: "muted" }, t("token.text")), ui.field(t("token.label"), apiToken, t("token.help")));
+    const submit = ui.button(t("signin.submit"), { kind: "primary", type: "submit" });
+
+    const failure = (error) => {
+      if (error.status === 429) return t("signin.locked");
+      if (error.status === 503) return t("signin.directory_down");
+      if (error.status === 0) return t("signin.unreachable");
+      return error.detail || t("signin.failed");
+    };
+    const attempt = async () => {
+      if (busy) return;
+      showError("");
+      if (mode === "token") {
+        if (apiToken.value.trim()) finish(apiToken.value);
+        return;
+      }
+      if (!user.value.trim() || !pass.value) return;
+      busy = true;
+      submit.disabled = true;
+      try {
+        const result = await api.login(user.value.trim(), pass.value);
+        finish(result.token);
+      } catch (error) {
+        showError(failure(error));
+        pass.focus();
+      } finally {
+        pass.value = "";
+        busy = false;
+        submit.disabled = false;
+      }
+    };
+    const tabs = h("div", {});
+    const paintTabs = () => {
+      clear(tabs, ui.tabs([{ id: "account", label: t("signin.tab_account") }, { id: "token", label: t("signin.tab_token") }], mode, (id) => {
+        mode = id;
+        accountPane.hidden = id !== "account";
+        tokenPane.hidden = id !== "token";
+        showError("");
+        paintTabs();
+        (id === "account" ? user : apiToken).focus();
+      }, t("signin.title")));
+    };
+    paintTabs();
+    const form = h("form", { class: "col", novalidate: true, onsubmit: (event) => { event.preventDefault(); attempt(); } }, tabs, message, accountPane, tokenPane,
+      h("div", { class: "row" }, ui.button(t("action.cancel"), { onclick: () => finish(null) }), submit));
+    ui.dialog({ title: t("signin.title"), body: form, onClose: () => finish(null) });
   });
+}
+
+async function signOut() {
+  await api.logout();
+  location.reload(); // back through boot: the 401 on /api/session opens the sign-in dialog, the URL stays
 }
 
 // ---------------------------------------------------------------- keyboard

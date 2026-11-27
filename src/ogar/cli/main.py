@@ -7,6 +7,7 @@ import fnmatch
 import hashlib
 import json
 import signal
+import sys
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -32,7 +33,7 @@ from ogar.coverage import engine as coverage
 from ogar.cti.extract import extract_report
 from ogar.cti.sweep import sweep as ioc_sweep
 from ogar.db import migrate
-from ogar.db.models import GraphNodeRow, MissionRow, QueryLedgerRow
+from ogar.db.models import ApiTokenRow, GraphNodeRow, MissionRow, QueryLedgerRow
 from ogar.db.session import SessionFactory, make_engine, make_session_factory
 from ogar.dco import archive, phases
 from ogar.dco import reports as dco_reports
@@ -106,7 +107,7 @@ from ogar.knowledge.reviews import (
 )
 from ogar.knowledge.service import KnowledgeError, KnowledgeService
 from ogar.memory import store as memory_store
-from ogar.services import auth, operations
+from ogar.services import accounts, auth, operations
 from ogar.services.query import QueryService, SourceError
 from ogar.services.runtime import runtime
 
@@ -135,7 +136,10 @@ inventory_app = typer.Typer(no_args_is_help=True, help="Host inventory (endpoint
 emulation_app = typer.Typer(no_args_is_help=True, help="Adversary emulation (lab allowlist only)")
 schedule_app = typer.Typer(no_args_is_help=True, help="Recurring hunts")
 memory_app = typer.Typer(no_args_is_help=True, help="Hunt memory")
-user_app = typer.Typer(no_args_is_help=True, help="API tokens and roles")
+user_app = typer.Typer(
+    no_args_is_help=True,
+    help="Local accounts (for signing in to the UI) and API tokens (for scripts)",
+)
 asset_app = typer.Typer(
     no_args_is_help=True, help="Environment knowledge: assets and analyst facts"
 )
@@ -2089,7 +2093,10 @@ def user_add(
     ] = "analyst",
     config: ConfigOpt = None,
 ) -> None:
-    """Create an API token. It is printed once."""
+    """Create an API TOKEN for scripts and automation (printed once).
+
+    This is not a sign-in account: to let a person sign in to the UI use `user create`.
+    """
     settings = load_settings(config)
 
     async def go() -> None:
@@ -2115,6 +2122,147 @@ def user_revoke(name: str, config: ConfigOpt = None) -> None:
             except auth.AuthError as exc:
                 raise _fail(str(exc)) from exc
         typer.echo(f"{name}: revoked")
+
+    _run(go)
+
+
+PasswordStdinOpt = Annotated[
+    bool,
+    typer.Option(
+        "--password-stdin",
+        help="Read the password as one line from stdin (for provisioning scripts)",
+    ),
+]
+
+
+def _read_password(from_stdin: bool) -> str:
+    """Hidden prompt (asked twice) or one line from stdin; never a command-line value."""
+    if from_stdin:
+        line = sys.stdin.readline()
+        if not line:
+            raise _fail("--password-stdin: no password on stdin")
+        return line.rstrip("\r\n")
+    return str(typer.prompt("Password", hide_input=True, confirmation_prompt=True))
+
+
+@user_app.command("create")
+def user_create(
+    name: str,
+    role: Annotated[str, typer.Option("--role", help="viewer | analyst | lead | admin")],
+    password_stdin: PasswordStdinOpt = False,
+    config: ConfigOpt = None,
+) -> None:
+    """Create a local ACCOUNT for signing in to the UI (user name + password).
+
+    The password is asked twice (hidden) or read from stdin with --password-stdin.
+    For a script or automation use `user add` (API token) instead.
+    """
+    settings = load_settings(config)
+    password = _read_password(password_stdin)
+
+    async def go() -> None:
+        async with _db(settings) as sessions, sessions() as session, session.begin():
+            try:
+                created = await accounts.create_account(
+                    session, name=name, role=role, password=password, actor=_actor()
+                )
+            except auth.AuthError as exc:
+                raise _fail(str(exc)) from exc
+        typer.echo(f"account {created} ({role}) created")
+
+    _run(go)
+
+
+@user_app.command("passwd")
+def user_passwd(
+    name: str, password_stdin: PasswordStdinOpt = False, config: ConfigOpt = None
+) -> None:
+    """Set a new password for a local account (ends its sessions)."""
+    settings = load_settings(config)
+    password = _read_password(password_stdin)
+
+    async def go() -> None:
+        async with _db(settings) as sessions, sessions() as session, session.begin():
+            try:
+                await accounts.set_password(session, name=name, password=password, actor=_actor())
+            except auth.AuthError as exc:
+                raise _fail(str(exc)) from exc
+        typer.echo(f"{name}: password changed, sessions ended")
+
+    _run(go)
+
+
+def _set_disabled(name: str, disabled: bool, config: Path | None) -> None:
+    settings = load_settings(config)
+
+    async def go() -> None:
+        async with _db(settings) as sessions, sessions() as session, session.begin():
+            try:
+                await accounts.set_disabled(session, name=name, disabled=disabled, actor=_actor())
+            except auth.AuthError as exc:
+                raise _fail(str(exc)) from exc
+        typer.echo(f"{name}: {'disabled, sessions ended' if disabled else 'enabled'}")
+
+    _run(go)
+
+
+@user_app.command("disable")
+def user_disable(name: str, config: ConfigOpt = None) -> None:
+    """Disable a local account and end its sessions."""
+    _set_disabled(name, True, config)
+
+
+@user_app.command("enable")
+def user_enable(name: str, config: ConfigOpt = None) -> None:
+    """Enable a disabled local account."""
+    _set_disabled(name, False, config)
+
+
+@user_app.command("role")
+def user_role(
+    name: str,
+    role: Annotated[str, typer.Option("--role", help="viewer | analyst | lead | admin")],
+    config: ConfigOpt = None,
+) -> None:
+    """Change the role of a local account (ends its sessions)."""
+    settings = load_settings(config)
+
+    async def go() -> None:
+        async with _db(settings) as sessions, sessions() as session, session.begin():
+            try:
+                await accounts.set_role(session, name=name, role=role, actor=_actor())
+            except auth.AuthError as exc:
+                raise _fail(str(exc)) from exc
+        typer.echo(f"{name}: role {role}, sessions ended")
+
+    _run(go)
+
+
+@user_app.command("list")
+def user_list(config: ConfigOpt = None) -> None:
+    """List local accounts and API tokens."""
+    settings = load_settings(config)
+
+    async def go() -> None:
+        async with _db(settings) as sessions, sessions() as session:
+            rows = await accounts.list_accounts(session)
+            tokens = (
+                (await session.execute(select(ApiTokenRow).order_by(ApiTokenRow.name)))
+                .scalars()
+                .all()
+            )
+        typer.echo("accounts (sign in to the UI):")
+        for acc in rows:
+            last = acc.last_login_at.isoformat(timespec="seconds") if acc.last_login_at else "never"
+            state = "disabled" if acc.disabled else "enabled"
+            typer.echo(f"  {acc.name:24} {acc.role:8} {state:9} last login: {last}")
+        if not rows:
+            typer.echo("  (none)")
+        typer.echo("API tokens (scripts):")
+        for tok in tokens:
+            typer.echo(f"  {tok.name:24} {tok.role:8} {'revoked' if tok.revoked else 'active'}")
+        if not tokens:
+            typer.echo("  (none)")
 
     _run(go)
 
