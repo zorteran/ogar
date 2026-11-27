@@ -131,17 +131,24 @@ async def _ledger(deps: Deps, mission_id: uuid.UUID) -> list[QueryLedgerRow]:
         )
 
 
-async def mission_tokens(deps: Deps, mission_id: uuid.UUID) -> tuple[int, int]:
+async def mission_usage(deps: Deps, mission_id: uuid.UUID) -> tuple[int, int, int]:
+    """(prompt, completion, cached) tokens over all agent steps; cached is a subset of prompt."""
     async with deps.sessions() as session:
         row = (
             await session.execute(
                 select(
                     func.coalesce(func.sum(AgentStepRow.prompt_tokens), 0),
                     func.coalesce(func.sum(AgentStepRow.completion_tokens), 0),
+                    func.coalesce(func.sum(AgentStepRow.cached_tokens), 0),
                 ).where(AgentStepRow.mission_id == mission_id)
             )
         ).one()
-    return int(row[0]), int(row[1])
+    return int(row[0]), int(row[1]), int(row[2])
+
+
+async def mission_tokens(deps: Deps, mission_id: uuid.UUID) -> tuple[int, int]:
+    prompt, completion, _ = await mission_usage(deps, mission_id)
+    return prompt, completion
 
 
 def _facts(snapshot: Snapshot) -> str:
@@ -346,7 +353,7 @@ async def build_report(deps: Deps, operation: Operation, mission_id: uuid.UUID) 
 
     ok = [r for r in ledger if r.status == "ok"]
     rejected = [r for r in ledger if r.status.startswith("rejected")]
-    prompt_tokens, completion_tokens = await mission_tokens(deps, mission_id)
+    prompt_tokens, completion_tokens, cached_tokens = await mission_usage(deps, mission_id)
     cited = {o.props["ledger_id"] for o in observations.values() if o.props["stance"] == "supports"}
     out += [f"## {t['knowledge']}", "", f"### {t['reuse']}", ""]
     out += [f"- `{' '.join(by_id[i].query_text.split())}`" for i in cited if i in by_id] or [
@@ -373,7 +380,7 @@ async def build_report(deps: Deps, operation: Operation, mission_id: uuid.UUID) 
         "",
         f"- {t['queries']}: {len(ledger)} (ok {len(ok)}, rejected {len(rejected)}, "
         f"error {len(ledger) - len(ok) - len(rejected)})",
-        f"- Tokens: prompt {prompt_tokens}, completion {completion_tokens}",
+        f"- Tokens: prompt {prompt_tokens} (cached {cached_tokens}), completion {completion_tokens}",
         f"- {t['intents']}: {len(intents)}",
         "",
         f"### {t['ledger']}",

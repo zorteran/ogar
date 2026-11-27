@@ -122,7 +122,7 @@ function ledgerPanel(ctx, s) {
       { label: tk("qstatus", "error"), value: s.ledger.error || 0, tone: "red", icon: "cross", href: ctx.href("ledger", { status: "error" }) },
     ], t("dash.no_queries")),
     s.ledger_incomplete ? h("div", { style: { "margin-top": "8px" } }, ui.note([t("dash.incomplete", { n: s.ledger_incomplete }), " ", h("a", { href: ctx.href("ledger", { incomplete: 1 }) }, t("action.show"))], "violet", "eyeoff")) : null,
-    h("div", { class: "faint mono", style: { "margin-top": "8px" } }, t("dash.tokens", { prompt: fmt.compact(s.tokens.prompt), completion: fmt.compact(s.tokens.completion) })),
+    h("div", { class: "faint mono", style: { "margin-top": "8px" } }, t("dash.tokens", { prompt: fmt.compact(s.tokens.prompt), completion: fmt.compact(s.tokens.completion), cached: fmt.compact(s.tokens.cached || 0) })),
   ], h("a", { href: ctx.href("ledger") }, t("nav.ledger")));
 }
 

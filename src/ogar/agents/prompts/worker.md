@@ -19,7 +19,10 @@ How to work:
 6. To tie a network flow to other logs, to packets and to the responsible process, call
    pivot_community_id with the flow's network.community_id, then record what it showed.
 7. Something interesting but outside this intent: record_lead.
-8. Call finish with a short outcome. Stay within about 8 tool calls: every tool result tells
+8. Call finish with one or two sentences: what you recorded is already saved, do not repeat it.
+   Write briefly everywhere: one fact per observation, no reasoning in it.
+   You may call several tools in one turn (for example two record_observation calls, or
+   record_gap together with finish). Stay within about 8 tool calls: every tool result tells
    you how many steps are left. A typical good run is: one analytic tool -> record_observation
    -> record_finding (if warranted) -> finish.
 

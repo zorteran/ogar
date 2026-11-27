@@ -62,7 +62,7 @@ function scoreCard(ctx, score, titles) {
       [t("quality.gap_ok"), ui.badge("bool", String(score.gap_ok))],
       [t("quality.findings"), fmt.num(score.findings)],
       [t("quality.queries"), `${fmt.num(score.queries)} / ${t("quality.rejected_n", { n: fmt.num(score.queries_rejected), pct: fmt.pct(score.rejected_ratio) })}`],
-      [t("quality.tokens"), h("span", { class: "mono" }, `${fmt.num(score.prompt_tokens)} + ${fmt.num(score.completion_tokens)}`)],
+      [t("quality.tokens"), h("span", { class: "mono" }, `${fmt.num(score.prompt_tokens)} + ${fmt.num(score.completion_tokens)} (${t("trace.cached", { n: fmt.num(score.cached_tokens || 0) })})`)],
       [t("quality.invalid_calls"), fmt.num(score.invalid_tool_calls)],
       [t("quality.wakes"), fmt.num(score.planner_wakes)],
       [t("quality.seconds"), `${fmt.num(Math.round(score.seconds * 10) / 10)} s`],

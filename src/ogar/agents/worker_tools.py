@@ -530,8 +530,22 @@ class ArkimePayloadArgs(BaseModel):
     max_bytes: int = Field(default=600, ge=1, le=4000)
 
 
+# Length caps on what a worker writes. Generating text is where a mission's time goes (queries
+# take seconds, the model minutes), and unbounded fields grew to 3-4x what the prompt asked for,
+# each level restating the one below (observation -> finding -> outcome). The description
+# names the target; the cap is deliberately looser, so a retry is rare.
+OBSERVATION_CHARS = 600
+FINDING_CHARS = 1500
+NOTE_CHARS = 450
+OUTCOME_CHARS = 500
+
+
 class ObservationArgs(BaseModel):
-    text: str = Field(description="What the data shows, with concrete values.")
+    text: str = Field(
+        max_length=OBSERVATION_CHARS,
+        description="What the data shows, with concrete values: 1-2 sentences, about 350 "
+        "characters. One fact per observation; no reasoning, no restating of the hypothesis.",
+    )
     ledger_id: str = Field(description="ledger_id printed by the query that shows it.")
     stance: Literal["supports", "refutes", "neutral"] = Field(
         description="Relation to the hypothesis."
@@ -540,7 +554,11 @@ class ObservationArgs(BaseModel):
 
 class FindingArgs(BaseModel):
     title: str
-    description: str = Field(description="What happened, where, when; cite concrete values.")
+    description: str = Field(
+        max_length=FINDING_CHARS,
+        description="What happened, where, when; cite concrete values. About 900 characters: "
+        "the observations hold the detail, do not repeat them in full.",
+    )
     severity: Literal["info", "low", "medium", "high", "critical"]
     technique_ids: list[str] = Field(default_factory=list, description="ATT&CK IDs like T1071.004.")
     observation_ids: list[str] = Field(description="Ids returned by record_observation.")
@@ -550,11 +568,16 @@ class FindingArgs(BaseModel):
 
 
 class LeadArgs(BaseModel):
-    text: str = Field(description="Something worth a separate look, outside this intent.")
+    text: str = Field(
+        max_length=NOTE_CHARS,
+        description="Something worth a separate look, outside this intent. 1-2 sentences.",
+    )
 
 
 class GapArgs(BaseModel):
-    description: str
+    description: str = Field(
+        max_length=NOTE_CHARS, description="What is missing and what it prevents. 1-2 sentences."
+    )
     missing: Literal[
         "data_source", "sensor_visibility", "host_coverage", "field", "retention", "other"
     ]
@@ -570,7 +593,11 @@ class TraceGetArgs(BaseModel):
 
 
 class FinishArgs(BaseModel):
-    outcome: str = Field(description="2-4 sentences: what you checked and what you concluded.")
+    outcome: str = Field(
+        max_length=OUTCOME_CHARS,
+        description="1-2 sentences, about 300 characters: the answer to the intent. Everything "
+        "you recorded is already saved; do not repeat observations or findings.",
+    )
 
 
 # ------------------------------------------------------------------ tool builders

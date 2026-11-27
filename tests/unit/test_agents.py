@@ -16,14 +16,14 @@ from ogar.agents import roles
 from ogar.agents.deps import Deps
 from ogar.agents.engine import run_mission
 from ogar.agents.loop import ELIDED, Tool, ToolError, run_agent
-from ogar.agents.reporter import build_report
+from ogar.agents.reporter import build_report, mission_usage
 from ogar.analytics import primitives
 from ogar.db.models import AgentStepRow, MissionEventRow, QueryLedgerRow
 from ogar.domain.models import Operation
 from ogar.graphs import store
 from ogar.graphs.kinds import Graph, Sensor, Traffic
 from ogar.hunt.service import HuntError, sensor_sees, short
-from ogar.llm.client import LLMResponse, Message, ScriptedLLM, ToolCall, call
+from ogar.llm.client import LLMResponse, Message, OpenAIChatClient, ScriptedLLM, ToolCall, call
 from tests.conftest import ANALYST, T0
 from tests.helpers import C2, scripted_team
 
@@ -452,3 +452,71 @@ async def test_findings_about_the_same_entities_are_merged(
     merged = next(f for f in snap.of("finding") if f.id == a)
     assert len(snap.of("finding")) == 2 and merged.props["severity"] == "high"
     assert len(merged.props["observation_ids"]) == 2 and "10.0.0.77" in merged.props["entities"]
+
+
+# ------------------------------------------------------------------ cached tokens
+
+
+@pytest.mark.parametrize(
+    ("usage", "expected"),
+    [
+        ({"prompt_tokens": 10, "prompt_tokens_details": {"cached_tokens": 7}}, 7),
+        ({"prompt_tokens": 10}, 0),
+        ({"prompt_tokens": 10, "prompt_tokens_details": None}, 0),
+        ({"prompt_tokens": 10, "prompt_tokens_details": {"cached_tokens": None}}, 0),
+        ({"prompt_tokens": 10, "prompt_tokens_details": "weird"}, 0),
+        ({"prompt_tokens": 10, "prompt_tokens_details": {}}, 0),
+    ],
+)
+def test_client_parses_cached_tokens(usage: dict[str, Any], expected: int) -> None:
+    parsed = OpenAIChatClient._parse({"choices": [{"message": {"content": "hi"}}], "usage": usage})
+    assert parsed.prompt_tokens == 10 and parsed.cached_tokens == expected
+    no_usage = OpenAIChatClient._parse({"choices": [{"message": {"content": "hi"}}]})
+    assert no_usage.cached_tokens == 0
+
+
+async def test_loop_accumulates_cached_tokens() -> None:
+    async def noop(args: AddArgs) -> str:
+        return "ok"
+
+    def answer(messages: list[Message], tools: list[dict[str, Any]]) -> LLMResponse:
+        response = call("noop", a=1, b=1) if len(messages) < 5 else call("noop", a=2, b=2)
+        return response.model_copy(update={"cached_tokens": 60})
+
+    result = await run_agent(
+        ScriptedLLM(answer),
+        model="m",
+        system="s",
+        user="u",
+        tools=[Tool("noop", "noop", AddArgs, noop, terminal=True)],
+    )
+    llm_steps = [s for s in result.steps if s.kind == "llm"]
+    assert llm_steps and all(s.cached_tokens == 60 for s in llm_steps)
+    assert result.cached_tokens == 60 * len(llm_steps)
+    assert result.prompt_tokens == 100 * len(llm_steps)  # unchanged meaning
+
+
+async def test_mission_persists_and_reports_cached_tokens(deps: Deps, operation: Operation) -> None:
+    team = scripted_team()
+    inner = team._script
+    assert callable(inner)
+
+    def cached(messages: list[Message], tools: list[dict[str, Any]]) -> LLMResponse:
+        return inner(messages, tools).model_copy(update={"cached_tokens": 40})
+
+    deps.llm = ScriptedLLM(cached)
+    deps.settings.engine.planner_debounce_s = 0.0
+    mission_id = await _mission(deps, operation)
+    await roles.run_intake(deps, operation, mission_id)
+    run = await run_mission(deps, operation, mission_id)
+    async with deps.sessions() as session:
+        steps = (
+            (await session.execute(select(AgentStepRow).where(AgentStepRow.kind == "llm")))
+            .scalars()
+            .all()
+        )
+    assert steps and all(s.cached_tokens == 40 for s in steps)
+    assert run.cached_tokens > 0 and run.cached_tokens <= run.prompt_tokens
+    assert (await mission_usage(deps, mission_id))[2] == sum(s.cached_tokens for s in steps)
+    report = await build_report(deps, operation, mission_id)  # may add reporter LLM steps
+    assert f"prompt {(await mission_usage(deps, mission_id))[0]} (cached " in report

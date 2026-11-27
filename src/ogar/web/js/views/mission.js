@@ -374,13 +374,13 @@ function traceTab(ctx, m) {
   return ui.loader(() => allSteps(m.mission.id), (steps) => {
     const roles = [...new Set(steps.map((s) => s.role))];
     const totals = {};
-    for (const s of steps) { totals[s.role] = totals[s.role] || { prompt: 0, completion: 0, steps: 0, failed: 0 }; totals[s.role].prompt += s.prompt_tokens; totals[s.role].completion += s.completion_tokens; totals[s.role].steps += 1; if (!s.ok) totals[s.role].failed += 1; }
+    for (const s of steps) { totals[s.role] = totals[s.role] || { prompt: 0, completion: 0, cached: 0, steps: 0, failed: 0 }; totals[s.role].prompt += s.prompt_tokens; totals[s.role].cached += s.cached_tokens || 0; totals[s.role].completion += s.completion_tokens; totals[s.role].steps += 1; if (!s.ok) totals[s.role].failed += 1; }
     const shown = steps.filter((s) => (!role || s.role === role) && (!intent || s.intent_id === intent));
     return [
       h("div", { class: "toolbar" },
         ui.segmented([{ value: "", label: t("filter.all"), count: steps.length }, ...roles.map((r) => ({ value: r, label: tk("agent", r), count: totals[r].steps }))], role, (value) => ctx.setQuery({ role: value }), t("trace.role")),
         intent ? h("span", { class: "chip" }, tk("kind", "intent"), " ", h("span", { class: "mono" }, short(intent)), h("button", { class: "ref", type: "button", "aria-label": t("action.clear"), onclick: () => ctx.setQuery({ intent: null }) }, "✕")) : null),
-      h("div", { class: "stats", style: { "margin-bottom": "12px" } }, roles.map((r) => ui.stat(tk("agent", r), `${fmt.compact(totals[r].prompt + totals[r].completion)}`, { title: t("trace.tokens_detail", { prompt: fmt.num(totals[r].prompt), completion: fmt.num(totals[r].completion), steps: totals[r].steps, failed: totals[r].failed }) }))),
+      h("div", { class: "stats", style: { "margin-bottom": "12px" } }, roles.map((r) => ui.stat(tk("agent", r), `${fmt.compact(totals[r].prompt + totals[r].completion)}`, { title: t("trace.tokens_detail", { prompt: fmt.num(totals[r].prompt), completion: fmt.num(totals[r].completion), cached: fmt.num(totals[r].cached), steps: totals[r].steps, failed: totals[r].failed }) }))),
       ui.note(t("trace.truncated"), "", "info"),
       h("div", { style: { "margin-top": "12px" } }, traceList(shown)),
     ];
@@ -466,7 +466,7 @@ function header(ctx, m, tab) {
       kicker: [ui.badge("mission", mission.status), h("span", { class: "chip" }, tk("input", mission.input_kind)), ui.actor(mission.created_by), ui.time(mission.created_at, "dt"),
         mission.window_from ? h("span", { class: "chip mono", title: t("mission.window") }, fmt.window(mission.window_from, mission.window_to)) : null,
         mission.parent_mission_id ? h("a", { class: "chip", href: ctx.hrefMission(mission.parent_mission_id), title: t("missions.rerun") }, icon("refresh"), t("mission.previous_run")) : null,
-        h("span", { class: "mono faint", title: t("trace.tokens_title") }, `${fmt.compact(tokens.prompt)} + ${fmt.compact(tokens.completion)} tok`)],
+        h("span", { class: "mono faint", title: t("trace.tokens_title") }, `${fmt.compact(tokens.prompt)} + ${fmt.compact(tokens.completion)} tok (${t("trace.cached", { n: fmt.compact(tokens.cached || 0) })})`)],
       actions: [ui.VERDICT_ORDER.filter((v) => counts[v]).map((v) => ui.badge("verdict", v, `${tk("verdict", v)} ${counts[v]}`)),
         m.of("gap").length ? h("span", { class: "badge tone-violet" }, icon("eyeoff"), tn("n.gaps", m.of("gap").length)) : null],
     }),

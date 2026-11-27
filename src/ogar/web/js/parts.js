@@ -105,6 +105,7 @@ export function traceList(steps) {
   return h("div", { class: "trace" }, runs.map((run) => {
     const prompt = run.steps.reduce((n, s) => n + s.prompt_tokens, 0);
     const completion = run.steps.reduce((n, s) => n + s.completion_tokens, 0);
+    const cached = run.steps.reduce((n, s) => n + (s.cached_tokens || 0), 0);
     const failed = run.steps.filter((s) => !s.ok).length;
     return h("details", { class: "trace-run", open: runs.length <= 3 },
       h("summary", { class: "row" },
@@ -113,7 +114,7 @@ export function traceList(steps) {
         h("span", { class: "muted" }, t("trace.steps", { n: run.steps.length })),
         failed ? ui.tag(t("trace.failed", { n: failed }), "red", "cross") : null,
         h("span", { class: "spacer" }),
-        h("span", { class: "mono faint", title: t("trace.tokens_title") }, `${fmt.compact(prompt)} + ${fmt.compact(completion)} tok`),
+        h("span", { class: "mono faint", title: t("trace.tokens_title") }, `${fmt.compact(prompt)} + ${fmt.compact(completion)} tok (${t("trace.cached", { n: fmt.compact(cached) })})`),
         ui.time(run.steps[0].created_at)),
       h("ol", { class: "trace-steps" }, run.steps.map((step) =>
         h("li", { class: ["trace-step", step.ok ? "" : "bad"] },
@@ -121,7 +122,7 @@ export function traceList(steps) {
             step.kind === "tool" ? h("span", { class: "chip mono" }, icon("arrowright"), step.tool_name) : h("span", { class: "chip" }, icon("chat"), "LLM"),
             step.ok ? null : ui.tag(t("trace.error"), "red", "cross"),
             h("span", { class: "spacer" }),
-            step.prompt_tokens || step.completion_tokens ? h("span", { class: "mono faint" }, `${fmt.num(step.prompt_tokens)} + ${fmt.num(step.completion_tokens)} tok`) : null,
+            step.prompt_tokens || step.completion_tokens ? h("span", { class: "mono faint" }, `${fmt.num(step.prompt_tokens)} + ${fmt.num(step.completion_tokens)} tok (${t("trace.cached", { n: fmt.num(step.cached_tokens || 0) })})`) : null,
             h("span", { class: "mono faint" }, fmt.ms(step.duration_ms)), h("span", { class: "mono faint" }, fmt.time(step.created_at))),
           step.tool_args && Object.keys(step.tool_args).length ? h("details", {}, h("summary", { class: "faint" }, t("trace.args")), ui.json(step.tool_args)) : null,
           step.text ? h("div", { class: "prose mono trace-text" }, step.text) : null))));

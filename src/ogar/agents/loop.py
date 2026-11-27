@@ -54,6 +54,7 @@ class Step:
     ok: bool = True
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    cached_tokens: int = 0
     duration_ms: int = 0
 
 
@@ -64,6 +65,7 @@ class AgentResult:
     steps: list[Step] = field(default_factory=list)
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    cached_tokens: int = 0
     stop_reason: str = "done"  # done | terminal | max_steps
     invalid_tool_calls: int = 0
 
@@ -125,12 +127,14 @@ async def run_agent(
         response = await llm.chat(model=model, messages=messages, tools=schemas, params=llm_params)
         result.prompt_tokens += response.prompt_tokens
         result.completion_tokens += response.completion_tokens
+        result.cached_tokens += response.cached_tokens
         await note(
             Step(
                 kind="llm",
                 text=response.content or response.reasoning[:2000],
                 prompt_tokens=response.prompt_tokens,
                 completion_tokens=response.completion_tokens,
+                cached_tokens=response.cached_tokens,
                 duration_ms=int((time.monotonic() - started) * 1000),
             )
         )

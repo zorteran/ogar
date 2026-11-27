@@ -142,6 +142,7 @@ class Deps:
                         ok=step.ok,
                         prompt_tokens=step.prompt_tokens,
                         completion_tokens=step.completion_tokens,
+                        cached_tokens=step.cached_tokens,
                         duration_ms=step.duration_ms,
                     )
                 )

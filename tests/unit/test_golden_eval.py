@@ -10,6 +10,7 @@ from typer.testing import CliRunner
 from ogar.cli.main import app
 from ogar.evals.golden import (
     GoldenHunt,
+    HuntAggregate,
     HuntScore,
     aggregate,
     compare,
@@ -265,3 +266,12 @@ def test_inventory_file_parses() -> None:
 
     hosts = parse_hosts((ROOT / "lab" / "inventory.txt").read_text())
     assert hosts == ["srv-02", "srv-03", "ws-01", "ws-02", "ws-07", "ws-11", "ws-15"]
+
+
+def test_new_tokens_is_derived_and_baseline_meaning_unchanged() -> None:
+    s = score("a", tokens=1000).model_copy(update={"cached_tokens": 600})
+    assert s.new_tokens == 1000 - 600
+    (agg,) = aggregate([s])
+    assert agg.mean_tokens == 1000 and agg.mean_new_tokens == 400
+    old = {k: v for k, v in agg.model_dump().items() if k != "mean_new_tokens"}
+    assert HuntAggregate.model_validate(old).mean_new_tokens == 0.0

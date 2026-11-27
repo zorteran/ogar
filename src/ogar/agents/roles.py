@@ -152,10 +152,19 @@ async def run_intake(deps: Deps, operation: Operation, mission_id: uuid.UUID) ->
 # ------------------------------------------------------------------ planner
 
 
+# Length caps on the planner's texts (see the note in worker_tools.py: target in the
+# description, looser cap in the schema).
+INTENT_CHARS = 800
+REASON_CHARS = 700
+SUMMARY_CHARS = 800
+
+
 class AssignIntentArgs(BaseModel):
     hypothesis_id: str = Field(description="8-char hypothesis id from the state.")
     description: str = Field(
-        description="One concrete question for a worker, with datasets to use."
+        max_length=INTENT_CHARS,
+        description="One concrete question for a worker, with datasets to use. About 450 "
+        "characters: the question and where to look, not how to query.",
     )
     profile: Literal["host", "network", "pcap", "cti"]
 
@@ -163,7 +172,11 @@ class AssignIntentArgs(BaseModel):
 class ConcludeArgs(BaseModel):
     hypothesis_id: str
     verdict: Literal["supported", "refuted", "inconclusive"]
-    reason: str = Field(description="Why, citing findings/observations by id.")
+    reason: str = Field(
+        max_length=REASON_CHARS,
+        description="Why, citing findings/observations by id. 1-3 sentences, about 400 "
+        "characters; the cited records hold the detail.",
+    )
 
 
 class TodoAddArgs(BaseModel):
@@ -176,7 +189,10 @@ class TodoDoneArgs(BaseModel):
 
 
 class CloseArgs(BaseModel):
-    summary: str = Field(description="2-4 sentences for the mission record.")
+    summary: str = Field(
+        max_length=SUMMARY_CHARS,
+        description="2-3 sentences, about 500 characters, for the mission record.",
+    )
 
 
 def render_state(snapshot: Snapshot, *, limit_chars: int = 9000) -> str:
@@ -410,6 +426,7 @@ async def run_worker(
         result.steps += wrap.steps
         result.prompt_tokens += wrap.prompt_tokens
         result.completion_tokens += wrap.completion_tokens
+        result.cached_tokens += wrap.cached_tokens
         result.invalid_tool_calls += wrap.invalid_tool_calls
     finish = next((s for s in reversed(result.steps) if s.tool_name == "finish" and s.ok), None)
     outcome = finish.text if finish else f"worker stopped without finishing ({result.stop_reason})"

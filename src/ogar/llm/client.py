@@ -41,6 +41,8 @@ class LLMResponse(BaseModel):
     reasoning: str = ""
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    #: prompt tokens served from the server's prefix cache (subset of prompt_tokens)
+    cached_tokens: int = 0
 
 
 Message = dict[str, Any]
@@ -129,10 +131,22 @@ class OpenAIChatClient:
             reasoning=message.get("reasoning_content") or message.get("reasoning") or "",
             prompt_tokens=int(usage.get("prompt_tokens", 0)),
             completion_tokens=int(usage.get("completion_tokens", 0)),
+            cached_tokens=_cached_tokens(usage),
         )
 
     async def aclose(self) -> None:
         await self._http.aclose()
+
+
+def _cached_tokens(usage: Any) -> int:
+    """`usage.prompt_tokens_details.cached_tokens`; absent, null or malformed counts as 0."""
+    details = usage.get("prompt_tokens_details") if isinstance(usage, dict) else None
+    if not isinstance(details, dict):
+        return 0
+    value = details.get("cached_tokens")
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return 0
+    return max(int(value), 0)
 
 
 Script = Callable[[list[Message], list[dict[str, Any]]], LLMResponse]

@@ -526,7 +526,7 @@ async def _run_mission(
     target.write_text(report, encoding="utf-8")
     typer.echo(
         f"closed: wakes={run.planner_wakes} intents={run.intents_run} "
-        f"tokens={run.prompt_tokens}+{run.completion_tokens} "
+        f"tokens={run.prompt_tokens}+{run.completion_tokens} (cached {run.cached_tokens}) "
         f"invalid_tool_calls={run.invalid_tool_calls} forced_close={run.forced_close}"
     )
     for error in run.errors:

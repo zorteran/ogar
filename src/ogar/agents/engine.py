@@ -35,6 +35,7 @@ class MissionRun:
     intents_run: int = 0
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    cached_tokens: int = 0
     invalid_tool_calls: int = 0
     forced_close: bool = False
     errors: list[str] = field(default_factory=list)
@@ -42,6 +43,7 @@ class MissionRun:
     def add(self, result: AgentResult) -> None:
         self.prompt_tokens += result.prompt_tokens
         self.completion_tokens += result.completion_tokens
+        self.cached_tokens += result.cached_tokens
         self.invalid_tool_calls += result.invalid_tool_calls
 
 

@@ -15,13 +15,13 @@ from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, computed_field, model_validator
 from sqlalchemy import select
 
 from ogar.agents import roles
 from ogar.agents.deps import Deps
 from ogar.agents.engine import run_mission
-from ogar.agents.reporter import build_report, mission_tokens
+from ogar.agents.reporter import build_report, mission_usage
 from ogar.db.models import QueryLedgerRow
 from ogar.domain.models import Actor, Operation
 from ogar.knowledge.models import MAX_EXPECTED, MAX_STATEMENT, Role, SubjectKind
@@ -82,6 +82,8 @@ class HuntScore(BaseModel):
     rejected_ratio: float
     prompt_tokens: int
     completion_tokens: int
+    #: prompt tokens served from the prefix cache (subset of prompt_tokens)
+    cached_tokens: int = 0
     invalid_tool_calls: int
     planner_wakes: int
     seconds: float
@@ -90,6 +92,12 @@ class HuntScore(BaseModel):
     error: str | None = None
     #: why the run failed (empty when it passed)
     reasons: list[str] = Field(default_factory=list)
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def new_tokens(self) -> int:
+        """Tokens actually computed: uncached prompt + completion."""
+        return self.prompt_tokens - self.cached_tokens + self.completion_tokens
 
 
 class HuntAggregate(BaseModel):
@@ -101,6 +109,8 @@ class HuntAggregate(BaseModel):
     mean_tokens: float
     min_tokens: int
     max_tokens: int
+    #: derived: mean of (prompt - cached + completion); 0 in baselines saved before caching was tracked
+    mean_new_tokens: float = 0.0
     mean_queries: float
     mean_rejected_ratio: float
     mean_seconds: float
@@ -254,7 +264,7 @@ async def _run_case(deps: Deps, operation: Operation, hunt: GoldenHunt) -> HuntS
             .all()
         )
     rejected = sum(1 for r in ledger if r.status.startswith("rejected"))
-    prompt_tokens, completion_tokens = await mission_tokens(deps, mission.id)
+    prompt_tokens, completion_tokens, cached_tokens = await mission_usage(deps, mission.id)
     return HuntScore(
         id=hunt.id,
         passed=verdict_ok and gap_ok and recall == 1.0 and error is None,
@@ -268,6 +278,7 @@ async def _run_case(deps: Deps, operation: Operation, hunt: GoldenHunt) -> HuntS
         rejected_ratio=round(rejected / len(ledger), 2) if ledger else 0.0,
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
+        cached_tokens=cached_tokens,
         invalid_tool_calls=invalid,
         planner_wakes=wakes,
         seconds=round(time.monotonic() - started, 1),
@@ -300,6 +311,7 @@ def aggregate(scores: list[HuntScore]) -> list[HuntAggregate]:
                 mean_tokens=round(_mean([float(t) for t in tokens]), 1),
                 min_tokens=min(tokens),
                 max_tokens=max(tokens),
+                mean_new_tokens=round(_mean([float(r.new_tokens) for r in runs]), 1),
                 mean_queries=round(_mean([float(r.queries) for r in runs]), 2),
                 mean_rejected_ratio=round(_mean([r.rejected_ratio for r in runs]), 3),
                 mean_seconds=round(_mean([r.seconds for r in runs]), 1),
@@ -400,13 +412,13 @@ def write_results(
 
 
 def render_table(scores: list[HuntScore]) -> str:
-    head = f"{'hunt':28} {'pass':5} {'verdicts':28} {'recall':6} {'q':>3} {'rej':>4} {'tokens':>9} {'sec':>6}"
+    head = f"{'hunt':28} {'pass':5} {'verdicts':28} {'recall':6} {'q':>3} {'rej':>4} {'tokens':>9} {'new':>9} {'sec':>6}"
     lines = [head, "-" * len(head)]
     for s in scores:
         lines.append(
             f"{s.id:28} {'PASS' if s.passed else 'FAIL':5} {','.join(s.verdicts)[:28]:28} "
             f"{s.recall:<6} {s.queries:>3} {s.rejected_ratio:>4} "
-            f"{s.prompt_tokens + s.completion_tokens:>9} {s.seconds:>6}"
+            f"{s.prompt_tokens + s.completion_tokens:>9} {s.new_tokens:>9} {s.seconds:>6}"
         )
     return "\n".join(lines)
 

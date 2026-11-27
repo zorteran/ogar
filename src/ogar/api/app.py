@@ -30,7 +30,7 @@ from ogar.actuator.service import ActionError
 from ogar.agents import mainagent, roles
 from ogar.agents.deps import Deps
 from ogar.agents.engine import run_mission
-from ogar.agents.reporter import build_report, mission_tokens
+from ogar.agents.reporter import build_report, mission_usage
 from ogar.backends.base import QueryLanguage, QueryRequest
 from ogar.config import get_settings
 from ogar.coverage import engine as coverage_engine
@@ -380,7 +380,7 @@ async def mission_state(request: Request, mission_id: uuid.UUID) -> dict[str, An
     deps = _deps(request)
     await _mission(deps, mission_id)
     snapshot = await deps.hunt.snapshot(mission_id)
-    prompt_tokens, completion_tokens = await mission_tokens(deps, mission_id)
+    prompt_tokens, completion_tokens, cached_tokens = await mission_usage(deps, mission_id)
     async with deps.sessions() as session:
         node_ids = [n.id for nodes in snapshot.nodes.values() for n in nodes]
         anchors = await store.anchors_of(session, node_ids)
@@ -404,7 +404,11 @@ async def mission_state(request: Request, mission_id: uuid.UUID) -> dict[str, An
             for a in anchors
         ],
         "todos": [_row(t) for t in snapshot.todos],
-        "tokens": {"prompt": prompt_tokens, "completion": completion_tokens},
+        "tokens": {
+            "prompt": prompt_tokens,
+            "completion": completion_tokens,
+            "cached": cached_tokens,
+        },
     }
 
 
@@ -953,6 +957,7 @@ async def operation_summary(request: Request, operation_id: uuid.UUID) -> dict[s
                 select(
                     func.coalesce(func.sum(AgentStepRow.prompt_tokens), 0),
                     func.coalesce(func.sum(AgentStepRow.completion_tokens), 0),
+                    func.coalesce(func.sum(AgentStepRow.cached_tokens), 0),
                 ).where(AgentStepRow.operation_id == operation_id)
             )
         ).one()
@@ -978,7 +983,11 @@ async def operation_summary(request: Request, operation_id: uuid.UUID) -> dict[s
         "ledger": {status: count for status, count in ledger},
         "ledger_incomplete": incomplete,
         "actions": {status: count for status, count in actions},
-        "tokens": {"prompt": int(tokens[0]), "completion": int(tokens[1])},
+        "tokens": {
+            "prompt": int(tokens[0]),
+            "completion": int(tokens[1]),
+            "cached": int(tokens[2]),
+        },
         "per_mission": per_mission,
     }
 
