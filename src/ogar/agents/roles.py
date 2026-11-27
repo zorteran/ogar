@@ -420,6 +420,7 @@ async def run_worker(
     )
     ctx = WorkerContext(deps, operation, mission_id, intent_id, window)
     hyp = next(h for h in snapshot.of("hypothesis") if str(h.id) == intent.hypothesis_id)
+    ctx.hypothesis_hosts = [str(h) for h in hyp.props.get("hosts") or []]
     scope = operation.scope
     cards = await ctx.field_cards(list(hyp.props["data_sources"]))
     query_from = ", ".join(scope.index_patterns)

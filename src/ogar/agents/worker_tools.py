@@ -180,6 +180,9 @@ class WorkerContext:
     ) -> None:
         #: mission-level time window (re-runs, recurring hunts); None = the operation window
         self.window = window
+        #: hosts the intent's hypothesis names (set by the worker role); fact matching falls
+        #: back to them for a finding recorded without entities
+        self.hypothesis_hosts: list[str] = []
         self.deps = deps
         self.operation = operation
         self.mission_id = mission_id
@@ -1467,7 +1470,10 @@ def build_worker_tools(ctx: WorkerContext, profile: str) -> list[Tool]:
     async def record_finding(args: FindingArgs) -> str:
         # which analyst facts apply to the finding's entities is decided here, by code
         try:
-            matched = await ctx.deps.knowledge.facts_for(ctx.operation.environment, args.entities)
+            # a finding recorded without entities is still about the hosts its hypothesis
+            # names (an alert triage is scoped to the alerting host): match facts on those
+            subjects = args.entities or ctx.hypothesis_hosts
+            matched = await ctx.deps.knowledge.facts_for(ctx.operation.environment, subjects)
         except Exception:
             log.warning("known-assets lookup failed for a finding", exc_info=True)
             matched = []

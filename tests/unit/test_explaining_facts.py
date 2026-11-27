@@ -28,8 +28,8 @@ from ogar.graphs.kinds import (
 from ogar.hunt import alert_queue
 from ogar.hunt.service import short
 from ogar.knowledge.assessment import assess
-from ogar.knowledge.models import MatchedFact
-from ogar.knowledge.recurrence import PROPOSER, propose_recurring
+from ogar.knowledge.models import AssetInput, AssetKind, MatchedFact
+from ogar.knowledge.recurrence import PROPOSER, admin_like, propose_recurring
 from ogar.knowledge.service import KnowledgeError
 from tests.conftest import ANALYST
 from tests.unit.test_reviews_and_proposals import Hunt, _hunt
@@ -404,6 +404,11 @@ async def _recurring(
     deps: Deps, operation: Operation, days_ago: list[int], **kw: Any
 ) -> list[tuple[Hunt, uuid.UUID]]:
     out = []
+    if kw.pop("inventoried", True):  # only hosts the inventory knows are ever proposed
+        hosts = [e for e in kw.get("entities") or [HOST] if "/" not in e]
+        await deps.knowledge.upsert_assets(
+            ENV, [AssetInput(kind=AssetKind.HOST, key=h) for h in hosts], actor=ANALYST
+        )
     for i, ago in enumerate(days_ago):
         hunt, fid = await _supported_hunt(deps, operation, f"run{i}", **kw)
         await _age(deps, hunt, ago)
@@ -515,3 +520,48 @@ async def test_the_triage_run_proposes_recurring_facts_and_survives_a_failure(
 
     monkeypatch.setattr(alert_queue, "propose_recurring", boom)
     assert await alert_queue._propose_recurring(deps, operation) == []  # logged, not raised
+
+
+async def test_recurrence_only_offers_inventoried_hosts(deps: Deps, operation: Operation) -> None:
+    """A word the model put among the entities, or a process name, is never a subject."""
+    await _recurring(
+        deps, operation, [1, 2, 3], entities=["spawn", "powershell.exe"], inventoried=False
+    )
+    got = await _propose(deps, operation)
+    assert got.proposed == [] and got.candidates == 0
+
+
+def test_only_administration_like_techniques_are_offered() -> None:
+    tactics = {
+        "T1021.006": frozenset({"lateral-movement"}),
+        "T1087.002": frozenset({"discovery"}),
+        "T1003.001": frozenset({"credential-access"}),
+        "T1053.005": frozenset({"execution", "persistence", "privilege-escalation"}),
+        "T9000": frozenset(),
+    }
+    assert admin_like(("T1021.006", "T1087.002"), tactics)
+    assert not admin_like(("T1021.006", "T1003.001"), tactics)  # one bad technique is enough
+    assert not admin_like(("T1053.005",), tactics)  # also a persistence technique
+    assert not admin_like(("T9000",), tactics) and not admin_like(("T1234",), tactics)
+
+
+async def test_a_finding_without_entities_is_matched_on_the_hosts_of_its_hypothesis(
+    deps: Deps, operation: Operation
+) -> None:
+    """An alert triage is scoped to the alerting host; the model may still record a finding
+    with no entities. Fact matching then falls back to the hypothesis' hosts."""
+    fact = await deps.knowledge.add_fact(
+        ENV, subject=HOST, role="other", statement="lab bot", actor=ANALYST,
+        explains_techniques=["T1059"],
+    )  # fmt: skip
+    hunt = await _hunt(deps, operation, "no entities")
+    hunt.ctx.hypothesis_hosts = [HOST]
+    await hunt.finding("bare finding", [], techniques=["T1059.001"])
+    (node,) = (await deps.hunt.snapshot(hunt.mission.id)).of("finding")
+    assert node.props["context_facts"] == [fact.ref] and node.props["explained_by"] == [fact.ref]
+    # entities given by the model win: the fallback is not added on top of them
+    other = await _hunt(deps, operation, "with entities")
+    other.ctx.hypothesis_hosts = [HOST]
+    await other.finding("named finding", ["some-other-host"], techniques=["T1059.001"])
+    (named,) = (await deps.hunt.snapshot(other.mission.id)).of("finding")
+    assert named.props["explained_by"] == []
