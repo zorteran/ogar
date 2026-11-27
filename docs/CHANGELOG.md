@@ -8,6 +8,36 @@ Testy: 277 jednostkowych/kontraktowych/architektury + 22 integracyjne; ruff i my
 Legenda weryfikacji: **LAB** = sprawdzone na labie z prawdziwym modelem i prawdziwymi usługami;
 **TEST** = tylko testy automatyczne (mock LLM / atrapa API).
 
+## Logowanie (konta lokalne, LDAP/AD) i emulacja na żywo — 2026-11-27
+
+Decyzja: [ADR-019](adr/ADR-019-konta-lokalne-i-ldap.md) (właściciel: konta lokalne + możliwość
+podpięcia LDAP/AD).
+
+- **Konta lokalne i sesje.** `services/accounts.py`: hasła `scrypt`, logowanie `POST /api/login`
+  → token sesji używany jak token API, `POST /api/logout`, blokada nazwy po 5 nieudanych próbach,
+  jednakowa odpowiedź i czas dla złej nazwy i złego hasła, audyt każdego logowania i odmowy.
+  Migracja 0010 (`user_account`, `login_session`). Tokeny API działają jak dotąd.
+- **LDAP / Active Directory** (`api.ldap`, `backends/directory`): wiązanie bezpośrednie albo
+  wyszukanie kontem tylko do odczytu, rola z grup, konto lokalne ma pierwszeństwo, niedostępny
+  katalog to osobny błąd (503), a nie „złe hasło". Konfiguracja odrzuca `ldap://` bez StartTLS.
+- **LAB (OpenLDAP w labie, profil `ldap`; ten sam obraz w testach integracyjnych):** logowanie
+  przez API trzech użytkowników katalogu — analityk, lead (wygrywa wyższa grupa), osoba spoza
+  zmapowanych grup (odmowa z jasnym komunikatem); złe hasło; wylogowanie; zatrzymany katalog →
+  503 i wpis `directory_unavailable` w audycie. Próby wstrzyknięcia w nazwie (filtr, DN), puste
+  hasło, niezaufany certyfikat przy StartTLS i LDAPS — odrzucone.
+  **Błąd znaleziony próbą na żywo:** prawdziwy serwer zgłasza złe hasło wyjątkiem, którego kod
+  nie obsługiwał, więc każde złe hasło wyglądało jak „katalog niedostępny" — atrapa katalogu
+  w testach jednostkowych tego nie pokazywała. Poprawione; pilnuje tego test integracyjny.
+  **Niesprawdzone:** prawdziwe Active Directory (UPN, `sAMAccountName`, grupy zagnieżdżone),
+  udane połączenie LDAPS z zaufanym certyfikatem (lab ma tylko samopodpisany).
+- **Emulacja: katalog Atomic Red Team i runner SSH — z TEST na LAB.**
+  `scripts/fetch_offline_bundle.sh --with-atomics | --atomics-only` pobiera same definicje testów
+  (YAML, bez binariów; commit zapisany w `atomics/COMMIT`). OGAR wczytał 1938 testów z 353
+  technik. `lab/setup_emulation_ssh.sh` stawia cel emulacji dostępny przez SSH z przypiętym
+  kluczem hosta. Test Atomic T1082 „Hostname Discovery" (`hostname`) zażądany dla hosta
+  `lab-victim-ssh`, zatwierdzony, wykonany przez SSH (kod wyjścia 0, wynik w akcji); host spoza
+  allowlisty odrzucony. Caldera nadal niezaimplementowana — Atomic Red Team pokrywa potrzebę.
+
 ## Praca codzienna z UI, profil zasobu, operacje, reguły progowe — 2026-11-27
 
 Decyzje: [ADR-017](adr/ADR-017-koszt-misji.md), [ADR-018](adr/ADR-018-profil-zasobu.md).

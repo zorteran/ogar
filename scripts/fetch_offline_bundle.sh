@@ -2,7 +2,8 @@
 # The ONLY place OGAR touches the internet. Run on a connected machine, carry the resulting
 # archive into the isolated network. Nothing at runtime downloads anything.
 #
-#   scripts/fetch_offline_bundle.sh [--no-images] [--platform linux/amd64|linux/arm64] [--out DIR]
+#   scripts/fetch_offline_bundle.sh [--no-images] [--with-atomics] [--platform linux/amd64|linux/arm64] [--out DIR]
+#   scripts/fetch_offline_bundle.sh --atomics-only [--out DIR]   add atomics/ to an existing bundle
 #
 # Defaults: --platform linux/amd64 (the isolated site), --out var/offline-bundle (or $OGAR_BUNDLE_DIR).
 # The wheelhouse and the saved container images are built for the TARGET platform, not for the
@@ -14,6 +15,8 @@
 #   images/*.tar                    container images for the target platform (docker load -i)
 #   images/IMAGES.txt               tag, platform and index digest of every saved image
 #   requirements.txt                pinned runtime dependencies (uv export)
+#   atomics/T*/T*.yaml              Atomic Red Team test definitions (--with-atomics; YAML only,
+#                                   commit in atomics/COMMIT; point emulation.atomics_path here)
 #   verify.sh                       checks SHA256SUMS (also usable at the isolated site)
 #   SHA256SUMS                      checksums of everything above
 set -euo pipefail
@@ -24,6 +27,12 @@ ELASTIC_VERSION="${ELASTIC_VERSION:-9.3.0}"
 OUT="${OGAR_BUNDLE_DIR:-var/offline-bundle}"
 PLATFORM="linux/amd64"
 WITH_IMAGES=1
+WITH_ATOMICS=0
+ATOMICS_ONLY=0
+# Atomic Red Team (MIT licence): test definitions only (no payload binaries); the commit that
+# was fetched is recorded in atomics/COMMIT. ATOMICS_REF takes a branch or a tag.
+ATOMICS_REPO="https://github.com/redcanaryco/atomic-red-team.git"
+ATOMICS_REF="${ATOMICS_REF:-master}"
 IMAGES=(
   "pgvector/pgvector:pg16"
   "python:3.12-slim"
@@ -38,6 +47,8 @@ IMAGES=(
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --no-images) WITH_IMAGES=0 ;;
+    --with-atomics) WITH_ATOMICS=1 ;;
+    --atomics-only) ATOMICS_ONLY=1 ;;
     --platform) PLATFORM="${2:?--platform needs a value}"; shift ;;
     --out) OUT="${2:?--out needs a value}"; shift ;;
     -h | --help) sed -n '2,20p' "$0"; exit 0 ;;
@@ -45,6 +56,37 @@ while [[ $# -gt 0 ]]; do
   esac
   shift
 done
+
+fetch_atomics() {
+  echo "== Atomic Red Team test definitions (${ATOMICS_REF})"
+  local tmp
+  tmp="$(mktemp -d)"
+  git clone --quiet --depth 1 --filter=blob:none --sparse --branch "$ATOMICS_REF" "$ATOMICS_REPO" "$tmp/art"
+  git -C "$tmp/art" sparse-checkout set --no-cone '/atomics/T*/T*.yaml' '/LICENSE.txt'
+  rm -rf "$OUT/atomics"
+  mkdir -p "$OUT/atomics"
+  (cd "$tmp/art/atomics" && find . -name 'T*.yaml' -path './T*/*' -print0 | xargs -0 -I{} cp --parents {} "$OLDPWD/$OUT/atomics/" 2>/dev/null) ||
+    (cd "$tmp/art/atomics" && find . -name 'T*.yaml' -path './T*/*' | while read -r f; do mkdir -p "$OLDPWD/$OUT/atomics/$(dirname "$f")"; cp "$f" "$OLDPWD/$OUT/atomics/$f"; done)
+  cp "$tmp/art/LICENSE.txt" "$OUT/atomics/LICENSE.txt"
+  git -C "$tmp/art" rev-parse HEAD > "$OUT/atomics/COMMIT"
+  rm -rf "$tmp"
+  echo "   $(find "$OUT/atomics" -name 'T*.yaml' | wc -l | tr -d ' ') technique files, commit $(cat "$OUT/atomics/COMMIT")"
+}
+
+write_checksums() {
+  cp scripts/verify_offline_bundle.sh "$OUT/verify.sh"
+  chmod +x "$OUT/verify.sh"
+  (cd "$OUT" && find . -type f ! -name SHA256SUMS -print0 | sort -z |
+    xargs -0 shasum -a 256 > SHA256SUMS)
+  "$OUT/verify.sh"
+}
+
+if [[ "$ATOMICS_ONLY" == 1 ]]; then
+  mkdir -p "$OUT"
+  fetch_atomics
+  write_checksums
+  exit 0
+fi
 
 case "$PLATFORM" in
   linux/amd64) PIP_PLATFORMS=(--platform manylinux2014_x86_64 --platform manylinux_2_28_x86_64) ;;
@@ -87,11 +129,8 @@ if [[ "$WITH_IMAGES" == 1 ]]; then
 fi
 
 echo "== checksums"
-cp scripts/verify_offline_bundle.sh "$OUT/verify.sh"
-chmod +x "$OUT/verify.sh"
-(cd "$OUT" && find . -type f ! -name SHA256SUMS -print0 | sort -z |
-  xargs -0 shasum -a 256 > SHA256SUMS)
-"$OUT/verify.sh"
+[[ "$WITH_ATOMICS" == 1 ]] && fetch_atomics
+write_checksums
 
 ARCHIVE="${OUT%/}.tar"
 COPYFILE_DISABLE=1 tar -cf "$ARCHIVE" -C "$(dirname "$OUT")" "$(basename "$OUT")"
