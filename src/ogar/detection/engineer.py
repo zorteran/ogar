@@ -468,7 +468,7 @@ async def engineer_detection(
             mission_id=mission_id,
         )
         await store.upsert_edges(session, [(finding.id, node_id, "promotes_to")], actor=ENGINEER)
-    return node_id, candidate
+    return node_id, candidate.model_copy(update={"source": source_name})
 
 
 def _evidence_lines(observations: list[Any], ledger: dict[str, QueryLedgerRow]) -> list[str]:

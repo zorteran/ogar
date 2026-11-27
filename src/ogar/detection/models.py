@@ -86,3 +86,5 @@ class Built(BaseModel):
     kibana_rule: dict[str, Any] | None = None
     validation: Validation
     backtest: Backtest
+    #: the source (connection) the rule was written and tested for; set by the engineer
+    source: str | None = None

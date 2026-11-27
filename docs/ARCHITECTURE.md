@@ -57,6 +57,19 @@ CLI / API (FastAPI) ──► services ──► Guard ──► SiemBackend / N
 | `ogar.memory` | pamięć huntów (embeddingi lub leksykalnie) |
 | `ogar.mcpserver`, `ogar.api`, `ogar.web`, `ogar.cli` | serwer MCP, API z RBAC i SSE, UI bez builda i bez zależności (ADR-014), CLI |
 
+### Zadania w tle i przegląd ustaleń (API)
+
+Praca, która była tylko w CLI, ma endpointy; wszystko idzie tymi samymi serwisami (SIEM wyłącznie
+przez guarda), a każdy start i koniec zadania zostawia wiersz w `audit_log` (`job.start`,
+`job.finish`) oraz zdarzenie operacji (`job.started`, `job.finished`).
+
+| Endpoint | Rola | Opis |
+|---|---|---|
+| `POST /api/operations/{id}/jobs` | analyst | start zadania; treść z polem `kind`: `ioc_sweep`, `baseline`, `detection`; 201 + zadanie, 409 gdy w operacji działają już 2 zadania |
+| `GET /api/operations/{id}/jobs`, `GET /api/jobs/{job}` | viewer | zadania operacji (najnowsze pierwsze; rejestr w pamięci, ostatnie 50 na operację) i pojedyncze zadanie: `status` `running`/`done`/`failed`, `result`, `error` |
+| `POST /api/operations/{id}/detections/{kandydat}/publish` | analyst | jak `ogar detection publish`: tylko tworzy wnioski w bramce zatwierdzeń, niczego nie wykonuje |
+| `GET /api/operations/{id}/findings?review=none\|confirmed\|false_positive\|benign\|any&limit=` | viewer | ustalenia ze wszystkich misji operacji z ostatnią oceną analityka lub `null` |
+
 ## 3. Potok guarda
 
 Kolejność jest stała. Każda próba — przyjęta czy nie — zostawia jeden wiersz w `query_ledger` i
