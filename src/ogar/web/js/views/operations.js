@@ -5,6 +5,8 @@ import { h, icon } from "../dom.js";
 import { fmt, t, tk, tn } from "../i18n.js";
 import * as router from "../router.js";
 import * as ui from "../ui.js";
+import { newOperationDialog, quickOperation } from "../wizard.js";
+import { windowText } from "../scope.js";
 
 function scopeLines(op) {
   const lines = [[t("scope.primary"), op.scope.index_patterns]];
@@ -30,7 +32,7 @@ function card(op) {
     h("div", { class: "row" }, h("h3", { class: "grow trunc" }, op.name), ui.classification(op.classification)),
     h("div", { class: "row wrapping" }, ui.tag(tk("phase", op.phase), "blue"), h("span", { class: "chip", title: t("ops.environment") }, icon("environment"), op.environment), op.team ? h("span", { class: "chip" }, icon("user"), op.team) : null),
     ui.kv([
-      [t("scope.window"), h("span", { class: "mono" }, `${fmt.day(op.scope.time_from)} → ${fmt.day(op.scope.time_to)}`)],
+      [t("scope.window"), h("span", { class: "mono" }, op.scope.window_days ? windowText(op.scope) : `${fmt.day(op.scope.time_from)} → ${fmt.day(op.scope.time_to)}`)],
       ...scopeLines(op).map(([name, patterns]) => [name, h("span", { class: "mono wrap" }, patterns.join(", "))]),
     ]),
     counts);
@@ -40,11 +42,16 @@ export function view(ctx) {
   const ops = [...ctx.ops].sort((a, b) => (a.created_at < b.created_at ? 1 : -1));
   const needle = (ctx.q.q || "").toLowerCase();
   const shown = ops.filter((op) => !needle || `${op.name} ${op.environment} ${op.phase} ${op.team || ""}`.toLowerCase().includes(needle));
+  const makeActions = () => [
+    ui.gated(ctx, "lead", ui.button(t("wiz.new"), { kind: "primary", glyph: "plus", onclick: () => newOperationDialog(ctx) })),
+    ui.gated(ctx, "lead", ui.button(t("wiz.quick"), { glyph: "play", title: t("wiz.quick_title"), onclick: () => quickOperation(ctx) })),
+    ui.linkButton(t("nav.sources"), router.href(["sources"]), { glyph: "database", title: t("ops.sources_title") }),
+  ];
   return [
-    ui.viewHead({ title: t("ops.title"), sub: t("ops.sub", { n: ops.length }) }),
+    ui.viewHead({ title: t("ops.title"), sub: t("ops.sub", { n: ops.length }), actions: makeActions() }),
     h("div", { class: "toolbar" }, ui.search(ctx.q.q, (q) => ctx.setQuery({ q }), t("ops.filter"))),
     !ops.length
-      ? ui.empty(t("ops.empty"), t("ops.empty_detail"), { icon: "operations", command: "ogar operation create --name <nazwa> --index 'logs-*' --from … --to …" })
+      ? ui.empty(t("ops.empty"), t("ops.empty_detail"), { icon: "operations", command: "ogar operation create --name <nazwa> --index 'logs-*' --from … --to …", action: h("div", { class: "row" }, makeActions().slice(0, 2)) })
       : !shown.length ? ui.empty(t("state.no_match"), null, { compact: true })
       : h("div", { class: "cards" }, shown.map(card)),
   ];

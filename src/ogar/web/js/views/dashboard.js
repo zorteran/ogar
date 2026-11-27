@@ -8,7 +8,9 @@ import { fmt, t, tk } from "../i18n.js";
 import { baselineDialog } from "../jobs.js";
 import { nodeText } from "../parts.js";
 import { reviewBadge } from "../review.js";
+import { windowText } from "../scope.js";
 import * as ui from "../ui.js";
+import { scopeDialog } from "../wizard.js";
 
 const VERDICT_TONE = { supported: "red", inconclusive: "amber", refuted: "green", testing: "blue", open: "grey" };
 const VERDICT_ICON = { supported: "diamond", inconclusive: "half", refuted: "circle", testing: "dots", open: "dots" };
@@ -63,21 +65,40 @@ function scopePanel(ctx) {
     return ui.panel(t("dash.scope"), [
       ui.kv([
         [t("scope.environment"), h("span", { class: "mono" }, ctx.op.environment)],
-        [t("scope.window"), h("span", { class: "mono" }, `${fmt.dt(scope.time_from)} → ${fmt.dt(scope.time_to)}`)],
+        [t("scope.window"), scope.window_days
+          ? h("span", { class: "col", style: { gap: "2px" } }, h("span", {}, windowText(scope)), h("span", { class: "mono faint" }, `${fmt.dt(scope.time_from)} → ${fmt.dt(scope.time_to)}`))
+          : h("span", { class: "mono" }, windowText(scope))],
         [t("scope.actions"), scope.allowed_actions && scope.allowed_actions.length ? h("span", { class: "row wrapping" }, scope.allowed_actions.map((a) => h("span", { class: "chip mono" }, a))) : h("span", { class: "muted" }, t("scope.read_only"))],
         [t("scope.limits"), h("span", { class: "mono muted" }, t("scope.limits_text", { rows: fmt.num(scope.limits.max_rows), timeout: scope.limits.timeout_s, intent: scope.limits.max_queries_per_intent, mission: scope.limits.max_queries_per_mission }))],
       ]),
-      h("div", { class: "table-wrap", style: { "margin-top": "12px" } }, h("table", { class: "data" },
-        h("thead", {}, h("tr", {}, h("th", { scope: "col" }, t("scope.source")), h("th", { scope: "col" }, t("scope.backend")), h("th", { scope: "col" }, t("scope.patterns")))),
-        h("tbody", {}, sources.map((src) => {
-          const list = patterns(src.name, src.primary);
-          return h("tr", {},
-            h("td", { class: "fit" }, h("span", { class: "row" }, h("span", { class: "mono" }, src.name), src.primary ? ui.tag(t("scope.primary_tag"), "accent") : null)),
-            h("td", { class: "fit" }, h("span", { class: "row" }, h("span", { class: "chip" }, src.kind), src.network ? h("span", { class: "chip", title: t("scope.network_title") }, "Arkime") : null)),
-            h("td", {}, list.length ? h("span", { class: "mono wrap" }, list.join(", ")) : h("span", { class: "muted" }, t("scope.out_of_scope"))));
-        })))),
-    ]);
+      h("ul", { class: "list", style: { "margin-top": "12px" }, "aria-label": t("scope.patterns") }, sources.map((src) => {
+        const list = patterns(src.name, src.primary);
+        return h("li", {}, h("div", { class: "grow col", style: { gap: "4px" } },
+          h("div", { class: "row wrapping" }, h("span", { class: "mono" }, src.name), src.primary ? ui.tag(t("scope.primary_tag"), "accent") : null, h("span", { class: "chip" }, src.kind), src.network ? h("span", { class: "chip", title: t("scope.network_title") }, "Arkime") : null),
+          list.length ? h("div", { class: "row wrapping", style: { gap: "4px" } }, list.map((p) => h("span", { class: "chip mono" }, p))) : h("span", { class: "muted" }, t("scope.out_of_scope"))));
+      })),
+    ], ui.gated(ctx, "lead", ui.button(t("scope.change"), { glyph: "field", onclick: () => scopeDialog(ctx) })));
   }, { lines: 4 });
+}
+
+function historyEntry(row) {
+  const d = row.detail || {};
+  const chips = (items, tone) => (items && items.length ? items.map((item) => h("span", { class: `chip mono fg-${tone}` }, item)) : []);
+  return h("li", { class: "top" },
+    h("div", { class: "grow col", style: { gap: "4px" } },
+      h("div", { class: "row wrapping" }, h("strong", {}, tk("scope.h", row.action === "operation.create" ? "create" : "change")), ui.actor(row.actor), ui.time(row.ts, "dt")),
+      d.reason ? h("div", { class: "prose wrap" }, d.reason) : null,
+      h("div", { class: "row wrapping", style: { gap: "4px" } },
+        chips(d.added, "amber").map((c) => { c.prepend("+ "); return c; }),
+        chips(d.removed, "green").map((c) => { c.prepend("− "); return c; }),
+        chips(d.actions_added, "amber").map((c) => { c.prepend(`${t("scope.actions")}: + `); return c; }),
+        chips(d.actions_removed, "green").map((c) => { c.prepend(`${t("scope.actions")}: − `); return c; })),
+      d.window && d.window[0] !== d.window[1] ? h("div", { class: "row wrapping faint" }, t("scope.window"), h("span", { class: "mono" }, d.window[0]), h("span", { "aria-hidden": "true" }, "→"), h("span", { class: "mono" }, d.window[1])) : null));
+}
+
+function scopeHistoryPanel(base) {
+  return ui.loader(() => api.get(`${base}/scope-history`, 0), (rows) =>
+    ui.panel(t("scope.history"), rows.length ? h("ul", { class: "list scope-history" }, rows.map(historyEntry)) : h("div", { class: "muted" }, t("scope.history_empty"))), { lines: 3 });
 }
 
 function unknown(value) {
@@ -187,6 +208,7 @@ export function view(ctx) {
         h("div", { class: "span-6" }, ledgerPanel(ctx, s))), { class: "span-12", lines: 6 }),
       h("div", { class: "span-6" }, scopePanel(ctx)),
       h("div", { class: "span-6" }, visibilityPanel(ctx, base)),
+      h("div", { class: "span-12" }, scopeHistoryPanel(base)),
       h("div", { class: "span-12" }, eventsPanel(ctx, base))),
   ];
 }

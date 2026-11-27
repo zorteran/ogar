@@ -149,6 +149,15 @@ export async function post(path, payload) {
   return body(response);
 }
 
+export async function put(path, payload) {
+  const response = await request(path, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload ?? {}),
+  });
+  return body(response);
+}
+
 export async function blob(path) {
   return (await request(path)).blob();
 }

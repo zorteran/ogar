@@ -32,8 +32,8 @@ OGAR nie prowadzi reagowania. UI niczego nie blokuje, nie izoluje i tego nie sug
 ## 3. Architektura informacji
 
 ```
-┌ pasek klauzuli (najwyższa klauzula na ekranie) ────────────────────────────────────────┐
-├ pasek górny: logo · operacja ▾ · okruszki · na żywo · Ctrl+K · PL/EN · motyw · rola ───┤
+┌ pasek klauzuli (tylko gdy `ui.classification_marks: true`; domyślnie go nie ma) ───────┐
+├ pasek górny: logo · operacja ▾ · okruszki · na żywo · Źródła · Ctrl+K · PL/EN · rola ──┤
 │ szyna        │ widok                                              │ szuflada szczegółów │
 │ nawigacji    │ (nagłówek, filtry, tabela / drzewo / graf)         │ (wiersz, węzeł,     │
 │              │                                                    │  dowód, akcja)      │
@@ -44,8 +44,9 @@ Wszystko poniżej poziomu „Operacje" dzieje się w kontekście jednej operacji
 
 | Ekran | Adres | Co na nim jest |
 |---|---|---|
-| Operacje | `#/` | karty operacji: faza, klauzula, środowisko, okno czasu, wzorce per źródło |
-| Pulpit operacji | `#/o/<op>` | faza i checklista, zakres per źródło, liczniki (hipotezy wg werdyktu, ustalenia wg wagi, luki wg rodzaju, ledger wg statusu), akcje oczekujące, sondy i klastry ze stanem, pokrycie hostów, ostatnie zdarzenia |
+| Operacje | `#/` | karty operacji: faza, środowisko, okno czasu, wzorce per źródło; przyciski „Nowa operacja”, „Szybka operacja”, „Źródła” |
+| Źródła | `#/sources` | źródła instancji pogrupowane wg środowiska: adres, klucz i CA (zapisany / brak), Kibana, Arkime, wersja i autor zmiany; dodaj, edytuj, wyłącz, sprawdź połączenie (sekcja 5c) |
+| Pulpit operacji | `#/o/<op>` | faza i checklista, zakres per źródło (okno ruchome „ostatnie N dni” albo dwie daty, dozwolone akcje, „Zmień zakres”) i historia zakresu, liczniki (hipotezy wg werdyktu, ustalenia wg wagi, luki wg rodzaju, ledger wg statusu), akcje oczekujące, sondy i klastry ze stanem, pokrycie hostów, ostatnie zdarzenia |
 | Misje | `#/o/<op>/missions?tab=findings&review=` | zakładki: **Misje** (tabela z licznikami werdyktów, ustaleń i luk; nowa misja) i **Ustalenia do oceny** (kolejka ustaleń całej operacji z filtrem oceny; przy zakładce liczba nieocenionych) |
 | Misja | `#/o/<op>/m/<id>?tab=…&n=<węzeł>` | zakładki: **Hunt** (drzewo hipoteza → intencja → obserwacja, ustalenia, luki, tropy), **Graf** (SVG), **Ledger**, **Ślad** agentów, **Raport**, **Czat**; szuflada węzła z dowodem |
 | Ledger | `#/o/<op>/ledger?status=&source=&mission=&incomplete=&q=&row=` | każde zapytanie: status, źródło, niepełne klastry, powód odrzucenia, dowód, link do Kibany |
@@ -105,9 +106,14 @@ Fiolet jest zarezerwowany dla **braku widoczności** (luki, niepełne klastry, a
 Hipoteza `nierozstrzygnięta` z luką pokazuje obok werdyktu fioletowy znacznik luki; nigdy nie
 wygląda jak „odrzucona".
 
-**Klauzula.** Pasek na samej górze pokazuje najwyższą klauzulę obiektów na ekranie; każdy
-panel szczegółów i każda karta operacji ma własny znacznik klauzuli. Poziomy pochodzą z
-konfiguracji (`classification.levels`), kolor rośnie z indeksem poziomu.
+**Klauzula.** Domyślnie UI nie pokazuje klauzul: ani paska na górze, ani znaczników na
+operacjach, misjach, ustaleniach, faktach i raportach, ani kolumn klauzuli w tabelach (dane i
+klucze i18n zostają). Włącza je `ui.classification_marks: true` (pole `classification_marks`
+w `GET /api/session`); decyduje o tym jedno miejsce, `ui.js` (`setClassificationMarks`,
+`classification()`, `classificationMarks()`). Po włączeniu pasek na samej górze pokazuje
+najwyższą klauzulę obiektów na ekranie, a każdy panel szczegółów i każda karta operacji ma własny
+znacznik. Poziomy pochodzą z konfiguracji (`classification.levels`), kolor rośnie z indeksem
+poziomu. Wyłączony pasek nie zostawia pustego miejsca (`hidden`, wiersz siatki ma wysokość 0).
 
 ## 5. Zasady interakcji
 
@@ -118,6 +124,7 @@ konfiguracji (`classification.levels`), kolor rośnie z indeksem poziomu.
 | `Ctrl/⌘+K` | paleta poleceń: operacje, ekrany, misje, akcje, przełączniki |
 | `g` potem `d m l a t c e k i r q` | pulpit, misje, ledger, akcje, detekcje, pokrycie, środowisko, wiedza, wywiad, raporty, jakość |
 | `g o` | lista operacji |
+| `g s` | źródła |
 | `j` / `k`, `↓` / `↑` | następny / poprzedni wiersz lub węzeł |
 | `Enter` | otwórz zaznaczony (szuflada albo ekran) |
 | `Esc` | zamknij szufladę / okno / paletę |
@@ -144,7 +151,8 @@ odświeża dane misji (jedno odświeżenie na serię) i dopisuje się do osi zda
 operacji odpytuje `/events` co 5 s, gdy karta jest widoczna. Wskaźnik „na żywo" w pasku
 górnym; aktualizacje nie przesuwają przewinięcia ani fokusu i są ogłaszane w `aria-live`.
 
-**Zapisy.** Tylko istniejące endpointy z RBAC: nowa misja, notatka/wskazówka, trop, fakt,
+**Zapisy.** Tylko istniejące endpointy z RBAC: źródło (dodanie, zmiana, wyłączenie; admin),
+nowa operacja i zmiana zakresu (lead), nowa misja, notatka/wskazówka, trop, fakt,
 ocena ustalenia, decyzja o propozycji faktu, decyzja o akcji, wiadomość czatu, zadania
 (sweep IOC, baseline, detekcja) i żądanie publikacji detekcji (sekcja 5b). Przycisk, do którego rola nie wystarcza, jest widoczny, ale
 nieaktywny, z wyjaśnieniem wymaganej roli.
@@ -216,6 +224,56 @@ pusta (ślad zostaje w audycie, skutki w ledgerze i grafie).
   oczekiwane / wszystkie (z licznikami). Wiersz: waga, tytuł, misja, kiedy, ocena. Klik otwiera
   ustalenie w misji (`?n=`), gdzie działa panel i okno oceny z `review.js`; kolejka niczego nie
   ocenia sama. Limit API (1000) jest sygnalizowany notatką.
+
+### 5c. Źródła i operacje klikane w UI (ADR-020)
+
+Konfiguracja jako plik (YAML, CLI) zostaje granicą i punktem wyjścia, ale nie jest jedyną drogą:
+źródła i operacje można zdefiniować w UI. Źródła należą do instancji, więc ekran **Źródła**
+(`#/sources`, `js/views/sources.js`) jest osiągalny bez wybranej operacji: przycisk „Źródła” na
+liście operacji i w pasku górnym, pozycja w palecie poleceń, skrót `g s`. Nie ma pozycji w szynie
+operacji.
+
+- **Lista.** Źródła pogrupowane wg środowiska; na źródło: nazwa, rodzaj, znacznik „główne”,
+  pochodzenie, włączone / wyłączone, adres, weryfikacja TLS (wyłączona jest bursztynowa), czy jest
+  zapisany klucz i certyfikat CA, tryb zapytań do klastrów zdalnych, Kibana, Arkime, wersja i kto
+  zmienił ostatnio. **Klucza nigdy się nie pokazuje ani nie pobiera** — API mówi tylko, czy jest.
+- **Źródła z pliku konfiguracyjnego** są tylko do odczytu (bez „Edytuj” i „Wyłącz”, z podpowiedzią,
+  że zmienia się je w pliku); „Sprawdź połączenie” działa także na nich.
+- **Dodaj / Edytuj** (rola `admin`): okno z adresem, środowiskiem, rodzajem, znacznikiem źródła
+  głównego, kluczem, CA (PEM), Kibaną, trybem zapytań zdalnych i Arkime. Przy edycji pole klucza
+  (i hasła Arkime) jest puste z podpowiedzią „zostaw puste, żeby zachować zapisany klucz”; wpisanie
+  wartości to rotacja. Zapis nie wymaga udanego testu, ale gdy ostatni test **tych samych wartości**
+  się nie powiódł, pierwszy klik „Zapisz” pokazuje błąd i zmienia przycisk na „Zapisz mimo błędu”
+  (zmiana dowolnego pola cofa to zapytanie). Po zapisie uwagi serwera (np. wyłączona weryfikacja
+  certyfikatu) pokazuje osobne okno.
+- **Wyłącz / Włącz** wysyła `PUT` z samym `enabled`; wyłączenie prosi o potwierdzenie.
+- **Sprawdź połączenie** (`js/probe.js`) — w oknie przed zapisem (`POST /api/sources/probe`, w
+  edycji z `name`, żeby użyć zapisanego klucza) i na istniejącym źródle (`GET
+  /api/sources/{name}/probe`, rola `lead`). Wynik: osiągalne albo tekst błędu; backend i języki
+  zapytań; zdalne klastry ze stanem połączenia; liczba zbiorów danych i dziesięć największych z
+  liczbą dokumentów z 30 dni; proponowane wzorce; uwagi jako ostrzeżenia. Test trwa kilka sekund,
+  więc ma wskaźnik pracy.
+- **Kreator „Nowa operacja”** (rola `lead`, `js/wizard.js`, lista operacji): (1) nazwa, zespół,
+  środowisko (wybór tylko gdy jest więcej niż jedno); (2) dane — dla każdego źródła środowiska
+  `GET /api/sources/{name}/probe` z osobnym wskaźnikiem, zbiory danych z liczbami jako kontekst,
+  **wzorce do zaznaczenia** oraz pole „zaawansowane” na wzorce wpisane ręcznie (przecinki lub nowe
+  linie); źródło główne jest wymagane i nie da się go pominąć, źródło, które nie odpowiada,
+  pokazuje błąd, „Ponów” i (poza głównym) „Pomiń to źródło”; (3) czas — „ostatnie N dni” (okno
+  ruchome, domyślnie 7) albo stałe od–do; (4) dozwolone akcje zapisujące z `action_kinds`, wszystkie
+  odznaczone, z jednym zdaniem, że każda akcja i tak wymaga zatwierdzenia; (5) podsumowanie i
+  „Utwórz operację”, po czym UI przechodzi do nowej operacji. Błędy serwera (409, 422) są w oknie.
+- **„Szybka operacja”** — jedno kliknięcie: `hunt-<rrrrmmdd-ggmm>` na pierwszym środowisku, wszystkie
+  wzorce zaproponowane przez sondy źródeł, ostatnie 7 dni, bez akcji zapisujących. To samo
+  `GET …/probe` i `POST /api/operations` co kreator; okno pokazuje postęp każdego kroku i błędy
+  (źródło poboczne, które nie odpowiada, jest pominięte z ostrzeżeniem; główne bez wzorców
+  kończy się komunikatem, że trzeba użyć kreatora).
+- **Zakres operacji** (Pulpit, panel „Zakres operacji”): środowisko, okno („ostatnie N dni (okno
+  ruchome)” z bieżącymi datami albo dwie daty), dozwolone akcje, limity i wzorce per źródło.
+  „Zmień zakres” (rola `lead`) otwiera te same wybieraki wypełnione obecnym zakresem; „Pokaż
+  zmiany” pokazuje, co dodaje, co usuwa (wzorce, akcje, okno), prosi o powód (co najmniej 3 znaki)
+  i dopiero „Zapisz zakres” wysyła `PUT …/scope`; bez zmian zapis jest nieaktywny. Pod spodem
+  panel „Historia zakresu” (`GET …/scope-history`): kto, kiedy, powód, dodane i usunięte.
+  Okno w historii podaje serwer po angielsku („last 7 days”).
 
 ## 6. Dostępność
 
@@ -292,6 +350,19 @@ Stany i układy: [pusta lista misji](assets/ui/empty-missions-dark.png),
   drugorzędne tabel schowane) i 820 px (szyna zwinięta do ikon, szuflada jako nakładka).
 - **Kontrast:** policzony dla tokenów w obu motywach: tekst i kolory semantyczne na każdej
   powierzchni oraz na własnym „miękkim" tle ≥ 4,5:1; obramowania kontrolek ≥ 3:1.
+
+### Źródła, kreator i zakres (ADR-020)
+
+Sprawdzone w przeglądarce na labie GOAD (serwer z kodem tego drzewa, tylko odczyt klastra):
+„Sprawdź połączenie” na źródle z pliku (osiągalne, zbiory danych z liczbami, ostrzeżenie o
+niewidocznych klastrach zdalnych jako uwaga); dodanie źródła zapisanego w UI (adres, klucz i CA
+wstawione bez wyświetlania), test przed zapisem, edycja na adres nieosiągalny — test pokazuje
+czytelny błąd, a „Zapisz” prosi o potwierdzenie — oraz wyłączenie; kreator (walidacja źródła
+głównego, zaznaczenie wzorca, okno ruchome, podsumowanie, utworzenie); „Szybka operacja”; zmiana
+zakresu (nowe wzorce, akcja, okno 7 → 14 dni, powód) z wpisem w historii; brak paska klauzuli i
+znaczników na każdym ekranie operacji i na liście operacji, bez przesunięcia układu. Włączenie
+`classification_marks` sprawdzono wywołaniem funkcji modułu (znacznik i pasek wracają), nie
+konfiguracją serwera.
 
 ### Czego nie sprawdzono na labie
 

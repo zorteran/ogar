@@ -41,7 +41,7 @@ function reportsPanel(ctx, focus, reports) {
     { label: t("intel.col.actors"), cls: "fit", render: (n) => ((n.props.actor_ids || []).length ? h("span", { class: "row wrapping" }, n.props.actor_ids.map((id) => h("span", { class: "chip mono" }, id))) : h("span", { class: "faint" }, "–")) },
     { label: t("intel.col.iocs"), cls: "fit num", sort: (n) => n.props.ioc_count || 0, render: (n) => fmt.num(n.props.ioc_count || 0) },
     { label: t("intel.col.added"), cls: "fit", sort: (n) => n.created_at, render: (n) => h("span", { class: "row" }, ui.actor(n.created_by), ui.time(n.created_at)) },
-    { label: t("intel.col.class"), cls: "fit", render: (n) => ui.classification(n.classification) },
+    ...(ui.classificationMarks() ? [{ label: t("intel.col.class"), cls: "fit", render: (n) => ui.classification(n.classification) }] : []),
   ];
   return ui.panel(t("intel.reports"), ui.table(columns, reports, {
     key: (n) => n.id, label: t("intel.reports"),

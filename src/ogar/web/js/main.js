@@ -21,6 +21,7 @@ import * as knowledgeView from "./views/knowledge.js";
 import * as intelView from "./views/intel.js";
 import * as reportsView from "./views/reports.js";
 import * as qualityView from "./views/quality.js";
+import * as sourcesView from "./views/sources.js";
 
 const ROLES = ["viewer", "analyst", "lead", "admin"];
 
@@ -43,6 +44,7 @@ const SCREENS = [
 // navigation with it (the offline banner covers data, the modules are already here).
 const VIEWS = {
   operations: operationsView,
+  sources: sourcesView,
   dashboard: dashboardView,
   missions: missionsView,
   mission: missionView,
@@ -109,11 +111,12 @@ async function toggleLang() {
 
 function resolve() {
   const { path, query } = router.parse();
+  if (path[0] === "sources") return { screen: "sources", path, query, op: null };
   if (path[0] !== "o" || !path[1]) return { screen: "operations", path, query, op: null };
   const op = app.ops.find((o) => o.name === path[1]) || null;
   if (path[2] === "m" && path[3]) return { screen: "mission", path, query, op, opName: path[1], missionId: path[3] };
   const screen = path[2] || "dashboard";
-  return { screen: screen in VIEWS && screen !== "operations" && screen !== "mission" ? screen : "unknown", path, query, op, opName: path[1] };
+  return { screen: screen in VIEWS && screen !== "operations" && screen !== "sources" && screen !== "mission" ? screen : "unknown", path, query, op, opName: path[1] };
 }
 
 function context(route) {
@@ -137,6 +140,12 @@ function context(route) {
     /** Drop cached GETs under a prefix and draw again (after a write or a live event). */
     // not guarded by current(): a write confirmed in a dialog outlives the render that opened it
     refresh: (prefix = "/api/") => { api.invalidate(prefix); render(); },
+    /** Operations changed (created, scope changed): reload the list the shell keeps, then draw again. */
+    reload: async () => {
+      api.invalidate("/api/");
+      app.ops = await api.get("/api/operations", 0);
+      render();
+    },
     drawer: (content) => {
       if (!current()) return;
       app.drawerSet = true;
@@ -198,8 +207,8 @@ function render() {
   app.lastPath = pathKey;
   app.drawerSet = false;
   app.wanted = new Set();
-  document.title = route.op ? `${route.op.name} · OGAR` : "OGAR";
-  $("app").classList.toggle("no-rail", route.screen === "operations");
+  document.title = route.op ? `${route.op.name} · OGAR` : route.screen === "sources" ? `${t("nav.sources")} · OGAR` : "OGAR";
+  $("app").classList.toggle("no-rail", route.screen === "operations" || route.screen === "sources");
   jobs.watch(route.op);
   paintTopbar(route);
   paintRail(route);
@@ -209,7 +218,7 @@ function render() {
   try {
     if (route.screen === "unknown") {
       node = ui.empty(t("state.not_found"), t("state.not_found_detail"), { icon: "warning", action: ui.linkButton(t("nav.operations"), "#/") });
-    } else if (route.screen !== "operations" && !route.op) {
+    } else if (route.screen !== "operations" && route.screen !== "sources" && !route.op) {
       node = ui.empty(t("state.no_operation", { name: route.opName }), t("state.no_operation_detail"), { icon: "warning", action: ui.linkButton(t("nav.operations"), "#/") });
     } else {
       node = VIEWS[route.screen].view(ctx);
@@ -246,7 +255,9 @@ function paintCrumbs(route) {
   const box = $("crumbs");
   if (!box) return;
   const parts = [];
-  if (route.op) {
+  if (route.screen === "sources") {
+    parts.push(h("span", { class: "sep", "aria-hidden": "true" }, "/"), h("span", { class: "here" }, t("nav.sources")));
+  } else if (route.op) {
     const screen = route.screen === "mission" ? "missions" : route.screen;
     parts.push(h("span", { class: "sep", "aria-hidden": "true" }, "/"));
     if (route.screen === "mission" || app.crumb) {
@@ -278,6 +289,7 @@ function paintTopbar(route) {
     h("nav", { class: "crumbs grow", id: "crumbs", "aria-label": t("nav.breadcrumb") }),
     route.op ? jobs.chip() : null,
     h("span", { class: "live", id: "live", role: "status" }),
+    h("a", { class: "btn", href: router.href(["sources"]), title: `${t("nav.sources")} (g s)`, "aria-current": route.screen === "sources" ? "page" : null }, icon("database"), h("span", { class: "topbar-optional" }, t("nav.sources"))),
     h("button", { class: "btn", type: "button", onclick: openPalette, title: t("palette.title") }, icon("search"), h("span", { class: "topbar-optional" }, t("palette.open")), h("kbd", {}, "Ctrl K")),
     ui.iconButton("lang", t("prefs.lang", { lang: lang() === "pl" ? "English" : "polski" }), { onclick: toggleLang }),
     ui.iconButton(document.documentElement.dataset.theme === "light" ? "moon" : "sun", t("prefs.theme"), { onclick: toggleTheme }),
@@ -343,6 +355,7 @@ async function paletteItems() {
   }
   for (const op of app.ops) items.push({ group: t("palette.operation"), label: op.name, hint: tk("phase", op.phase), run: () => router.go(["o", op.name]) });
   items.push({ group: t("palette.command"), label: t("nav.operations"), hint: "g o", run: () => router.go([]) });
+  items.push({ group: t("palette.command"), label: t("nav.sources"), hint: "g s", run: () => router.go(["sources"]) });
   items.push({ group: t("palette.command"), label: t("prefs.theme"), hint: "t", run: toggleTheme });
   items.push({ group: t("palette.command"), label: t("prefs.lang", { lang: lang() === "pl" ? "English" : "polski" }), hint: "L", run: toggleLang });
   items.push({ group: t("palette.command"), label: t("help.title"), hint: "?", run: openHelp });
@@ -386,7 +399,7 @@ async function openPalette() {
 function openHelp() {
   if (ui.dialogOpen()) return;
   const rows = [
-    ["Ctrl K", "help.palette"], ["g d m l a t c", "help.go1"], ["g e k i r q", "help.go2"], ["g o", "help.go_ops"],
+    ["Ctrl K", "help.palette"], ["g d m l a t c", "help.go1"], ["g e k i r q", "help.go2"], ["g o", "help.go_ops"], ["g s", "help.go_sources"],
     ["j  k", "help.move"], ["Enter", "help.open"], ["→  ←", "help.drawer_focus"], ["Esc", "help.close"], ["/", "help.filter"],
     ["[  ]", "help.tabs"], ["1 … 6", "help.tab_n"], ["t", "help.theme"], ["L", "help.lang"], ["?", "help.this"],
   ];
@@ -411,6 +424,7 @@ async function adoptSession(value) {
   api.setToken(value.trim());
   try {
     app.session = await api.get("/api/session", 0);
+    ui.setClassificationMarks(app.session.classification_marks);
     setTimeout(render, 0);
   } catch {
     /* the retried request reports the problem */
@@ -536,6 +550,7 @@ function onKey(event) {
     pendingG = 0;
     const key = event.key.toLowerCase();
     if (key === "o") { event.preventDefault(); router.go([]); return; }
+    if (key === "s") { event.preventDefault(); router.go(["sources"]); return; }
     const screen = SCREENS.find((s) => s.key === key);
     const route = resolve();
     if (screen && route.op) { event.preventDefault(); router.go(["o", route.op.name, screen.id === "dashboard" ? null : screen.id]); }
@@ -618,6 +633,7 @@ async function boot() {
     app.session = await api.get("/api/session", 0);
     if (!forcedLang && !pref("lang", null)) await setLang(app.session.language);
     ui.setClassificationLevels(app.session.classification.levels);
+    ui.setClassificationMarks(app.session.classification_marks);
     app.ops = await api.get("/api/operations", 0);
   } catch (error) {
     clear($("main"), ui.errorBox(error, () => location.reload()));
