@@ -91,4 +91,15 @@ Jedno wywołanie = jedna droga dla wszystkich celów; wyniki z dwóch dróg nie 
 - Stronicowanie `composite` to kilka żądań HTTP na jeden wiersz ledgera.
 - Te same zapytania w obu językach muszą dawać te same wiersze — pilnuje tego test parytetu na
   prawdziwym Elasticsearchu (`tests/integration/test_dsl_parity.py`).
-- OpenSearch mógłby używać tej samej koperty; nie jest to włączone (kierunek 6).
+- **OpenSearch używa tej samej koperty** (uzupełnienie 2026-11-27, zmierzone na OpenSearch 2.19.1).
+  Wykonanie koperty jest we wspólnym module `backends/search_envelope.py`; backend OpenSearch
+  deklaruje `QueryLanguage.DSL` obok PPL, a `EventService.uses_search` wybiera kopertę zawsze,
+  gdy backend nie ma ES|QL, ale ma kopertę (w tym dla celów lokalnych). Guard i builder bez zmian;
+  allowlista transportu OpenSearch już zawierała `POST /<cel>/_search`. Test parytetu
+  `tests/integration/test_dsl_parity_opensearch.py` porównuje ~70 przypadków koperty na OpenSearch
+  i Elasticsearch: wiersze równe, `KNOWN_DIFFERENCES` puste. Jedna różnica silnika jest
+  obsłużona w backendzie: `composite` OpenSearch liczy dokument raz na *wystąpienie* wartości dla
+  pól liczbowych, logicznych i dat (`sizes: [7, 7, 300]` → 2 trafienia w kubełku 7; Elasticsearch
+  liczy 1), więc dla kluczy nie-tekstowych backend poprawia liczności jednym zapytaniem `filters`
+  na stronę. Nie ma statusu per klaster (OpenSearch go nie zwraca), a wolnego PPL nie ma w
+  narzędziach workera.

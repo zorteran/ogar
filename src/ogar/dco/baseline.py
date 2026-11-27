@@ -19,7 +19,6 @@ from ogar.domain.models import Actor, Operation, QueryContext, TimeRange
 from ogar.graphs import store
 from ogar.graphs.kinds import Baseline, Graph, KeyTerrain, SourceBaseline
 from ogar.hunt.service import short
-from ogar.services.events import remote_aliases
 from ogar.services.query import SourceError
 
 BASELINER = Actor(type="system", id="baseline")
@@ -151,9 +150,8 @@ async def _compute_source(
         query = QUERIES.get(name)
         if query is None:
             if await deps.events.uses_search(ctx, src, targets, refused=refused):
-                clusters = await deps.events.blocked_clusters(operation, src, targets)
-                named = clusters or sorted(remote_aliases(targets))
-                into.skipped[name] = f"needs ES|QL, not available on {', '.join(named)}"
+                named = await deps.events.esql_unavailable_on(ctx, src, targets)
+                into.skipped[name] = f"needs ES|QL, not available on {named}"
                 continue
             outcome = await deps.events.esql(ctx, esql, source=src, time_range=window)
         else:
