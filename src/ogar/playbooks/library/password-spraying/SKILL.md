@@ -15,7 +15,7 @@ Many DIFFERENT target accounts failing from ONE source in a short window, with f
 {"dataset": "system.security", "filters": [{"field": "event.code", "op": "eq", "values": ["4625", "4771", "4776"]}], "group_by": ["host.name", "event.code", "source.ip"]}
 ```
 ```find_events
-{"dataset": "system.security", "filters": [{"field": "event.code", "op": "eq", "values": ["4625", "4771"]}], "group_by": ["source.ip", "user.name"], "limit": 100}
+{"dataset": "system.security", "filters": [{"field": "event.code", "op": "eq", "values": ["4625", "4771"]}], "group_by": ["source.ip", "user.name"]}
 ```
 
 ## Supports

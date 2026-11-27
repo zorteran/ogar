@@ -8,6 +8,37 @@ Testy: 277 jednostkowych/kontraktowych/architektury + 22 integracyjne; ruff i my
 Legenda weryfikacji: **LAB** = sprawdzone na labie z prawdziwym modelem i prawdziwymi usługami;
 **TEST** = tylko testy automatyczne (mock LLM / atrapa API).
 
+## Playbooki huntów w formacie skilli — 2026-11-27
+
+Decyzja: [ADR-021](adr/ADR-021-playbooki-huntow.md).
+
+- Pakiet `ogar.playbooks`: format `SKILL.md` (nagłówek zgodny ze standardem skilli, pola OGAR-a
+  pod `metadata.ogar`), loader z limitami, dobór przez program po technice ATT&CK, dostępnych
+  zestawach danych i profilu intencji, wstawienie do promptu workera z pominięciem zapytań
+  o pola, których w środowisku nie ma. Ślad w zdarzeniach misji, intencji i raporcie.
+  CLI `ogar playbook list | show | check`. Konfiguracja `playbooks.enabled | path |
+  max_per_intent`.
+- Biblioteka: 9 playbooków dla technik domeny Windows (zrzut LSASS, rozpoznanie AD, zaplanowane
+  zadanie, konto lokalne, klucz Run, usuwanie kopii w tle, zakodowany PowerShell, kerberoasting,
+  password spraying), pisanych pod faktyczne pola telemetrii Defenda i dziennika Security.
+- **LAB — pomiar na golden huntach GOAD** (6 huntów × 2 przebiegi, Qwen 3.5 27B, te same dane):
+
+  | | bez playbooków | z playbookami |
+  |---|---|---|
+  | zaliczone | 12/12 | 12/12 |
+  | wywołania narzędzi workera | 408 | 463 |
+  | w tym `find_events` / ręczny ES\|QL | 138 / 74 | 183 / 71 |
+  | nieudane wywołania narzędzi | 27 | 38 |
+  | suma średnich czasów huntów | 628 s | 668 s |
+
+  Playbooki były dobierane poprawnie (25 zastosowań, właściwy playbook do techniki). **Mierzalnej
+  korzyści nie ma:** trafność była maksymalna już bez nich, ręcznego ES|QL nie ubyło, a model
+  wykonywał podpowiedziane zapytania dodatkowo, nie zamiast własnych (+13% wywołań, +6% czasu).
+  Pojedyncze hunty różnią się w obie strony (zrzut LSASS 123 → 97 s, rozpoznanie AD
+  138 → 173 s), przy dwóch przebiegach to mieści się w rozrzucie. Ten zestaw nie rozstrzyga, czy
+  playbooki pomagają tam, gdzie model sam nie wie, czego szukać (kerberoasting, password
+  spraying) — takich scenariuszy w labie jeszcze nie było.
+
 ## Ataki w klonie GOAD, hunty na prawdziwych śladach, inwentaryzacja z AD — 2026-11-27
 
 - **Scenariusze ataków przez bramkę zatwierdzeń.** `ogar emulation scenario` (żądanie niezwiązane
