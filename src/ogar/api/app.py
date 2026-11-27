@@ -34,6 +34,7 @@ from ogar.agents.reporter import build_report, mission_usage
 from ogar.api import jobs
 from ogar.api import metrics as metrics_module
 from ogar.backends.base import BackendError, QueryLanguage, QueryRequest
+from ogar.backends.directory import LdapDirectory
 from ogar.config import get_settings
 from ogar.coverage import engine as coverage_engine
 from ogar.db.models import (
@@ -61,7 +62,7 @@ from ogar.hunt.service import HuntError, short
 from ogar.knowledge.models import AssetKind, AssetView, FactDraft, FactView
 from ogar.knowledge.reviews import ReviewError, ReviewResult, ReviewView
 from ogar.knowledge.service import KnowledgeError
-from ogar.services import auth, operations
+from ogar.services import accounts, auth, operations
 from ogar.services.query import SourceError
 from ogar.services.runtime import runtime
 
@@ -884,6 +885,67 @@ async def list_reviews(
 # except through the services the CLI uses for the same views.
 
 
+class LoginBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    username: str = Field(min_length=1, max_length=128)
+    password: str = Field(min_length=1, max_length=1024)
+
+
+def _login_state(request: Request) -> tuple[accounts.Throttle, LdapDirectory | None]:
+    state = request.app.state
+    if getattr(state, "login_throttle", None) is None:
+        state.login_throttle = accounts.Throttle()
+        ldap = _deps(request).settings.api.ldap
+        state.directory = LdapDirectory(ldap) if ldap is not None else None
+    return state.login_throttle, state.directory
+
+
+@app.post("/api/login")
+async def login(request: Request, body: LoginBody) -> dict[str, Any]:
+    """Sign in with a local account or, when configured, the directory. Returns a session token
+    to send as a bearer token. The reply never says which of name and password was wrong."""
+    deps = _deps(request)
+    throttle, directory = _login_state(request)
+    refused: auth.AuthError | None = None
+    async with deps.sessions() as session:
+        try:
+            result = await accounts.login(
+                session,
+                username=body.username,
+                password=body.password,
+                api=deps.settings.api,
+                throttle=throttle,
+                directory=directory,
+            )
+        except auth.AuthError as exc:
+            refused = exc
+        await session.commit()  # the audit row of a refused sign-in is kept as well
+    if isinstance(refused, accounts.LoginThrottledError):
+        raise HTTPException(status_code=429, detail=str(refused))
+    if isinstance(refused, accounts.DirectoryUnavailableError):
+        raise HTTPException(status_code=503, detail=str(refused))
+    if refused is not None:
+        raise HTTPException(status_code=401, detail=str(refused))
+    return {
+        "token": result.token,
+        "user": result.user,
+        "role": result.role,
+        "origin": result.origin,
+        "expires_at": result.expires_at,
+    }
+
+
+@app.post("/api/logout", status_code=204)
+async def logout(request: Request) -> Response:
+    """End the session whose token is presented (API tokens are not affected)."""
+    header = request.headers.get("authorization", "")
+    if header.lower().startswith("bearer "):
+        async with _deps(request).sessions() as session, session.begin():
+            await accounts.logout(session, header[7:].strip())
+    return Response(status_code=204)
+
+
 @app.get("/api/session")
 async def session_info(request: Request) -> dict[str, Any]:
     """Who the UI is talking as, and the instance settings it needs to render correctly."""
@@ -893,6 +955,7 @@ async def session_info(request: Request) -> dict[str, Any]:
         "actor": f"{actor.type}:{actor.id}",
         "role": role,
         "auth": settings.api.auth,
+        "directory": settings.api.ldap is not None,
         "language": settings.language,
         "classification": {
             "levels": list(settings.classification.levels),

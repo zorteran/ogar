@@ -232,11 +232,70 @@ class ClassificationConfig(BaseModel):
         return value
 
 
+class LdapConfig(BaseModel):
+    """Sign-in against an LDAP directory or Active Directory (ADR-019). Roles come from group
+    membership; a user in none of the mapped groups cannot sign in."""
+
+    #: ``ldaps://host:636`` (preferred) or ``ldap://host:389`` with ``start_tls``
+    url: str
+    start_tls: bool = False
+    #: CA bundle that signed the directory's certificate; None = the system trust store
+    ca_file: Path | None = None
+    #: lab only: allow ``ldap://`` without StartTLS (passwords cross the network in clear text)
+    allow_insecure: bool = False
+    timeout_s: float = 5.0
+    #: direct bind: the user's DN built from the login name, e.g.
+    #: ``uid={username},ou=people,dc=example,dc=internal`` or ``{username}@example.internal`` (AD)
+    user_dn_template: str | None = None
+    #: search-then-bind (when DNs cannot be derived): a read-only service account ...
+    bind_dn: str | None = None
+    bind_password: SecretStr | None = None
+    #: ... and where and how to find the user
+    user_search_base: str | None = None
+    user_filter: str = "(sAMAccountName={username})"
+    #: attribute of the user entry that lists group DNs
+    group_attribute: str = "memberOf"
+    #: role -> group DNs granting it; the highest matching role wins
+    role_groups: dict[Literal["viewer", "analyst", "lead", "admin"], list[str]] = Field(
+        default_factory=dict
+    )
+
+    @model_validator(mode="after")
+    def _check(self) -> LdapConfig:
+        scheme = self.url.split("://", 1)[0].lower()
+        if scheme not in ("ldap", "ldaps"):
+            raise ValueError("api.ldap.url must start with ldaps:// or ldap://")
+        if scheme == "ldap" and not self.start_tls and not self.allow_insecure:
+            raise ValueError(
+                "api.ldap: ldap:// without start_tls sends passwords in clear text; use ldaps://, "
+                "set start_tls: true, or (lab only) allow_insecure: true"
+            )
+        direct = self.user_dn_template is not None
+        search = self.user_search_base is not None
+        if direct == search:
+            raise ValueError(
+                "api.ldap: set exactly one of user_dn_template (direct bind) or "
+                "user_search_base (search, then bind)"
+            )
+        if direct and "{username}" not in (self.user_dn_template or ""):
+            raise ValueError("api.ldap.user_dn_template must contain {username}")
+        if search and "{username}" not in self.user_filter:
+            raise ValueError("api.ldap.user_filter must contain {username}")
+        if not any(self.role_groups.values()):
+            raise ValueError("api.ldap.role_groups maps no group to any role: nobody could sign in")
+        return self
+
+
 class ApiConfig(BaseModel):
     host: str = "127.0.0.1"
     port: int = 8787
-    #: token = every request needs a bearer token with a role; none = trusted localhost only
+    #: token = every request needs a bearer token with a role (an API token from `ogar user add`
+    #: or a session from /api/login); none = trusted localhost only
     auth: Literal["token", "none"] = "token"
+    #: lifetime of a signed-in session
+    session_hours: float = Field(default=12.0, gt=0, le=24 * 30)
+    #: optional directory sign-in next to local accounts
+    ldap: LdapConfig | None = None
     tls_cert: Path | None = None
     tls_key: Path | None = None
 

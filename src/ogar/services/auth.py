@@ -63,7 +63,14 @@ async def authenticate(session: AsyncSession, token: str) -> tuple[Actor, str]:
     row = (
         await session.execute(select(ApiTokenRow).where(ApiTokenRow.token_sha256 == _hash(token)))
     ).scalar_one_or_none()
-    if row is None or row.revoked:
-        raise AuthError("invalid or revoked token")
-    row.last_used_at = datetime.now(UTC)
-    return Actor(type="human", id=row.name), row.role
+    if row is not None and not row.revoked:
+        row.last_used_at = datetime.now(UTC)
+        return Actor(type="human", id=row.name), row.role
+    if token.startswith("ogs_"):  # a session from /api/login (ADR-019)
+        from ogar.services import accounts  # local import: accounts builds on this module
+
+        identity = await accounts.session_identity(session, token)
+        if identity is not None:
+            return identity
+        raise AuthError("session expired or signed out; sign in again")
+    raise AuthError("invalid or revoked token")
