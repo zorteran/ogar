@@ -71,7 +71,6 @@ odtwarzane w labie, poluzowanie reguły „wyjaśniony", triage alertów w croni
 - Trafność technik przypisywanych ustaleniom zależy od modelu (dziś tylko prompt).
 - Korekta treści ustalenia przez analityka (dziś tylko ocena z uzasadnieniem).
 - Krok „Raport" i publikacja / weryfikacja emulacji w panelu „Co dalej" nie mają śladu w danych.
-- Niestabilny test integracyjny `tests/integration/test_ldap.py::test_outages_are_outages_not_refusals`.
 - Trwałe usuwanie operacji z danymi (retencja): osobna decyzja, dziś tylko archiwizacja.
 - Operacja po samym discovery ma już wpisy w ledgerze, więc nie da się jej usunąć, tylko
   zarchiwizować: rozważyć, czy zapytania discovery mają blokować usuwanie.
