@@ -8,6 +8,32 @@ Testy: 277 jednostkowych/kontraktowych/architektury + 22 integracyjne; ruff i my
 Legenda weryfikacji: **LAB** = sprawdzone na labie z prawdziwym modelem i prawdziwymi usługami;
 **TEST** = tylko testy automatyczne (mock LLM / atrapa API).
 
+## Archiwum i usuwanie operacji, lista operacji jako tabela — 2026-11-28
+
+Pytanie właściciela: „co jeśli chcę usunąć albo zarchiwizować operację? i jest dużo kwadratów”.
+Opis UI: `docs/UX.md` §5h.
+
+- **Archiwum (migracja 0014):** `operation.archived_at / archived_by / archive_reason`.
+  `POST /api/operations/{id}/archive` (powód 3–500 znaków) i `/unarchive` (lead), CLI
+  `ogar operation archive|unarchive`, `operation list --archived|--all`. Odmowa `operation_busy`
+  (409, z `blockers`), gdy jest misja `running`, zadanie w toku albo wniosek `pending`.
+  Zarchiwizowana operacja jest **tylko do odczytu w warstwie usług** (`Operation.require_writable`,
+  kod `operation_archived`, 409): nowe misje i uruchomienie istniejącej, zapytania do SIEM/Arkime
+  (ledger), zadania, alerty (sync/triage), zakres, inwentarz, teren, fokus, fazy, wnioski i
+  decyzje o akcjach, praca nad detekcją, oceny ustaleń, notatki/tropy misji, harmonogramy
+  (`due_schedules` je pomija). Odczyt, raporty i eksporty działają.
+- **Usuwanie (tylko pusta operacja):** `DELETE /api/operations/{id}?confirm=<nazwa>` (admin);
+  409 `operation_not_empty` z liczbami, gdy są misje, wpisy ledgera, wnioski, kandydaci detekcji,
+  alerty z werdyktem, oceny ustaleń, wpisy pamięci albo harmonogramy. Usuwa wiersz i dane
+  środowiska tej operacji (graf); wpisy audytu zostają (`audit_log.operation_id` nigdy nie był
+  kluczem obcym, więc bez zmiany schematu). CLI `ogar operation delete <nazwa> --confirm <nazwa>`.
+- **UI:** tabela z sortowaniem, filtrami Aktywne/Zarchiwizowane/Wszystkie i środowiska,
+  przełącznik Tabela/Karty, menu wiersza (też na pulpicie), pasek „zarchiwizowana, tylko do
+  odczytu”, wyłączone przyciski zapisu. `GET /api/operations?archived=false|true|all` (domyślnie
+  aktywne), `GET /api/operations/overview` (liczby w jednym wywołaniu).
+
+**TEST** (testy jednostkowe + przeglądarka na serwerze z danymi testowymi); nie sprawdzano na labie.
+
 ## Przewodnik w UI: „co dalej", pomoc ekranów, samouczek — 2026-11-28
 
 Uwaga właściciela: „nie wiadomo za bardzo, co tam klikać". Opis: `docs/UX.md` §5g.

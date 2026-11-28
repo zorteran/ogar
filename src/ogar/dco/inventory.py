@@ -127,6 +127,7 @@ async def import_inventory_text(
 ) -> int:
     """Store the operation's own inventory from txt / CSV text (``ogar inventory import`` and
     the upload endpoint share this). ``source`` is the file name shown as the inventory's origin."""
+    operation.require_writable()
     hosts = parse_hosts(text)
     await store.upsert_nodes(
         session,

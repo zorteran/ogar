@@ -59,7 +59,8 @@ async def run_mission(deps: Deps, operation: Operation, mission_id: uuid.UUID) -
     """Run a mission to closure. Assumes intake already produced hypotheses.
 
     One driver per mission: raises ``MissionBusyError`` (before touching the mission) when
-    another process or task is already running it."""
+    another process or task is already running it. Not on an archived operation."""
+    operation.require_writable()
     async with mission_lease(deps.sessions, mission_id):
         return await _run_mission(deps, operation, mission_id)
 

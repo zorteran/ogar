@@ -245,13 +245,77 @@ export function external(label, url) {
   return h("a", { class: "btn small", href: url, target: "_blank", rel: "noopener noreferrer", title: t("action.opens_new_tab") }, icon("external"), label);
 }
 
-/** A write control that needs a role: visible but disabled with the reason when it is missing. */
-export function gated(ctx, role, node) {
-  if (ctx.can(role)) return node;
+/** An archived operation is read-only: the one question every write control asks. */
+export const isReadOnly = (op) => Boolean(op && op.archived_at);
+
+function disable(node, reason) {
   node.disabled = true;
   node.setAttribute("aria-disabled", "true");
-  node.title = t("rbac.needs", { role: tk("role", role) });
+  node.title = reason;
   return node;
+}
+
+/** A write control: visible but disabled with the reason when the role is missing or when the
+ *  operation on screen is archived (read-only). ``ignoreArchive`` is for what is not the
+ *  operation's own (environment facts, the unarchive button itself). */
+export function gated(ctx, role, node, { ignoreArchive = false } = {}) {
+  if (!ignoreArchive && isReadOnly(ctx.op)) return disable(node, t("archive.disabled"));
+  if (ctx.can(role)) return node;
+  return disable(node, t("rbac.needs", { role: tk("role", role) }));
+}
+
+/**
+ * Menu button ("...") with a small list of actions. ``items``: [{label, glyph, onclick, disabled,
+ * title, danger}] (null entries are skipped). The list is placed with fixed coordinates, so a
+ * table's own scrolling never clips it; Esc, a click outside, scrolling or Tab close it.
+ */
+export function menu(label, items, attrs = {}) {
+  const entries = items.filter(Boolean);
+  const list = h("ul", { class: "menu-list", role: "menu", "aria-label": label });
+  list.hidden = true;
+  const opener = h("button", { type: "button", class: ["btn ghost icon-only", attrs.class], title: label, "aria-label": label, "aria-haspopup": "menu", "aria-expanded": "false", dataset: attrs.dataset });
+  opener.append(icon("dots"));
+  const buttons = entries.map((item) => h("button", {
+    type: "button", role: "menuitem", class: ["menu-item", item.danger ? "danger" : ""], disabled: item.disabled ? true : null, title: item.title,
+    onclick: () => { close(); item.onclick(); },
+  }, item.glyph ? icon(item.glyph) : null, item.label));
+  for (const button of buttons) list.append(h("li", { role: "none" }, button));
+  const enabled = () => buttons.filter((b) => !b.disabled);
+  const outside = (event) => { if (!list.contains(event.target) && !opener.contains(event.target)) close(); };
+  function close(refocus = false) {
+    if (list.hidden) return;
+    list.hidden = true;
+    opener.setAttribute("aria-expanded", "false");
+    document.removeEventListener("mousedown", outside, true);
+    window.removeEventListener("scroll", closeQuietly, true);
+    window.removeEventListener("resize", closeQuietly);
+    if (refocus === true) opener.focus();
+  }
+  function closeQuietly() { close(false); }
+  function open() {
+    list.hidden = false;
+    opener.setAttribute("aria-expanded", "true");
+    const box = opener.getBoundingClientRect();
+    const height = list.offsetHeight;
+    const below = box.bottom + 4 + height <= window.innerHeight;
+    list.style.setProperty("top", `${Math.max(4, below ? box.bottom + 4 : box.top - 4 - height)}px`);
+    list.style.setProperty("left", `${Math.max(4, box.right - list.offsetWidth)}px`);
+    document.addEventListener("mousedown", outside, true);
+    window.addEventListener("scroll", closeQuietly, true);
+    window.addEventListener("resize", closeQuietly);
+    (enabled()[0] || opener).focus();
+  }
+  opener.addEventListener("click", (event) => { event.stopPropagation(); if (list.hidden) open(); else close(true); });
+  opener.addEventListener("keydown", (event) => { if (event.key === "ArrowDown" && list.hidden) { event.preventDefault(); open(); } });
+  list.addEventListener("keydown", (event) => {
+    const live = enabled();
+    const at = live.indexOf(document.activeElement);
+    if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); close(true); }
+    else if (event.key === "Tab") close();
+    else if (event.key === "ArrowDown") { event.preventDefault(); live[(at + 1) % live.length].focus(); }
+    else if (event.key === "ArrowUp") { event.preventDefault(); live[(at - 1 + live.length) % live.length].focus(); }
+  });
+  return h("span", { class: "menu" }, opener, list);
 }
 
 export function field(label, control, help) {

@@ -26,10 +26,17 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ogar.attack.stix_loader import TechniqueStatus, validate_technique_id
 from ogar.audit import log as audit
-from ogar.db.models import GraphNodeRow, MissionRow, PlannerTodoRow, QueryLedgerRow, as_utc
+from ogar.db.models import (
+    GraphNodeRow,
+    MissionRow,
+    OperationRow,
+    PlannerTodoRow,
+    QueryLedgerRow,
+    as_utc,
+)
 from ogar.db.session import SessionFactory
 from ogar.dco.inventory import find_inventory_node
-from ogar.domain.models import Actor, Operation, TimeRange
+from ogar.domain.models import Actor, Operation, OperationArchivedError, TimeRange
 from ogar.evidence.redact import clean_entities, clean_text
 from ogar.graphs import store
 from ogar.graphs.kinds import (
@@ -333,6 +340,25 @@ class HuntService:
             raise HuntError(f"mission {mission_id} not found")
         return mission
 
+    async def _writable_mission(self, session: AsyncSession, mission_id: uuid.UUID) -> MissionRow:
+        """The mission, for a write by a human: refused when its operation is archived."""
+        mission = await self._mission(session, mission_id)
+        archived_at = (
+            await session.execute(
+                select(OperationRow.archived_at, OperationRow.name).where(
+                    OperationRow.id == mission.operation_id
+                )
+            )
+        ).one_or_none()
+        if archived_at is not None and archived_at[0] is not None:
+            raise OperationArchivedError(archived_at[1])
+        return mission
+
+    async def assert_writable(self, mission_id: uuid.UUID) -> None:
+        """Raise ``OperationArchivedError`` when the mission's operation is archived."""
+        async with self._sessions() as session:
+            await self._writable_mission(session, mission_id)
+
     async def _resolve(
         self, session: AsyncSession, mission_id: uuid.UUID, kind: str, ref: str
     ) -> GraphNodeRow:
@@ -500,6 +526,7 @@ class HuntService:
         window: TimeRange | None = None,
         parent_mission_id: uuid.UUID | None = None,
     ) -> MissionRow:
+        operation.require_writable()
         scope = operation.scope
         if window is not None and (window.start < scope.time_from or window.end > scope.time_to):
             raise HuntError(
@@ -1377,7 +1404,7 @@ class HuntService:
         actor: Actor,
     ) -> None:
         async with self._sessions() as session, session.begin():
-            mission = await self._mission(session, mission_id)
+            mission = await self._writable_mission(session, mission_id)
             node = await self._resolve(session, mission_id, "lead", lead_ref)
             lead = Lead.model_validate(node.props)
             lead.status = status or lead.status
@@ -1399,7 +1426,7 @@ class HuntService:
     ) -> uuid.UUID:
         """Analyst note - a first-class node. ``hint=True`` also wakes the planner."""
         async with self._sessions() as session, session.begin():
-            mission = await self._mission(session, mission_id)
+            mission = await self._writable_mission(session, mission_id)
             note = Note(uid=uuid.uuid4().hex, text=text.strip(), author=str(actor))
             node_id = await self._put(session, mission, "note", note, actor)
             kind = "hint.added" if hint else "note.added"

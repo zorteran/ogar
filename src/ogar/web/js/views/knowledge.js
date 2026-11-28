@@ -226,8 +226,8 @@ function rejectDialog(ctx, env, fact) {
 }
 
 const proposalButtons = (ctx, env, fact, small = false) => [
-  ui.gated(ctx, "analyst", ui.button(t("knowledge.accept"), { glyph: small ? null : "check", class: small ? "small" : "", onclick: () => accept(ctx, env, fact) })),
-  ui.gated(ctx, "analyst", ui.button(t("knowledge.reject"), { glyph: small ? null : "blocked", class: small ? "small" : "", onclick: () => rejectDialog(ctx, env, fact) })),
+  ui.gated(ctx, "analyst", ui.button(t("knowledge.accept"), { glyph: small ? null : "check", class: small ? "small" : "", onclick: () => accept(ctx, env, fact) }), { ignoreArchive: true }),
+  ui.gated(ctx, "analyst", ui.button(t("knowledge.reject"), { glyph: small ? null : "blocked", class: small ? "small" : "", onclick: () => rejectDialog(ctx, env, fact) }), { ignoreArchive: true }),
 ];
 
 // ---------------------------------------------------------------- drawers
@@ -267,7 +267,7 @@ function factDrawer(ctx, env, fact, assets, close) {
           : h("div", { class: "muted" }, t("knowledge.no_matching_assets"))),
     ],
     actions: state === "proposed" ? proposalButtons(ctx, env, fact)
-      : closed ? null : ui.gated(ctx, "analyst", ui.button(t("knowledge.revoke"), { glyph: "blocked", onclick: () => revoke(ctx, env, fact) })),
+      : closed ? null : ui.gated(ctx, "analyst", ui.button(t("knowledge.revoke"), { glyph: "blocked", onclick: () => revoke(ctx, env, fact) }), { ignoreArchive: true }),
   }));
 }
 
@@ -303,7 +303,7 @@ function assetDrawer(ctx, env, asset, facts, close) {
             ui.time(f.created_at))))
           : h("div", { class: "muted" }, t("knowledge.no_facts_about"))),
     ],
-    actions: ui.gated(ctx, "analyst", ui.button(t("knowledge.add_about"), { glyph: "plus", onclick: () => addFactDialog(ctx, env, { subject: asset.key, kind: ASSET_TO_FACT_KIND[asset.kind] || "" }) })),
+    actions: ui.gated(ctx, "analyst", ui.button(t("knowledge.add_about"), { glyph: "plus", onclick: () => addFactDialog(ctx, env, { subject: asset.key, kind: ASSET_TO_FACT_KIND[asset.kind] || "" }) }), { ignoreArchive: true }),
   }));
 }
 
@@ -318,7 +318,7 @@ function factsTab(ctx, env, facts, assets) {
   const rows = facts
     .filter((f) => (state === "all" || factState(f) === state) && (!needle || factText(f).includes(needle)))
     .sort((a, b) => (a.created_at < b.created_at ? 1 : -1));
-  const addButton = ui.gated(ctx, "analyst", ui.button(t("knowledge.add"), { kind: "primary", glyph: "plus", onclick: () => addFactDialog(ctx, env), dataset: { fkey: "add-fact" } }));
+  const addButton = ui.gated(ctx, "analyst", ui.button(t("knowledge.add"), { kind: "primary", glyph: "plus", onclick: () => addFactDialog(ctx, env), dataset: { fkey: "add-fact" } }), { ignoreArchive: true });
 
   const toolbar = h("div", { class: "toolbar" },
     ui.search(q.q, (value) => ctx.setQuery({ q: value }), t("knowledge.filter_facts")),

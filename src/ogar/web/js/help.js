@@ -11,7 +11,7 @@ const MISSION_TABS = ["hunt", "graph", "ledger", "trace", "report", "chat"];
 
 /** screen id -> number of typical clicks and of terms (and the tabs it explains). */
 export const HELP = {
-  operations: { steps: 3, terms: 3 },
+  operations: { steps: 5, terms: 4 },
   sources: { steps: 3, terms: 1 },
   dashboard: { steps: 3, terms: 3 },
   missions: { steps: 3, terms: 3 },

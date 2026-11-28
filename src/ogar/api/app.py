@@ -71,7 +71,7 @@ from ogar.dco.inventory import coverage as inventory_coverage
 from ogar.detection import review as detection_review
 from ogar.detection.publish import PublishError, request_publication
 from ogar.detection.view import candidate_detail
-from ogar.domain.models import Actor, Operation, Scope, TimeRange
+from ogar.domain.models import Actor, Operation, OperationArchivedError, Scope, TimeRange
 from ogar.emulation import atomics as emulation_atomics
 from ogar.emulation.context import findings_emulation_context
 from ogar.emulation.context import mission_window as emulation_window
@@ -158,6 +158,29 @@ class CodedHTTPException(HTTPException):
 async def _coded_http_exception(request: Request, exc: CodedHTTPException) -> JSONResponse:
     return JSONResponse(
         status_code=exc.status_code, content={"detail": exc.detail, "code": exc.code}
+    )
+
+
+@app.exception_handler(OperationArchivedError)
+async def _operation_archived(request: Request, exc: OperationArchivedError) -> JSONResponse:
+    """Every write path of an archived operation ends here: 409 ``operation_archived``."""
+    return JSONResponse(status_code=409, content={"detail": str(exc), "code": exc.code})
+
+
+@app.exception_handler(operations.OperationBusyError)
+async def _operation_busy(request: Request, exc: operations.OperationBusyError) -> JSONResponse:
+    return JSONResponse(
+        status_code=409,
+        content={"detail": str(exc), "code": exc.code, "blockers": exc.blockers},
+    )
+
+
+@app.exception_handler(operations.OperationNotEmptyError)
+async def _operation_not_empty(
+    request: Request, exc: operations.OperationNotEmptyError
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=409, content={"detail": str(exc), "code": exc.code, "counts": exc.counts}
     )
 
 
@@ -336,10 +359,100 @@ async def metrics(request: Request) -> PlainTextResponse:
 
 
 @app.get("/api/operations")
-async def list_operations(request: Request) -> list[Operation]:
+async def list_operations(
+    request: Request, archived: Literal["false", "true", "all"] = "false"
+) -> list[Operation]:
+    """Operations in creation order. ``?archived=false`` (default) = active ones only,
+    ``true`` = archived only, ``all`` = both."""
+    await _authorize(request)
+    which: operations.ArchiveFilter = (
+        "active" if archived == "false" else "archived" if archived == "true" else "all"
+    )
+    async with _deps(request).sessions() as session:
+        return await operations.list_operations(session, which)
+
+
+@app.get("/api/operations/overview")
+async def operations_overview(request: Request) -> list[dict[str, Any]]:
+    """One row per operation (active and archived) with what the operations list shows:
+    ``{"id", "missions", "missions_running", "findings", "gaps", "pending_actions",
+    "last_activity"}`` - computed in a few grouped queries instead of one summary per
+    operation."""
     await _authorize(request)
     async with _deps(request).sessions() as session:
-        return await operations.list_operations(session)
+        return await operations.overview(session)
+
+
+class ArchiveBody(BaseModel):
+    reason: str = Field(min_length=3, max_length=500)
+
+
+@app.post("/api/operations/{operation_id}/archive")
+async def archive_operation_api(
+    request: Request, operation_id: uuid.UUID, body: ArchiveBody
+) -> Operation:
+    """Put an operation away (lead): read-only, reversible. 409 ``operation_busy`` (with
+    ``blockers``: running missions, running jobs, undecided action requests) while work is
+    going on, 409 ``already_archived``."""
+    actor = await _authorize(request, "lead")
+    deps = _deps(request)
+    running = [
+        {"id": str(j.id), "kind": j.kind}
+        for j in _registry(request).for_operation(operation_id)
+        if j.status == "running"
+    ]
+    try:
+        async with deps.sessions() as session, session.begin():
+            return await operations.archive_operation(
+                session, operation_id, reason=body.reason, actor=actor, jobs=running
+            )
+    except operations.OperationNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="operation not found") from exc
+    except operations.OperationStateError as exc:
+        raise CodedHTTPException(409, str(exc), exc.code) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.post("/api/operations/{operation_id}/unarchive")
+async def unarchive_operation_api(request: Request, operation_id: uuid.UUID) -> Operation:
+    actor = await _authorize(request, "lead")
+    try:
+        async with _deps(request).sessions() as session, session.begin():
+            return await operations.unarchive_operation(session, operation_id, actor=actor)
+    except operations.OperationNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="operation not found") from exc
+    except operations.OperationStateError as exc:
+        raise CodedHTTPException(409, str(exc), exc.code) from exc
+
+
+class DeleteBody(BaseModel):
+    confirm: str = ""
+
+
+@app.delete("/api/operations/{operation_id}")
+async def delete_operation_api(
+    request: Request,
+    operation_id: uuid.UUID,
+    confirm: str = Query(default="", max_length=200),
+    body: DeleteBody | None = None,
+) -> dict[str, Any]:
+    """Delete an EMPTY operation (admin). ``confirm`` (query or JSON body) must equal the
+    operation's name (422 ``confirmation_mismatch``); a non-empty one is 409
+    ``operation_not_empty`` with ``counts`` - archive it instead. Audit rows stay."""
+    actor = await _authorize(request, "admin")
+    try:
+        async with _deps(request).sessions() as session, session.begin():
+            return await operations.delete_operation(
+                session,
+                operation_id,
+                confirm=confirm or (body.confirm if body else ""),
+                actor=actor,
+            )
+    except operations.OperationNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="operation not found") from exc
+    except operations.ConfirmationError as exc:
+        raise CodedHTTPException(422, str(exc), "confirmation_mismatch") from exc
 
 
 @app.get("/api/environments")
@@ -582,6 +695,7 @@ async def change_scope(request: Request, operation_id: uuid.UUID, body: ScopeCha
     actor = await _authorize(request, "lead")
     deps = _deps(request)
     op = await _operation(deps, operation_id)
+    op.require_writable()  # before the body is looked at: the answer does not depend on it
     scope = _build_scope(deps, op.environment, body, limits=op.scope.limits)
     async with deps.sessions() as session, session.begin():
         return await operations.update_scope(
@@ -1047,6 +1161,7 @@ async def mission_chat(request: Request, mission_id: uuid.UUID, body: ChatBody) 
     deps = _deps(request)
     mission = await _mission(deps, mission_id)
     op = await _operation(deps, mission.operation_id)
+    op.require_writable()
     reply, actions = await mainagent.chat(deps, op, mission_id, body.message, analyst=actor)
     # actions: strings, plus {"kind": "follow_up", "title", "input_text"} on a finished mission
     return {"reply": reply, "actions": actions, "mission_status": mission.status}
@@ -1836,6 +1951,7 @@ async def set_detection_stage(
     actor = await _authorize(request, "analyst")
     deps = _deps(request)
     op = await _operation(deps, operation_id)
+    op.require_writable()
     node = await _operation_candidate(deps, op, candidate)
     props = await detection_review.set_stage(
         deps, node, body.stage, actor=actor, operation_id=op.id
@@ -2130,6 +2246,7 @@ async def put_focus(request: Request, operation_id: uuid.UUID, body: FocusBody) 
     actor = await _authorize(request, "analyst")
     deps = _deps(request)
     op = await _operation(deps, operation_id)
+    op.require_writable()
     actors = sorted({a.strip().upper() for a in body.actor_ids if a.strip()})
     techniques = sorted({t.strip().upper() for t in body.technique_ids if t.strip()})
     reports = sorted({r.strip().lower() for r in body.report_ids if r.strip()})

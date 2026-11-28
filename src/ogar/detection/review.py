@@ -248,6 +248,8 @@ async def set_stage(
 ) -> DetectionCandidate:
     """Move a detection through its lifecycle; the time of each stage is kept for lead-time
     metrics. With ``actor`` the change leaves an audit row."""
+    if candidate.mission_id is not None:  # an archived operation is read-only
+        await deps.hunt.assert_writable(candidate.mission_id)
     props = DetectionCandidate.model_validate(candidate.props)
     previous = props.stage
     props.stage = stage
@@ -280,6 +282,7 @@ async def add_feedback(
     actor: Actor,
 ) -> None:
     assert candidate.mission_id is not None
+    operation.require_writable()
     async with deps.sessions() as session, session.begin():
         await store.upsert_node(
             session,

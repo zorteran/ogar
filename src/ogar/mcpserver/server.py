@@ -28,9 +28,9 @@ from ogar.services.runtime import runtime
 MCP_ACTOR = Actor(type="agent", id="mcp-client")
 
 
-async def tool_list_operations(deps: Deps) -> list[dict[str, Any]]:
+async def tool_list_operations(deps: Deps, include_archived: bool = False) -> list[dict[str, Any]]:
     async with deps.sessions() as session:
-        ops = await operations.list_operations(session)
+        ops = await operations.list_operations(session, "all" if include_archived else "active")
     return [
         {
             "id": str(o.id),
@@ -41,6 +41,7 @@ async def tool_list_operations(deps: Deps) -> list[dict[str, Any]]:
             "index_patterns": o.scope.index_patterns,  # the primary source
             "sources": o.scope.sources,  # patterns of the other sources
             "window": [o.scope.time_from.isoformat(), o.scope.time_to.isoformat()],
+            "archived": o.archived,
         }
         for o in ops
     ]
@@ -143,10 +144,10 @@ def build_server(settings: Settings) -> MCPServer:
     )
 
     @server.tool()
-    async def list_operations() -> list[dict[str, Any]]:
-        """List operations (scope, phase, classification)."""
+    async def list_operations(include_archived: bool = False) -> list[dict[str, Any]]:
+        """List operations (scope, phase, classification); archived ones only on request."""
         async with runtime(settings) as deps:
-            return await tool_list_operations(deps)
+            return await tool_list_operations(deps, include_archived)
 
     @server.tool()
     async def create_mission(operation: str, input_text: str, run: bool = False) -> dict[str, Any]:

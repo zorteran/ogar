@@ -434,6 +434,32 @@ warstwy, wszystkie po polsku i angielsku, każdą da się zamknąć i żadna nie
 
 Bez zmian w API ani w kontrakcie danych; wszystko poza `src/ogar/web/` to ten opis i test.
 
+### 5h. Lista operacji: tabela, archiwum, usuwanie
+
+Przy dwudziestu operacjach (większość to skończone testy) siatka kart nie pozwala niczego
+odłożyć ani porównać. Zmiany:
+
+- **Tabela jako domyślny widok** (`js/views/operations.js`): nazwa (link), środowisko, faza,
+  okno czasu, misje (ze znacznikiem „aktywne”), ustalenia, luki, czeka na decyzję, ostatnia
+  aktywność, menu „⋯”. Domyślnie sortowanie po ostatniej aktywności, najnowsze u góry; nagłówki
+  sortują. Liczby przychodzą jednym wywołaniem `GET /api/operations/overview`. Karty zostają
+  jako przełącznik Tabela / Karty (wybór w `localStorage`). Nad tabelą: filtr tekstowy,
+  Aktywne (domyślnie) / Zarchiwizowane / Wszystkie i filtr środowiska (gdy jest więcej niż jedno).
+  Operacja ze środowiska, którego ta instancja nie obsługuje, ma szary znacznik „poza tą instancją”.
+- **Archiwum jest zwykłym sposobem odłożenia operacji** (`js/archive.js`): odwracalne, nic nie
+  ginie. „Archiwizuj…” pyta o powód (wymagany) i przy `operation_busy` pokazuje, co blokuje
+  (misje w toku, zadania, wnioski czekające na decyzję). Zarchiwizowana operacja jest tylko do
+  odczytu **w warstwie usług**, nie tylko w UI; interfejs pokazuje znacznik „zarchiwizowana”,
+  pasek „Zarchiwizowana <data> przez <kto>: <powód> — tylko do odczytu” z przyciskiem
+  „Przywróć z archiwum” (lead) i wyłącza przyciski zapisu jednym wspólnym miejscem
+  (`ui.gated` + `ui.isReadOnly`) z wyjaśnieniem w podpowiedzi. Panel „Od czego zacząć” zostaje
+  jedną linią. Przełącznik operacji w pasku górnym pokazuje aktywne (i bieżącą, jeśli jest w
+  archiwum). Raporty i eksporty działają dalej.
+- **Usuwanie jest celowo wąskie:** „Usuń…” pojawia się tylko przy operacji bez misji, wymaga
+  wpisania nazwy (admin) i wyjaśnia regułę; gdy serwer odmówi (`operation_not_empty`), pokazuje
+  liczby i proponuje archiwizację.
+- Menu „⋯” jest też w nagłówku pulpitu operacji. Na telefonie kolumny opcjonalne znikają.
+
 ## 6. Dostępność
 
 - Kontrast WCAG 2.1 AA w obu motywach: tekst ≥ 4,5:1, elementy graficzne i obramowania

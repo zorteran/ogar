@@ -190,6 +190,7 @@ async def add_schedule(
     window_hours: int,
     actor: Actor,
 ) -> HuntScheduleRow:
+    operation.require_writable()
     await deps.hunt.get_mission(mission_id)
     async with deps.sessions() as session, session.begin():
         row = HuntScheduleRow(
@@ -223,7 +224,10 @@ async def due_schedules(deps: Deps, now: datetime | None = None) -> list[HuntSch
         rows = (
             (
                 await session.execute(
-                    select(HuntScheduleRow).where(HuntScheduleRow.enabled.is_(True))
+                    select(HuntScheduleRow)
+                    .join(OperationRow, OperationRow.id == HuntScheduleRow.operation_id)
+                    # the schedules of an archived operation do not fire
+                    .where(HuntScheduleRow.enabled.is_(True), OperationRow.archived_at.is_(None))
                 )
             )
             .scalars()

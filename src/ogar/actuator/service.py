@@ -63,7 +63,9 @@ class Actuator:
         actor: Actor,
         mission_id: uuid.UUID | None = None,
     ) -> ActionRequestRow:
-        """Queue a write for approval. Raises :class:`ActionError` when it is not allowed."""
+        """Queue a write for approval. Raises :class:`ActionError` when it is not allowed
+        (and ``OperationArchivedError`` on an archived operation)."""
+        operation.require_writable()
         self._require_environment(operation)
         problem = None
         code = "action_error"
@@ -126,6 +128,7 @@ class Actuator:
     async def decide(
         self, operation: Operation, action_id: uuid.UUID, *, approve: bool, actor: Actor
     ) -> ActionRequestRow:
+        operation.require_writable()
         if actor.type != "human":
             raise ActionError("only a human can approve or reject an action", "human_required")
         if approve:

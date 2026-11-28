@@ -70,6 +70,7 @@ def parse_csv(text: str) -> tuple[list[NetworkSegment], list[KeyTerrain]]:
 async def import_terrain(
     session: AsyncSession, operation: Operation, path: Path, *, actor: Actor
 ) -> tuple[int, int]:
+    operation.require_writable()
     segments, terrain = parse_csv(path.read_text(encoding="utf-8"))
     for kind, items in (("network_segment", segments), ("key_terrain", terrain)):
         props: list[Props] = list(items)

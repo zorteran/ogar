@@ -120,6 +120,7 @@ async def advance(
 ) -> Phase:
     """Move to the next phase. Refused while the current phase has open items, unless forced
     (the force and its reason are audited)."""
+    operation.require_writable()
     index = ORDER.index(operation.phase)
     if index == len(ORDER) - 1:
         raise PhaseError("operation is already in its last phase")

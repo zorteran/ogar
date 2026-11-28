@@ -325,6 +325,7 @@ async def run_discovery(
     primary: str | None = None,
 ) -> DiscoverySummary:
     """Discover one source. ``source``/``primary`` default to the single legacy source."""
+    operation.require_writable()
     scope = operation.scope
     op_scope = str(operation.id)
     source_name = source or primary or DEFAULT_SOURCE

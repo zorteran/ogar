@@ -148,6 +148,7 @@ async def sync_inventory_from_directory(
 ) -> InventorySyncResult:
     """Read the configured directories (all, or the named ones) and update the operation's host
     inventory, the environment's assets and proposals for domain controllers."""
+    operation.require_writable()
     reader = reader or default_reader
     now = now or datetime.now(UTC)
     configured = deps.settings.inventory.directories

@@ -253,6 +253,7 @@ class NetworkService:
         expression: str,
         requested: TimeRange | None = None,
     ) -> None:
+        ctx.operation.require_writable()  # an archived operation is read-only: no new lookups
         scope = ctx.operation.scope
         try:
             if ctx.window is not None and requested is not None:

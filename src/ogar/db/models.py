@@ -52,6 +52,10 @@ class OperationRow(Base):
         String(64), default="default", server_default="default"
     )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    #: archived = put away, read-only (None = active); reversible, nothing is deleted
+    archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    archived_by: Mapped[str | None] = mapped_column(String(128))
+    archive_reason: Mapped[str | None] = mapped_column(String(500))
 
 
 class GraphNodeRow(Base):

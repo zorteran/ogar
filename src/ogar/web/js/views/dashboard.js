@@ -2,6 +2,7 @@
 // what waits for a human decision.
 
 import * as api from "../api.js";
+import * as archive from "../archive.js";
 import { inQueue } from "../alerts.js";
 import { emit } from "../bus.js";
 import { h, icon } from "../dom.js";
@@ -220,10 +221,11 @@ export function view(ctx) {
   return [
     ui.viewHead({
       title: op.name, classification: op.classification,
-      kicker: [h("span", {}, t("nav.dashboard")), ui.tag(tk("phase", op.phase), "blue"), h("span", { class: "chip" }, icon("environment"), op.environment), op.team ? h("span", { class: "chip" }, icon("user"), op.team) : null],
+      kicker: [h("span", {}, t("nav.dashboard")), ui.tag(tk("phase", op.phase), "blue"), archive.badge(op), h("span", { class: "chip" }, icon("environment"), op.environment), op.team ? h("span", { class: "chip" }, icon("user"), op.team) : null],
       actions: [
         ui.gated(ctx, "analyst", ui.button(t("jobs.baseline_run"), { glyph: "play", onclick: () => baselineDialog(ctx) })),
         ui.linkButton(t("nav.missions"), ctx.href("missions"), { glyph: "missions" }),
+        archive.menuLater(ctx, op),
       ],
     }),
     h("div", { class: "grid" },

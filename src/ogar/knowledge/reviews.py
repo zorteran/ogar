@@ -159,6 +159,7 @@ class ReviewService:
         """Record a review (and, optionally, the fact proposals the analyst chose) in one
         transaction, with audit rows. Only a human may review: an agent cannot explain away
         its own finding."""
+        operation.require_writable()
         if actor.type != "human":
             raise ReviewError(f"only a human may review a finding (got {actor})")
         if verdict not in VERDICTS:
