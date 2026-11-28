@@ -308,6 +308,36 @@ def asset_profile_key(entity: str, label: str) -> str:
 AlertGroupKind = Literal["detection_engine", "sensor", "log_rule"]
 AlertGroupState = Literal["new", "triaging", "triaged", "failed"]
 AlertVerdict = Literal["true_positive", "explained", "false_positive", "needs_review"]
+#: ADR-026: what the deterministic first sieve decided about a group (not a verdict)
+Disposition = Literal["emulation", "known_incident", "expected", "recurring", "to_triage"]
+#: in rule order: the first rule that matches wins
+DISPOSITIONS: tuple[Disposition, ...] = (
+    "emulation",
+    "known_incident",
+    "expected",
+    "recurring",
+    "to_triage",
+)
+
+
+class PretriageReason(BaseModel):
+    """One machine-readable reason (``code`` + ``params`` let the UI phrase it in the user's
+    language) with its English ``text`` for the API and the CLI."""
+
+    code: str
+    text: str
+    params: dict[str, str] = Field(default_factory=dict)
+
+
+class Pretriage(BaseModel):
+    """The first sieve (ADR-026): a disposition and a score, computed by code at sync time.
+    It orders the queue and decides whether the queue spends a model run on the group by itself;
+    it is NOT a verdict and hides nothing."""
+
+    disposition: Disposition
+    score: int = 0
+    reasons: list[PretriageReason] = Field(default_factory=list)
+    computed_at: str
 
 
 def alert_group_key(kind: str, signature: str, entity: str) -> str:
@@ -345,6 +375,14 @@ class AlertGroup(Props):
     #: the verdict was copied from another operation of the same environment at sync time
     #: (``operation``, ``mission_id``, ``triaged_at``); cleared when this group is triaged itself
     inherited_from: dict[str, str | None] | None = None
+    #: distinct hours of the operation window with at least one alert of this group (sync query);
+    #: ``None`` while the SIEM could not tell
+    hours_active: int | None = None
+    #: the deterministic first sieve (ADR-026), recomputed at every sync
+    pretriage: Pretriage | None = None
+    #: the alert incident this group belonged to at the last sync (ADR-026; the id changes when
+    #: the member set changes)
+    incident_id: str | None = None
 
     def dedup_key(self) -> str:
         return alert_group_key(self.kind, self.signature, self.entity)

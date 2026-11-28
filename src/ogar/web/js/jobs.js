@@ -3,7 +3,7 @@
 // only, so nothing here is persisted in the browser; the list is reloaded from the API.
 
 import * as api from "./api.js";
-import { SKIP_REASONS, skipText, stateTag, verdictBadge } from "./alerts.js";
+import { DISPOSITIONS, SKIP_REASONS, skipText, stateTag, verdictBadge } from "./alerts.js";
 import { emit, on } from "./bus.js";
 import { $, clear, h, icon } from "./dom.js";
 import { fmt, t, tk } from "./i18n.js";
@@ -332,7 +332,7 @@ function statusTag(job) {
 function paramLine(job) {
   const p = job.params || {};
   if (job.kind === "baseline") return p.label || "";
-  if (job.kind === "alert_triage") return p.group ? String(p.group).slice(0, 8) : p.limit ? t("jobs.alerts.limit", { n: p.limit }) : "";
+  if (job.kind === "alert_triage") return p.incident ? t("jobs.alerts.incident", { id: String(p.incident).slice(0, 8) }) : p.group ? String(p.group).slice(0, 8) : p.limit ? t("jobs.alerts.limit", { n: p.limit }) : "";
   if (job.kind === "alert_sync" || job.kind === "discovery" || job.kind === "inventory_sync") return "";
   if (job.kind === "detection") return [p.finding, p.rule_kind && tk("jobs.rule", p.rule_kind), p.source].filter(Boolean).join(" · ");
   return (p.sources || []).join(", ");
@@ -435,8 +435,13 @@ function alertSyncPart(r, withLink = true) {
       [t("jobs.alerts.new"), fmt.num(r.new)],
       [t("jobs.alerts.updated"), fmt.num(r.updated)],
       [t("jobs.alerts.reopened"), r.reopened ? fmt.num(r.reopened) : null],
+      [t("jobs.alerts.incidents"), r.incidents ? fmt.num(r.incidents) : null],
+      [t("jobs.alerts.sieve"), r.dispositions && Object.values(r.dispositions).some((n) => n)
+        ? h("span", { class: "row wrapping", style: { gap: "4px" } }, DISPOSITIONS.filter((d) => r.dispositions[d]).map((d) => h("span", { class: "chip", title: tk("alerts.disposition_hint", d) }, `${fmt.num(r.dispositions[d])} ${tk("alerts.disposition", d)}`)))
+        : null],
       [t("jobs.sweep.queries"), fmt.num(r.queries)],
     ]),
+    (r.warnings || []).map((text) => ui.note(text, "amber", "warning")),
     r.errors && r.errors.length ? h("div", {}, h("h3", { class: "title", style: { "margin-bottom": "4px" } }, t("jobs.alerts.errors")),
       h("ul", { class: "list" }, r.errors.map((text) => h("li", {}, h("span", { class: "fg-red" }, icon("cross")), h("div", { class: "grow wrap" }, text))))) : null,
     !r.busy && !r.groups && !(r.errors && r.errors.length) ? ui.note(t("jobs.alerts.none"), "", "info") : null,
@@ -452,6 +457,14 @@ function alertTriageResult(job) {
   const r = job.result;
   if (r.busy) return busyNote(r);
   const missionLink = (id) => (id ? link(router.href(["o", state.op.name, "m", id]), t("action.open")) : h("span", { class: "faint" }, "–"));
+  const incidents = [
+    { label: t("alerts.col.signature"), render: (x) => h("span", { class: "row", style: { "flex-wrap": "nowrap", gap: "6px" } },
+      h("a", { class: "clip", href: opHref("alerts", { g: x.groups[0] }), title: x.signatures.join("\n"), onclick: () => ui.closeDialog() }, x.signatures[0]),
+      x.size > 1 ? h("span", { class: "chip", title: x.signatures.join("\n") }, t("alerts.incident_size", { n: x.size })) : null) },
+    { label: t("alerts.col.entity"), cls: "fit", render: (x) => (x.entity ? h("span", { class: "chip mono" }, x.entity) : h("span", { class: "faint" }, "–")) },
+    { label: t("alerts.col.verdict"), cls: "fit", render: (x) => (x.state === "failed" ? stateTag("failed") : verdictBadge(x.verdict, x.verdict_reason)) },
+    { label: t("alerts.col.mission"), cls: "fit", render: (x) => missionLink(x.mission_id) },
+  ];
   const done = [
     { label: t("alerts.col.signature"), sort: (x) => x.signature.toLowerCase(), render: (x) => h("a", { class: "clip", href: opHref("alerts", { g: x.ref }), title: x.signature, onclick: () => ui.closeDialog() }, x.signature) },
     { label: t("alerts.col.entity"), cls: "fit", render: (x) => (x.entity ? h("span", { class: "chip mono" }, x.entity) : h("span", { class: "faint" }, "–")) },
@@ -465,9 +478,12 @@ function alertTriageResult(job) {
   return [
     ui.kv([[t("jobs.alerts.budget"), h("span", { class: "mono" }, t("jobs.alerts.budget_value", { used: fmt.num(r.day_used), max: fmt.num(r.day_max) }))]]),
     r.sync ? h("div", { class: "col", style: { gap: "6px" } }, h("h3", { class: "title" }, t("jobs.alerts.sync_part")), alertSyncPart(r.sync, false)) : null,
-    r.triaged.length
-      ? ui.table(done, r.triaged, { key: (x) => x.group, label: t("jobs.alerts.triaged") })
-      : ui.note(t("jobs.alerts.none_triaged"), "", "info"),
+    (r.incidents || []).length
+      ? ui.table(incidents, r.incidents, { key: (x) => x.incident, label: t("jobs.alerts.triaged_incidents") })
+      : r.triaged.length
+        ? ui.table(done, r.triaged, { key: (x) => x.group, label: t("jobs.alerts.triaged") })
+        : ui.note(t("jobs.alerts.none_triaged"), "", "info"),
+    r.sieved ? ui.note(t("jobs.alerts.sieved", { n: fmt.num(r.sieved) }), "violet", "eyeoff") : null,
     (r.proposed_facts || []).length
       ? ui.note([t("jobs.alerts.proposed_facts", { n: fmt.num(r.proposed_facts.length) }), " ", link(opHref("knowledge", { state: "proposed" }), t("jobs.alerts.proposed_open"))], "amber", "knowledge")
       : null,

@@ -112,3 +112,21 @@ detection:
 
 emulation:
   hosts: []                     # lab allowlist; empty = emulation impossible
+
+alerts:                         # standing alert-triage queue (ADR-022, ADR-026); all optional
+  enabled: true                 # switch for the scheduled run (`ogar alerts run-due`)
+  min_severity: low             # low | medium | high | critical
+  max_per_run: 3                # incident missions per run (not groups)
+  max_per_day: 20               # incident missions in any rolling 24 hours
+  retriage_hours: 24
+  # first sieve: a group that fires like background noise is `recurring` and is not triaged by
+  # the queue on its own (a human still can)
+  recurring_min_count: 20       # at least this many alerts ...
+  recurring_min_hours: 12       # ... in at least this many distinct hours
+  # alert incident: groups of one host starting close together are ONE model run
+  incident_window_minutes: 10   # chained start-to-start gap
+  incident_max_span_minutes: 60 # from the earliest start of the incident
+  incident_max_groups: 12
+  # dispositions the queue's own runs spend a mission on; emulation | known_incident |
+  # expected | recurring | to_triage
+  auto_dispositions: [to_triage]

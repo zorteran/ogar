@@ -106,12 +106,14 @@ class AlertSyncJob(_Body):
 
 
 class AlertTriageJob(_Body):
-    """Triage alert groups: the queue (sync, then the most urgent ``new`` groups within the
-    budgets), or just ``group`` (id or id prefix) when given."""
+    """Triage alerts: the queue (sync, then the most urgent alert incidents to triage within
+    the budgets, one mission each), or just ``group`` (id or id prefix) / ``incident`` (id or id
+    prefix of an alert incident) when given: by hand, whatever the sieve said."""
 
     kind: Literal["alert_triage"]
     limit: int | None = Field(default=None, ge=1, le=50)
     group: str | None = Field(default=None, pattern=r"^[0-9a-fA-F-]{4,36}$")
+    incident: str | None = Field(default=None, pattern=r"^[0-9a-fA-F]{4,12}$")
 
 
 JobRequest = Annotated[
@@ -309,7 +311,11 @@ async def _run_alert_sync(
 async def _run_alert_triage(
     deps: Deps, op: Operation, body: AlertTriageJob, actor: Actor
 ) -> dict[str, Any]:
-    if body.group is not None:  # by hand: the mission is the analyst's, not the queue's
+    if body.group is not None and body.incident is not None:
+        raise AlertError("give either a group or an incident, not both")
+    if body.incident is not None:  # by hand: the whole incident, one mission
+        run = await alert_queue.triage_incident(deps, op, body.incident, actor)
+    elif body.group is not None:  # by hand: the mission is the analyst's, not the queue's
         run = await alert_queue.triage_one(deps, op, body.group, actor)
     else:
         run = await alert_queue.triage_next(deps, op, actor, body.limit)
