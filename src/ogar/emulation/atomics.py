@@ -15,6 +15,16 @@ _ARG = re.compile(r"#\{([A-Za-z0-9_]+)\}")
 _UNSAFE = re.compile(r"[;&|`$<>\n\r\\\"']")
 
 
+class Dependency(BaseModel):
+    """A prerequisite of an atomic test. OGAR only ever shows ``description`` and the check
+    command and runs nothing from here: ``get_prereq_command`` usually downloads from the
+    internet (air-gap), so it is parsed for completeness and never executed."""
+
+    description: str = ""
+    prereq_command: str = ""
+    get_prereq_command: str = ""
+
+
 class AtomicTest(BaseModel):
     technique_id: str
     name: str
@@ -24,7 +34,33 @@ class AtomicTest(BaseModel):
     command: str
     cleanup: str | None = None
     arguments: dict[str, str] = Field(default_factory=dict)  # name -> default
+    argument_descriptions: dict[str, str] = Field(default_factory=dict)  # name -> description
     elevation_required: bool = False
+    dependencies: list[Dependency] = Field(default_factory=list)
+    dependency_executor: str | None = None
+
+    @property
+    def has_prerequisites(self) -> bool:
+        return bool(self.dependencies)
+
+    def render_prerequisites(self, overrides: dict[str, str] | None = None) -> list[dict[str, str]]:
+        """What the approver must know the test relies on: each prerequisite's description and
+        its check command (arguments rendered; a placeholder without a value stays as written).
+        Nothing here is executed; ``get_prereq_command`` is deliberately not included."""
+        values = self.arguments | (overrides or {})
+
+        def fill(text: str) -> str:
+            return _ARG.sub(lambda m: values.get(m.group(1), m.group(0)), text)
+
+        executor = self.dependency_executor or self.executor
+        return [
+            {
+                "description": fill(d.description).strip(),
+                "check": fill(d.prereq_command).strip(),
+                "executor": executor,
+            }
+            for d in self.dependencies
+        ]
 
     def render(self, overrides: dict[str, str] | None = None) -> tuple[str, str | None]:
         """Substitute ``#{arg}`` placeholders. Argument values are restricted to a safe
@@ -65,7 +101,25 @@ def _parse(documents: list[dict[str, Any]]) -> list[AtomicTest]:
                         k: str(v.get("default", ""))
                         for k, v in (raw.get("input_arguments") or {}).items()
                     },
+                    argument_descriptions={
+                        k: str(v.get("description") or "").strip()
+                        for k, v in (raw.get("input_arguments") or {}).items()
+                    },
                     elevation_required=bool(executor.get("elevation_required", False)),
+                    dependencies=[
+                        Dependency(
+                            description=str(d.get("description") or "").strip(),
+                            prereq_command=str(d.get("prereq_command") or "").strip(),
+                            get_prereq_command=str(d.get("get_prereq_command") or "").strip(),
+                        )
+                        for d in raw.get("dependencies") or []
+                        if isinstance(d, dict)
+                    ],
+                    dependency_executor=(
+                        str(raw["dependency_executor_name"])
+                        if raw.get("dependency_executor_name")
+                        else None
+                    ),
                 )
             )
     return tests
@@ -80,6 +134,20 @@ def load_tests(atomics_path: Path | None = None) -> list[AtomicTest]:
             except (yaml.YAMLError, KeyError, TypeError):
                 continue
     return tests
+
+
+_CACHE: dict[tuple[str, int], list[AtomicTest]] = {}
+
+
+def load_tests_cached(atomics_path: Path | None = None) -> list[AtomicTest]:
+    """:func:`load_tests`, remembered until the ``atomics`` folder changes (a full Atomic Red
+    Team tree takes seconds to parse; the API asks on every keystroke of a search)."""
+    mtime = atomics_path.stat().st_mtime_ns if atomics_path and atomics_path.is_dir() else 0
+    key = (str(atomics_path), mtime)
+    if key not in _CACHE:
+        _CACHE.clear()
+        _CACHE[key] = load_tests(atomics_path)
+    return _CACHE[key]
 
 
 def find_test(tests: list[AtomicTest], ref: str) -> AtomicTest:

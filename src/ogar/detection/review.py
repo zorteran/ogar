@@ -15,6 +15,7 @@ from sqlalchemy import select
 
 from ogar.agents.deps import Deps
 from ogar.analytics.query_builder import BuildError, EventQuery, Filter
+from ogar.audit import log as audit
 from ogar.backends.base import BackendError
 from ogar.db.models import ActionRequestRow, GraphNodeRow, MissionRow, as_utc
 from ogar.domain.models import Actor, Operation, QueryContext
@@ -241,12 +242,30 @@ async def set_stage(
     deps: Deps,
     candidate: GraphNodeRow,
     stage: Literal["requirements", "build", "tuning", "runbook", "production"],
+    *,
+    actor: Actor | None = None,
+    operation_id: uuid.UUID | None = None,
 ) -> DetectionCandidate:
-    """Move a detection through its lifecycle; the time of each stage is kept for lead-time metrics."""
+    """Move a detection through its lifecycle; the time of each stage is kept for lead-time
+    metrics. With ``actor`` the change leaves an audit row."""
     props = DetectionCandidate.model_validate(candidate.props)
+    previous = props.stage
     props.stage = stage
     props.stage_history[stage] = datetime.now(UTC).isoformat()
-    await _update_candidate(deps, candidate, props)
+    async with deps.sessions() as session, session.begin():
+        node = await store.get_node(session, candidate.id)
+        assert node is not None
+        await store.set_props(session, node, props)
+        if actor is not None:
+            audit.record(
+                session,
+                actor=actor,
+                action="detection.stage_set",
+                outcome=stage,
+                object_ref=f"detection_candidate:{candidate.id}",
+                operation_id=operation_id,
+                detail={"from": previous, "to": stage},
+            )
     return props
 
 

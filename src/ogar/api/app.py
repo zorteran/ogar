@@ -23,12 +23,20 @@ from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi import Path as ApiPath
-from fastapi.responses import FileResponse, PlainTextResponse, Response, StreamingResponse
+from fastapi.responses import (
+    FileResponse,
+    JSONResponse,
+    PlainTextResponse,
+    Response,
+    StreamingResponse,
+)
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError
 
+from ogar.actuator import detections as actions_module
+from ogar.actuator.preview import build_preview
 from ogar.actuator.service import ActionError
 from ogar.agents import mainagent, roles
 from ogar.agents.deps import Deps
@@ -57,7 +65,12 @@ from ogar.dco import reports as dco_reports
 from ogar.dco.inventory import coverage as inventory_coverage
 from ogar.detection import review as detection_review
 from ogar.detection.publish import PublishError, request_publication
+from ogar.detection.view import candidate_detail
 from ogar.domain.models import Actor, Operation, Scope, TimeRange
+from ogar.emulation import atomics as emulation_atomics
+from ogar.emulation.context import findings_emulation_context, mission_window
+from ogar.emulation.service import EmulationError, request_emulation
+from ogar.emulation.service import verify as verify_emulation
 from ogar.export.docx import markdown_to_docx
 from ogar.graphs import store
 from ogar.graphs.kinds import GLOBAL_SCOPE, Graph, finding_match_key
@@ -117,6 +130,22 @@ app = FastAPI(title="OGAR", lifespan=lifespan, docs_url=None, redoc_url=None)
 def _deps(request: Request) -> Deps:
     deps: Deps = request.app.state.deps
     return deps
+
+
+class CodedHTTPException(HTTPException):
+    """An error whose body carries a machine-readable ``code`` next to the text:
+    ``{"detail": "...", "code": "action_not_allowed"}``."""
+
+    def __init__(self, status_code: int, detail: str, code: str) -> None:
+        super().__init__(status_code=status_code, detail=detail)
+        self.code = code
+
+
+@app.exception_handler(CodedHTTPException)
+async def _coded_http_exception(request: Request, exc: CodedHTTPException) -> JSONResponse:
+    return JSONResponse(
+        status_code=exc.status_code, content={"detail": exc.detail, "code": exc.code}
+    )
 
 
 async def _identity(request: Request) -> tuple[Actor, str]:
@@ -237,6 +266,37 @@ async def _attach_assessments(
         node.update(result.hypotheses[node["id"]].model_dump(mode="json"))
     for node in shown:
         node["explained_by"] = result.findings.get(node["id"], [])
+
+
+async def _attach_emulation_context(
+    deps: Deps, op: Operation, nodes: list[dict[str, Any]], mission_id: uuid.UUID | None = None
+) -> None:
+    """Each finding node gets ``emulation_context``: OGAR's own executed emulation runs of the
+    environment on the finding's hosts inside the mission's window. Context, never a verdict;
+    computed now, never stored."""
+    findings = [n for n in nodes if n["kind"] == "finding"]
+    if not findings:
+        return
+
+    def mission_of(node: dict[str, Any]) -> uuid.UUID | None:
+        return uuid.UUID(node["mission_id"]) if node.get("mission_id") else mission_id
+
+    wanted = {m for n in findings if (m := mission_of(n)) is not None}
+    async with deps.sessions() as session:
+        missions = {
+            m.id: m
+            for m in (
+                await session.execute(select(MissionRow).where(MissionRow.id.in_(wanted)))
+            ).scalars()
+        }
+    items = []
+    for node in findings:
+        mission = missions.get(mission_of(node) or uuid.UUID(int=0))
+        if mission is not None:
+            items.append((node["id"], node["props"], mission_window(op, mission)))
+    found = await findings_emulation_context(deps, op.environment, items)
+    for node in findings:
+        node["emulation_context"] = [c.model_dump() for c in found.get(node["id"], [])]
 
 
 # ------------------------------------------------------------------ health / operations
@@ -734,6 +794,7 @@ async def mission_state(request: Request, mission_id: uuid.UUID) -> dict[str, An
     mission_op = await _operation(deps, snapshot.mission.operation_id)
     await _attach_reviews(deps, mission_op, nodes)
     await _attach_assessments(deps, mission_op, nodes)
+    await _attach_emulation_context(deps, mission_op, nodes, mission_id)
     return {
         "mission": {k: v for k, v in _row(snapshot.mission).items() if k != "report_md"},
         "nodes": nodes,
@@ -934,7 +995,14 @@ async def list_actions(request: Request, operation_id: uuid.UUID) -> list[dict[s
     deps = _deps(request)
     await _operation(deps, operation_id)
     assert deps.actuator is not None
-    return [_row(r) for r in await deps.actuator.list(operation_id)]
+    return [_action_view(deps, r) for r in await deps.actuator.list(operation_id)]
+
+
+def _action_view(deps: Deps, row: ActionRequestRow) -> dict[str, Any]:
+    """The action row plus ``preview``: what the approver is approving, computed now from the
+    stored artefacts and params (never taken from the requester's summary). ``preview`` is
+    null for kinds without one."""
+    return _row(row) | {"preview": build_preview(row, deps.query.load_blob)}
 
 
 class DecisionBody(BaseModel):
@@ -953,8 +1021,8 @@ async def decide_action(
     try:
         row = await deps.actuator.decide(op, action_id, approve=body.approve, actor=actor)
     except ActionError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    return _row(row)
+        raise CodedHTTPException(409, str(exc), exc.code) from exc
+    return _action_view(deps, row)
 
 
 @app.get("/api/operations/{operation_id}/status")
@@ -1601,12 +1669,253 @@ async def publish_detection(
         )
     except PublishError as exc:
         text = str(exc)
-        raise HTTPException(status_code=404 if "not found" in text else 422, detail=text) from exc
+        raise CodedHTTPException(
+            404 if exc.code == "candidate_not_found" else 422, text, exc.code
+        ) from exc
     except ActionError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+        raise CodedHTTPException(409, str(exc), exc.code) from exc
     return [
         {"id": str(r.id), "kind": r.kind, "status": r.status, "summary": r.summary} for r in rows
     ]
+
+
+async def _operation_candidate(deps: Deps, op: Operation, ref: str) -> GraphNodeRow:
+    """A detection candidate of any mission of the operation, by (a prefix of) its id."""
+    needle = ref.lower().replace("-", "")
+    async with deps.sessions() as session:
+        rows = list(
+            (
+                await session.execute(
+                    select(GraphNodeRow).where(
+                        GraphNodeRow.graph == Graph.HUNT.value,
+                        GraphNodeRow.kind == "detection_candidate",
+                        GraphNodeRow.mission_id.in_(
+                            select(MissionRow.id).where(MissionRow.operation_id == op.id)
+                        ),
+                    )
+                )
+            ).scalars()
+        )
+    matches = [r for r in rows if len(needle) >= 4 and r.id.hex.startswith(needle)]
+    if len(matches) != 1:
+        raise CodedHTTPException(
+            404, f"detection candidate {ref!r} not found", "candidate_not_found"
+        )
+    return matches[0]
+
+
+@app.get("/api/operations/{operation_id}/detections/publish-options")
+async def detection_publish_options(request: Request, operation_id: uuid.UUID) -> dict[str, Any]:
+    """What publishing can do in this operation, known before the click (so the UI can explain
+    instead of failing at submit). Changes nothing about what publishing requires.
+
+    ``repo_commit_allowed`` is about the repository action publishing would use: with a GitLab
+    configured that is ``gitlab.merge_request`` (``repo_action`` names it). ``missing_actions``
+    are the actions a plain publish (without Kibana) needs and the operation does not allow."""
+    await _authorize(request)
+    deps = _deps(request)
+    op = await _operation(deps, operation_id)
+    settings = deps.settings
+    allowed = set(op.scope.allowed_actions)
+    repo_action = (
+        actions_module.GITLAB_MR if settings.detection.gitlab.url else actions_module.REPO_COMMIT
+    )
+    try:
+        kibana_url = settings.source(deps.query.primary_of(op)).siem.elastic.kibana_url
+    except KeyError:
+        kibana_url = None
+    return {
+        "repo_commit_allowed": repo_action in allowed,
+        "repo_action": repo_action,
+        "kibana_rule_create_allowed": actions_module.KIBANA_RULE in allowed,
+        "kibana_spaces": list(settings.detection.kibana_spaces_allowlist),
+        "kibana_writer_configured": bool(
+            settings.detection.kibana_write_api_key is not None and kibana_url
+        ),
+        "missing_actions": [] if repo_action in allowed else [repo_action],
+    }
+
+
+@app.get("/api/operations/{operation_id}/detections/{candidate}")
+async def detection_detail(
+    request: Request, operation_id: uuid.UUID, candidate: str
+) -> dict[str, Any]:
+    """One detection candidate with what the Detections screen needs to show it: the rule
+    (TOML, and the Kibana rule JSON when there is one), the backtest summary, the validation
+    checks and notes, and the triage guide (Markdown). ``files`` lists every stored artefact
+    (path, size, sha256); each is retrievable at ``GET /api/artifacts/{sha256}``."""
+    await _authorize(request)
+    deps = _deps(request)
+    op = await _operation(deps, operation_id)
+    node = await _operation_candidate(deps, op, candidate)
+    return candidate_detail(deps, node)
+
+
+class StageBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    stage: Literal["requirements", "build", "tuning", "runbook", "production"]
+
+
+@app.put("/api/operations/{operation_id}/detections/{candidate}/stage")
+async def set_detection_stage(
+    request: Request, operation_id: uuid.UUID, candidate: str, body: StageBody
+) -> dict[str, Any]:
+    """Move a detection candidate through its lifecycle (what ``ogar detection stage`` does).
+    Audited as ``detection.stage_set``."""
+    actor = await _authorize(request, "analyst")
+    deps = _deps(request)
+    op = await _operation(deps, operation_id)
+    node = await _operation_candidate(deps, op, candidate)
+    props = await detection_review.set_stage(
+        deps, node, body.stage, actor=actor, operation_id=op.id
+    )
+    return {
+        "id": str(node.id),
+        "ref": short(node.id),
+        "stage": props.stage,
+        "stage_history": props.stage_history,
+    }
+
+
+@app.get("/api/operations/{operation_id}/emulation/options")
+async def emulation_options(request: Request, operation_id: uuid.UUID) -> dict[str, Any]:
+    """Which lab hosts emulation may run on and whether this operation may request it. Targets
+    (addresses, containers) are not exposed, only names and platforms."""
+    await _authorize(request)
+    deps = _deps(request)
+    op = await _operation(deps, operation_id)
+    emulation = deps.settings.emulation
+    return {
+        "hosts": [{"name": h.name, "platform": h.platform} for h in emulation.hosts],
+        "allowed": "emulation.run" in op.scope.allowed_actions,
+        "elevation_allowed": emulation.allow_elevation,
+    }
+
+
+EMULATION_TESTS_MAX = 200
+
+
+@app.get("/api/operations/{operation_id}/emulation/tests")
+async def emulation_tests(
+    request: Request,
+    operation_id: uuid.UUID,
+    technique: str | None = Query(default=None, max_length=32),
+    q: str | None = Query(default=None, max_length=100),
+    limit: int = Query(default=50, ge=1, le=EMULATION_TESTS_MAX),
+) -> list[dict[str, Any]]:
+    """Emulation tests (built-in lab set and the offline Atomic Red Team tree). A ``technique``
+    (``T1110`` also lists its sub-techniques) or a text filter ``q`` (name, technique, guid) is
+    required; the list is capped at ``limit``."""
+    await _authorize(request)
+    deps = _deps(request)
+    await _operation(deps, operation_id)
+    tech = (technique or "").strip().upper()
+    needle = (q or "").strip().lower()
+    if not tech and not needle:
+        raise CodedHTTPException(422, "give a technique or a text filter q", "filter_required")
+    tests = await asyncio.to_thread(
+        emulation_atomics.load_tests_cached, deps.settings.emulation.atomics_path
+    )
+    out = []
+    for test in tests:
+        if tech and not (
+            test.technique_id.upper() == tech or test.technique_id.upper().startswith(tech + ".")
+        ):
+            continue
+        if needle and needle not in f"{test.name} {test.technique_id} {test.guid}".lower():
+            continue
+        out.append(
+            {
+                "guid": test.guid,
+                "technique_id": test.technique_id,
+                "name": test.name,
+                "platforms": test.platforms,
+                "executor": test.executor,
+                "elevation_required": test.elevation_required,
+                "has_prerequisites": test.has_prerequisites,
+                "arguments": [
+                    {
+                        "name": name,
+                        "default": default,
+                        "description": test.argument_descriptions.get(name, ""),
+                    }
+                    for name, default in test.arguments.items()
+                ],
+            }
+        )
+        if len(out) >= limit:
+            break
+    return out
+
+
+class EmulationRequestBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    test: str = Field(min_length=1, max_length=80, description="guid, guid prefix or technique id")
+    host: str = Field(min_length=1, max_length=128, description="name from emulation.hosts")
+    arguments: dict[str, str] = Field(default_factory=dict, max_length=30)
+
+
+@app.post("/api/operations/{operation_id}/detections/{candidate}/emulation", status_code=201)
+async def request_detection_emulation(
+    request: Request, operation_id: uuid.UUID, candidate: str, body: EmulationRequestBody
+) -> dict[str, Any]:
+    """Queue an emulation test for a detection candidate, exactly like ``ogar emulation
+    request``: allowlist and scope checked now, a pending action request created, nothing run
+    until a lead approves it."""
+    actor = await _authorize(request, "analyst")
+    deps = _deps(request)
+    op = await _operation(deps, operation_id)
+    node = await _operation_candidate(deps, op, candidate)
+    assert node.mission_id is not None
+    try:
+        row = await request_emulation(
+            deps,
+            op,
+            node.mission_id,
+            node.id.hex,
+            test_ref=body.test,
+            host_name=body.host,
+            arguments=body.arguments,
+            actor=actor,
+        )
+    except EmulationError as exc:
+        raise CodedHTTPException(422, str(exc), exc.code) from exc
+    except ActionError as exc:
+        raise CodedHTTPException(409, str(exc), exc.code) from exc
+    return {
+        "id": str(row.id),
+        "action_id": str(row.id),
+        "kind": row.kind,
+        "status": row.status,
+        "summary": row.summary,
+    }
+
+
+@app.post("/api/operations/{operation_id}/actions/{action_id}/verify")
+async def verify_action_emulation(
+    request: Request, operation_id: uuid.UUID, action_id: uuid.UUID
+) -> dict[str, Any]:
+    """After an approved emulation ran: did the detection fire? Runs ``emulation.service.verify``
+    (deterministic, through the query guard) and returns its ``EmulationResult``."""
+    actor = await _authorize(request, "analyst")
+    deps = _deps(request)
+    op = await _operation(deps, operation_id)
+    assert deps.actuator is not None
+    row = next((a for a in await deps.actuator.list(op.id) if a.id == action_id), None)
+    if row is None or row.kind != "emulation.run":
+        raise CodedHTTPException(404, "emulation action not found", "action_not_found")
+    if not row.params.get("mission") or not row.params.get("candidate"):
+        raise CodedHTTPException(
+            422, "this emulation is not tied to a detection candidate: nothing to verify",
+            "no_candidate",
+        )  # fmt: skip
+    try:
+        result = await verify_emulation(deps, op, row, actor=actor)
+    except PublishError as exc:
+        raise CodedHTTPException(404, str(exc), exc.code) from exc
+    return result.model_dump()
 
 
 @app.get("/api/operations/{operation_id}/findings")
@@ -1640,6 +1949,7 @@ async def operation_findings(
         ]
     await _attach_reviews(deps, op, found)
     await _attach_assessments(deps, op, found)
+    await _attach_emulation_context(deps, op, found)
     if review == "none":
         found = [n for n in found if n["review"] is None]
     elif review != "any":

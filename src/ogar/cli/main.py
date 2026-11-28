@@ -61,6 +61,7 @@ from ogar.detection.publish import (
     request_issue,
     request_publication,
 )
+from ogar.detection.view import candidate_detail
 from ogar.discovery.job import run_discovery_sources
 from ogar.domain.models import Actor, Operation, QueryContext, Scope, TimeRange
 from ogar.emulation.atomics import load_tests
@@ -176,6 +177,12 @@ app.add_typer(finding_app, name="finding")
 
 ConfigOpt = Annotated[Path | None, typer.Option("--config", help="Path to config.yaml")]
 OperationOpt = Annotated[str, typer.Option("--operation", "-o", help="Operation name or id")]
+#: for commands that work on a mission or need no operation: the same option, optional; when
+#: given it is validated (it exists, and the mission belongs to it)
+OptionalOperationOpt = Annotated[
+    str | None,
+    typer.Option("--operation", "-o", help="Operation name or id (checked when given)"),
+]
 
 
 def _actor() -> Actor:
@@ -215,6 +222,25 @@ def _run[T](coro_fn: Callable[[], Awaitable[T]]) -> T:
 def _fail(message: str) -> typer.Exit:
     typer.secho(message, fg=typer.colors.RED, err=True)
     return typer.Exit(code=1)
+
+
+async def _check_operation(
+    deps: Deps, operation: str | None, mission_id: uuid.UUID | None = None
+) -> Operation | None:
+    """Validate an optional ``-o/--operation``: it must exist and, when a mission is given,
+    own it. Returns the operation (None when none was given)."""
+    if operation is None:
+        return None
+    async with deps.sessions() as session:
+        op = await operations.get_operation(session, operation)
+    if mission_id is not None:
+        try:
+            mission = await deps.hunt.get_mission(mission_id)
+        except HuntError as exc:
+            raise _fail(f"mission not found: {mission_id}") from exc
+        if mission.operation_id != op.id:
+            raise _fail(f"mission {mission_id} does not belong to operation {op.name!r}")
+    return op
 
 
 def _echo_json(data: Any) -> None:
@@ -957,12 +983,15 @@ def detection_create(
 
 
 @detection_app.command("list")
-def detection_list(mission: MissionOpt, config: ConfigOpt = None) -> None:
+def detection_list(
+    mission: MissionOpt, operation: OptionalOperationOpt = None, config: ConfigOpt = None
+) -> None:
     """List a mission's detection candidates (the source is shown when it is not the primary)."""
     settings = load_settings(config)
 
     async def go() -> None:
         async with runtime(settings) as deps:
+            await _check_operation(deps, operation, uuid.UUID(mission))
             snapshot = await deps.hunt.snapshot(uuid.UUID(mission))
             async with deps.sessions() as session:
                 op = await operations.get_operation(session, str(snapshot.mission.operation_id))
@@ -980,6 +1009,7 @@ def detection_list(mission: MissionOpt, config: ConfigOpt = None) -> None:
 def detection_export(
     mission: MissionOpt,
     candidate: str,
+    operation: OptionalOperationOpt = None,
     directory: Annotated[Path, typer.Option("--dir")] = Path("var/detections-export"),
     config: ConfigOpt = None,
 ) -> None:
@@ -988,6 +1018,7 @@ def detection_export(
 
     async def go() -> None:
         async with runtime(settings) as deps:
+            await _check_operation(deps, operation, uuid.UUID(mission))
             try:
                 node = await find_candidate(deps, uuid.UUID(mission), candidate)
             except PublishError as exc:
@@ -997,6 +1028,58 @@ def detection_export(
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(data)
                 typer.echo(str(target))
+
+    _run(go)
+
+
+@detection_app.command("show")
+def detection_show(
+    candidate: str,
+    mission: MissionOpt,
+    operation: OptionalOperationOpt = None,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+    config: ConfigOpt = None,
+) -> None:
+    """Print one candidate: rule, Kibana rule, backtest, validation and triage guide (the same
+    content as `GET /api/operations/{id}/detections/{candidate}`)."""
+    settings = load_settings(config)
+
+    async def go() -> None:
+        async with runtime(settings) as deps:
+            await _check_operation(deps, operation, uuid.UUID(mission))
+            try:
+                node = await find_candidate(deps, uuid.UUID(mission), candidate)
+            except PublishError as exc:
+                raise _fail(str(exc)) from exc
+            detail = candidate_detail(deps, node)
+        if as_json:
+            _echo_json(detail)
+            return
+        typer.echo(f"{detail['ref']}  {detail['kind']}  stage {detail['stage']}  {detail['title']}")
+        typer.echo(
+            f"status {detail['status']}; ATT&CK {', '.join(detail['technique_ids']) or 'n/a'}"
+            + (f"; source {detail['source']}" if detail["source"] else "")
+        )
+        v = detail["validation"]
+        typer.echo("\n== validation")
+        for check in v.get("checks", []):
+            typer.echo(f"  ok      {check}")
+        for error in v.get("errors", []):
+            typer.echo(f"  ERROR   {error}")
+        for skipped in v.get("skipped", []):
+            typer.echo(f"  skipped {skipped}")
+        for note in v.get("notes", []):
+            typer.echo(f"  note    {note}")
+        typer.echo("\n== backtest")
+        for key, value in detail["backtest"].items():
+            typer.echo(f"  {key}: {value}")
+        typer.echo(f"\n== rule ({detail['rule_path'] or 'none'})")
+        typer.echo(detail["rule_text"] or "(no rule file)")
+        if detail["kibana_rule"] is not None:
+            typer.echo("\n== Kibana rule (created disabled)")
+            _echo_json(detail["kibana_rule"])
+        typer.echo("\n== triage guide")
+        typer.echo(detail["triage_guide"] or "(none)")
 
     _run(go)
 
@@ -1847,19 +1930,40 @@ def report_aar(
 
 @emulation_app.command("tests")
 def emulation_tests(
-    technique: Annotated[str | None, typer.Option("--technique")] = None, config: ConfigOpt = None
+    technique: Annotated[str | None, typer.Option("--technique")] = None,
+    operation: OptionalOperationOpt = None,
+    no_prereqs: Annotated[
+        bool,
+        typer.Option("--no-prereqs", help="Only self-contained tests (no prerequisites)"),
+    ] = False,
+    config: ConfigOpt = None,
 ) -> None:
-    """Available emulation tests (built-in lab set + offline Atomic Red Team) and allowed hosts."""
+    """Available emulation tests (built-in lab set + offline Atomic Red Team) and allowed hosts.
+
+    A test marked `prereq` has prerequisites OGAR does not run (their install steps download
+    from the internet): prepare the host yourself or pick a self-contained test."""
     settings = load_settings(config)
+
+    async def check() -> Operation | None:
+        async with runtime(settings) as deps:
+            return await _check_operation(deps, operation)
+
+    op = _run(check) if operation else None
     hosts = ", ".join(
         f"{h.name} ({h.runner}:{h.target}, {h.platform})" for h in settings.emulation.hosts
     )
     typer.echo(f"allowed hosts: {hosts or 'NONE - emulation is disabled'}")
+    if op is not None:
+        allowed = "emulation.run" in op.scope.allowed_actions
+        typer.echo(f"operation {op.name}: emulation.run {'allowed' if allowed else 'NOT in scope'}")
     for test in load_tests(settings.emulation.atomics_path):
         if technique and test.technique_id.upper() != technique.upper():
             continue
+        if no_prereqs and test.has_prerequisites:
+            continue
         typer.echo(
-            f"{test.guid[:8]}  {test.technique_id:10} {','.join(test.platforms):14} {test.name}"
+            f"{test.guid[:8]}  {test.technique_id:10} {','.join(test.platforms):14} "
+            f"{'prereq' if test.has_prerequisites else '-':7} {test.name}"
         )
 
 
@@ -1942,7 +2046,7 @@ def emulation_verify(operation: OperationOpt, action_id: str, config: ConfigOpt 
             row = next((a for a in await deps.actuator.list(op.id) if str(a.id) == action_id), None)
             if row is None or row.kind != "emulation.run":
                 raise _fail("emulation action not found")
-            result = await verify_emulation(deps, op, row)
+            result = await verify_emulation(deps, op, row, actor=_actor())
             typer.echo(
                 f"{result.verdict.upper()}: {result.test_name} on {result.host} "
                 f"-> {result.hits} hit(s) (ledger {result.ledger_id})"
@@ -1954,7 +2058,11 @@ def emulation_verify(operation: OperationOpt, action_id: str, config: ConfigOpt 
 
 @detection_app.command("stage")
 def detection_stage(
-    mission: MissionOpt, candidate: str, stage: str, config: ConfigOpt = None
+    mission: MissionOpt,
+    candidate: str,
+    stage: str,
+    operation: OptionalOperationOpt = None,
+    config: ConfigOpt = None,
 ) -> None:
     """Set the lifecycle stage: requirements | build | tuning | runbook | production."""
     settings = load_settings(config)
@@ -1963,11 +2071,19 @@ def detection_stage(
 
     async def go() -> None:
         async with runtime(settings) as deps:
+            await _check_operation(deps, operation, uuid.UUID(mission))
             try:
                 node = await find_candidate(deps, uuid.UUID(mission), candidate)
             except PublishError as exc:
                 raise _fail(str(exc)) from exc
-            props = await detection_review.set_stage(deps, node, stage)  # type: ignore[arg-type]
+            owner = (await deps.hunt.get_mission(uuid.UUID(mission))).operation_id
+            props = await detection_review.set_stage(
+                deps,
+                node,
+                stage,  # type: ignore[arg-type]
+                actor=_actor(),
+                operation_id=owner,
+            )
             typer.echo(f"{candidate}: stage {props.stage}")
 
     _run(go)

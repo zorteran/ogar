@@ -31,7 +31,13 @@ Executor = Callable[[Settings, Operation, dict[str, Any]], Awaitable[dict[str, A
 
 
 class ActionError(Exception):
-    pass
+    """A refused or impossible action step. ``code`` is machine-readable (the API returns it
+    next to the text): ``unknown_action_kind``, ``action_not_allowed``, ``human_required``,
+    ``action_not_found``, ``action_not_pending``."""
+
+    def __init__(self, message: str, code: str = "action_error") -> None:
+        super().__init__(message)
+        self.code = code
 
 
 class Actuator:
@@ -59,9 +65,12 @@ class Actuator:
     ) -> ActionRequestRow:
         """Queue a write for approval. Raises :class:`ActionError` when it is not allowed."""
         problem = None
+        code = "action_error"
         if kind not in self._executors:
             problem = f"unknown action kind {kind!r}"
+            code = "unknown_action_kind"
         elif kind not in operation.scope.allowed_actions:
+            code = "action_not_allowed"
             problem = (
                 f"action {kind!r} is not allowed in operation {operation.name!r} "
                 f"(allowed: {', '.join(operation.scope.allowed_actions) or 'none'})"
@@ -100,20 +109,20 @@ class Actuator:
                     detail={"kind": kind, "summary": summary},
                 )
         if problem:
-            raise ActionError(problem)
+            raise ActionError(problem, code)
         return row
 
     async def decide(
         self, operation: Operation, action_id: uuid.UUID, *, approve: bool, actor: Actor
     ) -> ActionRequestRow:
         if actor.type != "human":
-            raise ActionError("only a human can approve or reject an action")
+            raise ActionError("only a human can approve or reject an action", "human_required")
         async with self._sessions() as session, session.begin():
             row = await session.get(ActionRequestRow, action_id, with_for_update=True)
             if row is None or row.operation_id != operation.id:
-                raise ActionError("action request not found")
+                raise ActionError("action request not found", "action_not_found")
             if row.status != "pending":
-                raise ActionError(f"action is already {row.status}")
+                raise ActionError(f"action is already {row.status}", "action_not_pending")
             row.status = "approved" if approve else "rejected"
             row.decided_by = str(actor)
             row.decided_at = datetime.now(UTC)
