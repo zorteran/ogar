@@ -398,6 +398,42 @@ przez kod (nie model) z ocen analityków i zatwierdzonych faktów; API daje ją 
   tłumaczone po kodzie; lista zbiorów danych rozwija się („+N więcej”); każda akcja ma opis, a
   notatka mówi, że publikacja detekcji wymaga `repo.commit` (i `kibana.rule_create`).
 
+### 5g. Podpowiedzi w interfejsie: „co dalej", pomoc ekranu, przewodnik
+
+Nowy analityk nie wie, w jakiej kolejności pracować. Wskazówki są częścią interfejsu, trzy
+warstwy, wszystkie po polsku i angielsku, każdą da się zamknąć i żadna nie blokuje pracy.
+
+1. **„Od czego zacząć” (pulpit operacji, `js/next.js`).** Lista dziesięciu kroków w kolejności
+   pracy: operacja i zakres, discovery, inwentarz hostów (opcjonalny), alerty, misja, ocena
+   ustaleń, detekcja, zatwierdzenie, emulacja (opcjonalna, tylko lab), raport. Każdy wiersz ma
+   stan (zrobione / następny / później / opcjonalny: tekst i ikona, nie sam kolor), jedno zdanie
+   (do 140 znaków) i jeden przycisk, który otwiera miejsce pracy albo istniejące okno („Uruchom
+   discovery”, „Nowa misja”, „Oceń ustalenia (czeka: N)”). Wyróżniony jest dokładnie jeden
+   wiersz: pierwszy wymagany, niezrobiony. Stan liczy kod z danych, które pulpit i tak ładuje
+   (`/summary`, `/environment`, `/inventory`, `/alerts/counts`, `/findings`, `/actions`); krok,
+   którego stanu API nie podaje (raport), nie dostaje „ptaszka”. Panel zwija się do jednej
+   linii „Dalej: …” (wybór pamiętany per operacja w `localStorage`, bez dostępu do niego też
+   działa); gdy nie ma kroku wymaganego, zostaje krótka linia „wszystko gotowe”. Lista operacji
+   bez żadnej operacji pokazuje opis w trzech zdaniach i wybór „Szybka operacja” / „Nowa
+   operacja”.
+2. **Pomoc ekranu (`js/help.js`).** Przycisk „?” w nagłówku każdego ekranu, przycisk pomocy w
+   pasku górnym, klawisz `?` i polecenie „Pomoc: ten ekran” w palecie otwierają ten sam panel
+   boczny: do czego służy ekran, typowe kliknięcia i pojęcia, które mylą (werdykt, ocena, luka,
+   dowód…). Na ekranie misji także jedna linia o każdej karcie (Hunt, Graf, Ledger, Ślad
+   agentów, Raport, Czat; to samo jest podpowiedzią karty). Skróty klawiszowe są drugą sekcją.
+   Treść to klucze `hlp.<ekran>.*` w słownikach; test sprawdza, że każdy ekran szyny ma komplet
+   w obu językach.
+3. **Przewodnik (`js/tour.js`).** Osiem kroków (przełącznik operacji, Pulpit, Środowisko, Alerty,
+   Misje, Detekcje, Akcje, pomoc) w małym dymku obok objaśnianego elementu, bez przyciemnienia
+   i bez blokowania kliknięć. Pokazuje się raz na przeglądarkę (flaga `ogar-tour-seen`), gdy
+   pierwszy raz otwarta jest operacja; „Pomiń” i zakończenie ustawiają flagę. Restart: panel
+   pomocy i paleta („Pokaż przewodnik”). Sterowanie z klawiatury: strzałki, Esc = pomiń, fokus
+   trafia do dymku i wraca tam, skąd przyszedł. Brak elementu na stronie (nie ma operacji, wąski
+   ekran) daje dymek na środku; zmiana rozmiaru i przejście do innego ekranu ustawiają go na
+   nowo; otwarte okno chowa dymek na czas swojego trwania.
+
+Bez zmian w API ani w kontrakcie danych; wszystko poza `src/ogar/web/` to ten opis i test.
+
 ## 6. Dostępność
 
 - Kontrast WCAG 2.1 AA w obu motywach: tekst ≥ 4,5:1, elementy graficzne i obramowania

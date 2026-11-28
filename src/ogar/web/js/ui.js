@@ -301,7 +301,9 @@ export function search(value, onChange, placeholder) {
 export function viewHead({ title, sub, kicker, actions, classification: level }) {
   return h("header", { class: "view-head" },
     h("div", { class: "grow" }, kicker ? h("div", { class: "row wrapping faint", style: { "margin-bottom": "2px" } }, kicker) : null, h("h1", {}, title), sub ? h("div", { class: "sub" }, sub) : null),
-    h("div", { class: "row wrapping" }, actions, classification(level)));
+    h("div", { class: "row wrapping" }, actions, classification(level),
+      // the shell opens the side panel with the help of whatever screen is on (help.js)
+      iconButton("help", t("help.screen_btn"), { onclick: () => emit("help", { shortcuts: false }), dataset: { help: "screen" } })));
 }
 
 export function section(title, body, extra) {
@@ -340,7 +342,7 @@ export function tabs(items, active, onSelect, label) {
   return h("div", { class: "tabs", role: "tablist", "aria-label": label },
     items.map((item, index) => h("button", {
       class: "tab", type: "button", role: "tab", "aria-selected": String(item.id === active), tabindex: item.id === active ? "0" : "-1",
-      dataset: { tab: item.id, fkey: `tab-${item.id}` }, onclick: () => onSelect(item.id),
+      title: item.title, dataset: { tab: item.id, fkey: `tab-${item.id}` }, onclick: () => onSelect(item.id),
     }, item.icon ? icon(item.icon) : null, item.label, item.count !== undefined && item.count !== null ? count(item.count, item.alert) : null, h("kbd", { class: "topbar-optional" }, String(index + 1)))));
 }
 
@@ -522,16 +524,16 @@ export function dismissDialog({ route = false } = {}) {
 
 /** Modal dialog with a focus trap. Esc closes it from anywhere; a click on the backdrop closes
  *  it only while the user has entered nothing (a stray click must not discard a filled form). */
-export function dialog({ title, body, actions, wide, onClose, node, keep = false }) {
+export function dialog({ title, body, actions, wide, side = false, onClose, node, keep = false }) {
   restoreFocus = document.activeElement;
   let touched = false;
   const close = () => { closeDialog(); if (onClose) onClose(); };
-  const box = node || h("div", { class: ["dialog", wide ? "wide" : ""], role: "dialog", "aria-modal": "true", "aria-labelledby": "dialog-title" },
+  const box = node || h("div", { class: ["dialog", wide ? "wide" : "", side ? "side" : ""], role: "dialog", "aria-modal": "true", "aria-labelledby": "dialog-title", tabindex: side ? "-1" : null },
     h("div", { class: "dialog-head" }, h("h2", { id: "dialog-title", class: "grow" }, title), iconButton("close", t("action.close"), { onclick: close })),
     h("div", { class: "dialog-body" }, body),
     actions ? h("div", { class: "dialog-foot" }, actions) : null);
   if (!node) for (const type of ["input", "change"]) box.addEventListener(type, () => { touched = true; });
-  const backdrop = h("div", { class: "backdrop", onmousedown: (event) => { if (event.target === backdrop && !touched) close(); },
+  const backdrop = h("div", { class: ["backdrop", side ? "side" : ""], onmousedown: (event) => { if (event.target === backdrop && !touched) close(); },
     onkeydown: (event) => {
       if (event.key === "Escape") { event.stopPropagation(); close(); return; }
       if (event.key !== "Tab") return;
