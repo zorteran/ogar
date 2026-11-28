@@ -88,6 +88,7 @@ function evidenceChip(row) {
   if (!row) return ui.tag(t("mission.no_ledger"), "amber", "warning");
   return h("span", { class: "row mono faint", style: { gap: "6px" } },
     row.incomplete_clusters && row.incomplete_clusters.length ? h("span", { class: "fg-violet", title: t("ledger.incomplete_title") }, icon("eyeoff", t("ledger.incomplete"))) : null,
+    row.warnings && row.warnings.length ? h("span", { class: "fg-amber", title: row.rows_may_be_missing ? t("ledger.rows_dropped_title") : t("ledger.warnings_title") }, icon("warning", t("ledger.warnings"))) : null,
     h("span", { title: t("ledger.col.hits") }, row.hit_count === null ? "–" : `${fmt.num(row.hit_count)} ${t("mission.rows")}`),
     h("span", { title: t("evidence.title") }, row.evidence_ref ? row.evidence_ref.slice(0, 8) : "–"));
 }

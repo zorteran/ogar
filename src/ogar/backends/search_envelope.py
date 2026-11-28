@@ -16,6 +16,7 @@ from __future__ import annotations
 import copy
 import json
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from typing import Any
 
 import httpx
@@ -29,6 +30,7 @@ from ogar.backends.base import (
     ValidationResult,
 )
 from ogar.backends.http import error_reason
+from ogar.backends.warnings import clean_warnings
 from ogar.domain.models import TimeRange
 
 INDEX_COLUMN = "_index"
@@ -37,6 +39,8 @@ INDEX_COLUMN = "_index"
 PostSearch = Callable[[str, dict[str, Any], float], Awaitable[httpx.Response]]
 #: response body -> per-cluster outcome (empty for engines that report none)
 ClusterParser = Callable[[dict[str, Any]], list[ClusterResult]]
+#: raw response -> warnings the engine attached to it (e.g. HTTP ``Warning`` headers)
+ResponseWarnings = Callable[[httpx.Response], list[str]]
 #: (path, search body, group fields, bucket keys of one composite page, timeout) -> exact number of
 #: documents per bucket; for engines whose ``composite`` over-counts (see ``needs_recount``)
 Recount = Callable[
@@ -46,6 +50,29 @@ Recount = Callable[
 
 def _no_clusters(data: dict[str, Any]) -> list[ClusterResult]:
     return []
+
+
+def _no_warnings(response: httpx.Response) -> list[str]:
+    return []
+
+
+def shard_warnings(data: dict[str, Any]) -> list[str]:
+    """Warning for a ``_search`` answer that some shards did not give (``_shards.failed``).
+
+    Cluster-level problems are already reported through ``_clusters`` (``incomplete``); this is
+    the local view: shards that failed inside one cluster."""
+    shards = data.get("_shards") or {}
+    failed = int(shards.get("failed") or 0)
+    if failed <= 0:
+        return []
+    reason = ""
+    failures = shards.get("failures") or []
+    if failures:
+        inner = failures[0].get("reason") or {}
+        reason = str(inner.get("reason") or inner.get("type") or "")
+    total = shards.get("total")
+    of = f" of {total}" if total is not None else ""
+    return [f"{failed}{of} shards failed: {reason}".rstrip(": ")]
 
 
 def _iso(ts: Any) -> str:
@@ -167,6 +194,31 @@ async def execute(
     *,
     clusters: ClusterParser = _no_clusters,
     recount: Recount | None = None,
+    response_warnings: ResponseWarnings = _no_warnings,
+) -> QueryResult:
+    collected: list[str] = []
+
+    async def noting_post(path: str, body: dict[str, Any], timeout_s: float) -> httpx.Response:
+        response = await post(path, body, timeout_s)
+        collected.extend(response_warnings(response))
+        if response.status_code < 400:
+            with suppress(ValueError):
+                data = response.json()
+                if all(c.status == "successful" for c in clusters(data)):
+                    collected.extend(shard_warnings(data))
+        return response
+
+    result = await _execute(noting_post, request, timestamp_field, clusters, recount)
+    result.warnings = clean_warnings(collected)
+    return result
+
+
+async def _execute(
+    post: PostSearch,
+    request: QueryRequest,
+    timestamp_field: str,
+    clusters: ClusterParser,
+    recount: Recount | None,
 ) -> QueryResult:
     path, search, envelope = parts(request, timestamp_field)
     timeout = float(request.timeout_s)

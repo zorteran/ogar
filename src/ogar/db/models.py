@@ -156,6 +156,9 @@ class QueryLedgerRow(Base):
     #: aliases of remote clusters that did not answer fully (cross-cluster search, ADR-013);
     #: NULL = every cluster answered or the query was local-only
     incomplete_clusters: Mapped[list[str] | None] = mapped_column(JsonType)
+    #: warnings the SIEM attached to the answer (bounded texts); NULL = none. A "rows dropped"
+    #: warning means the result is incomplete (see ogar.backends.warnings).
+    warnings: Mapped[list[str] | None] = mapped_column(JsonType)
     classification: Mapped[str] = mapped_column(String(64))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from ogar.backends.warnings import WarningCode
+from ogar.backends.warnings import classify as classify_warning
 from ogar.evidence.redact import redact_secrets
 from ogar.evidence.summary import ResultSummary
 from ogar.services.query import QueryOutcome
@@ -55,6 +57,28 @@ def with_hint(hint: str | None) -> str:
     return f"\nHINT: {hint}" if hint else ""
 
 
+MAX_SIEM_WARNINGS = 3
+ROWS_DROPPED_LINE = (
+    "WARNING: the SIEM skipped rows while evaluating this query (multi-valued field in a "
+    "comparison). This result is INCOMPLETE and proves nothing about absence. Use find_events, "
+    'or MV_CONTAINS(<field>, "<value>") / MATCH(<field>, "<value>").'
+)
+
+
+def _warning_lines(outcome: QueryOutcome) -> str:
+    """Lines (each with a leading newline) for what the SIEM said about the answer."""
+    lines = []
+    if outcome.rows_may_be_missing:
+        lines.append(ROWS_DROPPED_LINE)
+    other = [
+        w
+        for w in outcome.warnings
+        if (c := classify_warning(w)) is None or c.code is not WarningCode.ROWS_DROPPED
+    ]
+    lines += [f"SIEM warning: {redact_secrets(w)}" for w in other[:MAX_SIEM_WARNINGS]]
+    return "".join(f"\n{line}" for line in lines)
+
+
 def render_outcome(outcome: QueryOutcome, source_label: str = "") -> str:
     """What a worker sees after a query: status, ledger id and a bounded summary.
 
@@ -65,6 +89,7 @@ def render_outcome(outcome: QueryOutcome, source_label: str = "") -> str:
     )
     if not outcome.ok or outcome.summary is None:
         return f"{head}\nREJECTED: {outcome.reason}{with_hint(outcome.hint)}"
+    head += _warning_lines(outcome)
     if outcome.incomplete:
         head += (
             f"\nINCOMPLETE: no (full) answer from cluster(s): {', '.join(outcome.incomplete)} - "

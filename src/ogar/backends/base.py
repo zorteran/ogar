@@ -12,8 +12,9 @@ from collections.abc import Container, Iterable
 from enum import StrEnum
 from typing import Any, Literal, Protocol, runtime_checkable
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from ogar.backends.warnings import clean_warnings
 from ogar.domain.models import TimeRange
 
 
@@ -100,6 +101,14 @@ class QueryResult(BaseModel):
     truncated: bool = False
     #: per-cluster outcome; empty when the query did not touch a remote cluster
     clusters: list[ClusterResult] = Field(default_factory=list)
+    #: warnings the engine attached to the answer (deduplicated, bounded; see
+    #: :mod:`ogar.backends.warnings`). Empty = the engine said nothing, not "all rows were seen".
+    warnings: list[str] = Field(default_factory=list)
+
+    @field_validator("warnings")
+    @classmethod
+    def _bound_warnings(cls, value: list[str]) -> list[str]:
+        return clean_warnings(value)
 
 
 class ValidationResult(BaseModel):

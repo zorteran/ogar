@@ -39,7 +39,9 @@ from ogar.backends.elastic.client import (
     ReadOnlyHttp,
     error_reason,
 )
+from ogar.backends.elastic.warnings import response_warnings
 from ogar.backends.http import tls_verify
+from ogar.backends.warnings import clean_warnings
 from ogar.config import ElasticConfig
 from ogar.domain.models import TimeRange
 from ogar.guard import esql_inspect
@@ -141,12 +143,16 @@ class ElasticBackend:
         params: dict[str, Any] | None = None,
         json: dict[str, Any] | None = None,
         timeout_s: float = 60.0,
+        warnings: list[str] | None = None,
     ) -> dict[str, Any]:
+        """JSON of a successful call; ``warnings`` (when given) collects its ``Warning`` headers."""
         response = await self._es.request(
             method, path, params=params, json=json, timeout_s=timeout_s
         )
         if response.status_code >= 400:
             raise BackendError(error_reason(response))
+        if warnings is not None:
+            warnings.extend(response_warnings(response))
         data: dict[str, Any] = response.json()
         return data
 
@@ -306,10 +312,17 @@ class ElasticBackend:
     async def execute(self, request: QueryRequest) -> QueryResult:
         if request.language is QueryLanguage.DSL:
             return await envelope.execute(
-                self._post, request, self._cfg.timestamp_field, clusters=parse_clusters
+                self._post,
+                request,
+                self._cfg.timestamp_field,
+                clusters=parse_clusters,
+                response_warnings=response_warnings,
             )
         path, body = self._body(request, dry=False)
-        data = await self._es_json("POST", path, json=body, timeout_s=request.timeout_s)
+        warnings: list[str] = []
+        data = await self._es_json(
+            "POST", path, json=body, timeout_s=request.timeout_s, warnings=warnings
+        )
         if request.language is QueryLanguage.ESQL:
             rows: list[list[Any]] = data.get("values", [])
             return QueryResult(
@@ -318,8 +331,11 @@ class ElasticBackend:
                 took_ms=int(data.get("took", 0)),
                 truncated=len(rows) > request.max_rows or bool(data.get("is_partial")),
                 clusters=parse_clusters(data),
+                warnings=warnings,
             )
-        return self._eql_result(data, request.max_rows)
+        result = self._eql_result(data, request.max_rows)
+        result.warnings = clean_warnings(warnings)
+        return result
 
     @staticmethod
     def _eql_result(data: dict[str, Any], max_rows: int) -> QueryResult:

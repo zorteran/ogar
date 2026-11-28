@@ -48,6 +48,7 @@ from ogar.attack import stix_loader
 from ogar.audit import log as audit
 from ogar.backends.base import BackendError, QueryLanguage, QueryRequest
 from ogar.backends.directory import LdapDirectory
+from ogar.backends.warnings import rows_may_be_missing
 from ogar.config import get_settings
 from ogar.coverage import engine as coverage_engine
 from ogar.cti.hits import environment_props as ioc_environment_props
@@ -790,6 +791,7 @@ def _ledger_row(deps: Deps, op: Operation, row: QueryLedgerRow) -> dict[str, Any
         "ref": short(row.id),
         "source": row.source or primary,
         "deep_link": _safe_link(link),
+        "rows_may_be_missing": rows_may_be_missing(row.warnings),
     }
 
 
