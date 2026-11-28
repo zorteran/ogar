@@ -104,6 +104,9 @@ const SHOWN = {
 
 /** The panel (or its one-line form). Collapse is remembered per operation, best effort. */
 export function panel(ctx, d) {
+  if (ui.isReadOnly(ctx.op)) { // an archived operation has nothing to start: one line, no checklist
+    return h("div", { class: "note next-line", role: "status" }, icon("archive"), h("div", { class: "grow wrap" }, t("next.archived")));
+  }
   const key = `next-${ctx.op.id}`;
   const list = steps(d);
   const next = list.find((s) => s.status === "todo") || null;

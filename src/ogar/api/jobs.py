@@ -417,6 +417,7 @@ async def start_job(
     tasks: set[asyncio.Task[None]],
 ) -> Job:
     """Register the job (or refuse with :class:`JobLimitError`), audit the start, run it."""
+    op.require_writable()
     job = Job(
         id=uuid.uuid4(),
         kind=body.kind,

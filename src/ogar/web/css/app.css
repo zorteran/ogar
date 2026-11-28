@@ -2051,3 +2051,95 @@ a.card:hover,
   outline-offset: 2px;
   border-radius: var(--r-1);
 }
+
+/* ------------------------------------------------------------------ operations list, archive */
+
+.menu {
+  position: relative;
+  display: inline-flex;
+}
+
+.menu-list {
+  position: fixed;
+  z-index: 40;
+  min-width: 190px;
+  margin: 0;
+  padding: var(--s-1);
+  list-style: none;
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-2);
+  box-shadow: var(--shadow);
+}
+
+.menu-list[hidden] {
+  display: none;
+}
+
+/* a sticky cell is its own stacking context: lift the one whose menu is open above the rows below */
+table.data td.sticky-end:has(.menu-list:not([hidden])) {
+  z-index: 3;
+}
+
+.menu-item {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  width: 100%;
+  height: 30px;
+  padding: 0 var(--s-3);
+  border: 0;
+  border-radius: var(--r-1);
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.menu-item:hover:not(:disabled),
+.menu-item:focus-visible {
+  background: var(--surface-3);
+}
+
+.menu-item:disabled {
+  color: var(--text-3);
+  cursor: not-allowed;
+}
+
+.menu-item.danger {
+  color: var(--red);
+}
+
+/* an archived operation is put away: quieter in lists, never hidden by colour alone (it has a badge) */
+table.data tr.row-archived td {
+  color: var(--text-3);
+}
+
+table.data tr.row-archived td a {
+  color: var(--text-2);
+}
+
+.card.is-archived {
+  border-style: dashed;
+  background: transparent;
+}
+
+.archived-banner {
+  align-items: center;
+  margin-bottom: var(--s-3);
+  border-left-color: var(--grey);
+  background: var(--grey-soft);
+  color: var(--text);
+}
+
+.archived-banner .btn {
+  flex: none;
+}
+
+/* on a phone the optional columns step aside (the row opens the operation for the rest) */
+@media (max-width: 700px) {
+  table.data .opt {
+    display: none;
+  }
+}

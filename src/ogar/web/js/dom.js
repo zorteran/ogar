@@ -108,6 +108,9 @@ const ICONS = {
   zoomout: "M7 2.500a4.500 4.500 0 1 0 0 9 4.500 4.500 0 0 0 0-9zM10.300 10.300l3.200 3.200M5 7h4",
   fit: "M2.500 6V2.500H6M10 2.500h3.500V6M13.500 10v3.500H10M6 13.500H2.500V10",
   retention: "M8 2a6 6 0 1 1-5.600 3.800M2 2.500v3.300h3.300M8 5v3l2 1.500",
+  archive: "M2 3.500h12v3H2zM3 6.500v7h10v-7M6.500 9h3",
+  trash: "M3 4.500h10M6.500 4.500V2.800h3v1.700M4.500 4.500l.6 9h5.800l.6-9M7 7v4M9 7v4",
+  table: "M2 3h12v10H2zM2 6.500h12M2 10h12M6 6.500V13",
 };
 
 /** Inline SVG icon. Decorative unless ``label`` is given. */

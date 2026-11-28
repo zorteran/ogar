@@ -626,7 +626,9 @@ async def sync(
 
     At most one query per signature field present in scope (three at most), all through the
     query guard. A ``triaged`` group whose alerts kept coming goes back to ``new`` only when
-    ``last_seen`` is newer than when it was triaged AND ``alerts.retriage_hours`` have passed."""
+    ``last_seen`` is newer than when it was triaged AND ``alerts.retriage_hours`` have passed.
+    Not on an archived operation."""
+    operation.require_writable()
     try:
         async with queue_lease(deps.sessions, operation.id):
             return await _sync(deps, operation, actor, now or datetime.now(UTC))
@@ -886,6 +888,7 @@ async def triage_group(
     """Run the mission engine on one group (a human, by hand, or the queue). Takes the queue
     lease for its duration: raises ``QueueBusyError`` when another run holds it. The mission is
     created and the group marked ``triaging`` before any work; a crash marks it ``failed``."""
+    operation.require_writable()
     group_id = group if isinstance(group, uuid.UUID) else group.id
     async with queue_lease(deps.sessions, operation.id):
         await _recover_stale(deps, operation, now or datetime.now(UTC))
@@ -989,6 +992,7 @@ async def triage_next(
     Budgets: ``alerts.max_per_run`` per call (``limit`` can only lower it) and
     ``alerts.max_per_day`` in any 24 hours; groups below ``alerts.min_severity`` are skipped
     (``unknown`` severity is always eligible). Another run holding the queue = ``busy``."""
+    operation.require_writable()
     cfg = deps.settings.alerts
     clock = now or datetime.now(UTC)
     run = QueueRun(day_max=cfg.max_per_day)

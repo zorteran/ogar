@@ -63,7 +63,14 @@ from ogar.detection.publish import (
 )
 from ogar.detection.view import candidate_detail
 from ogar.discovery.job import discover_operation
-from ogar.domain.models import Actor, Operation, QueryContext, Scope, TimeRange
+from ogar.domain.models import (
+    Actor,
+    Operation,
+    OperationArchivedError,
+    QueryContext,
+    Scope,
+    TimeRange,
+)
 from ogar.emulation.atomics import load_tests
 from ogar.emulation.service import EmulationError, request_emulation, request_scenario
 from ogar.emulation.service import verify as verify_emulation
@@ -216,6 +223,8 @@ def _run[T](coro_fn: Callable[[], Awaitable[T]]) -> T:
         raise _fail(f"backend error: {exc}") from exc
     except operations.OperationNotFoundError as exc:
         raise _fail(f"operation not found: {exc}") from exc
+    except OperationArchivedError as exc:
+        raise _fail(str(exc)) from exc
     except OSError as exc:
         raise _fail(f"connection error: {exc}") from exc
 
@@ -330,17 +339,93 @@ def operation_create(
 
 
 @op_app.command("list")
-def operation_list(config: ConfigOpt = None) -> None:
+def operation_list(
+    archived: Annotated[bool, typer.Option("--archived", help="Only archived operations")] = False,
+    all_: Annotated[bool, typer.Option("--all", help="Active and archived operations")] = False,
+    config: ConfigOpt = None,
+) -> None:
+    """Active operations (``--archived``: only the archived ones, ``--all``: both)."""
     settings = load_settings(config)
+    which: operations.ArchiveFilter = "all" if all_ else "archived" if archived else "active"
 
     async def go() -> None:
         async with _db(settings) as sessions, sessions() as session:
-            for op in await operations.list_operations(session):
+            for op in await operations.list_operations(session, which):
+                mark = "  ARCHIVED" if op.archived else ""
                 typer.echo(
                     f"{op.id}  {op.name}  [{op.classification}]  phase={op.phase.value}  "
                     f"env={op.environment}  {_scope_sources(settings, op)}  "
-                    f"window={op.scope.time_from.isoformat()}..{op.scope.time_to.isoformat()}"
+                    f"window={op.scope.time_from.isoformat()}..{op.scope.time_to.isoformat()}{mark}"
                 )
+
+    _run(go)
+
+
+@op_app.command("archive")
+def operation_archive(
+    name: Annotated[str, typer.Argument(help="Operation name or id")],
+    reason: Annotated[str, typer.Option("--reason", help="Why (3-500 characters)")],
+    config: ConfigOpt = None,
+) -> None:
+    """Put an operation away: read-only, reversible, nothing is deleted."""
+    settings = load_settings(config)
+
+    async def go() -> None:
+        async with _db(settings) as sessions, sessions() as session, session.begin():
+            try:
+                op = await operations.archive_operation(
+                    session, name, reason=reason, actor=_actor()
+                )
+            except (
+                operations.OperationBusyError,
+                operations.OperationStateError,
+                ValueError,
+            ) as exc:
+                raise _fail(str(exc)) from exc
+        typer.echo(
+            f"{op.name}: archived (read-only); undo with: ogar operation unarchive {op.name}"
+        )
+
+    _run(go)
+
+
+@op_app.command("unarchive")
+def operation_unarchive(
+    name: Annotated[str, typer.Argument(help="Operation name or id")], config: ConfigOpt = None
+) -> None:
+    """Make an archived operation active again."""
+    settings = load_settings(config)
+
+    async def go() -> None:
+        async with _db(settings) as sessions, sessions() as session, session.begin():
+            try:
+                op = await operations.unarchive_operation(session, name, actor=_actor())
+            except operations.OperationStateError as exc:
+                raise _fail(str(exc)) from exc
+        typer.echo(f"{op.name}: active again")
+
+    _run(go)
+
+
+@op_app.command("delete")
+def operation_delete(
+    name: Annotated[str, typer.Argument(help="Operation name or id")],
+    confirm: Annotated[str, typer.Option("--confirm", help="The operation's name, again")],
+    config: ConfigOpt = None,
+) -> None:
+    """Delete an EMPTY operation (no missions, ledger, actions, candidates, verdicts).
+    Anything else: archive it instead."""
+    settings = load_settings(config)
+
+    async def go() -> None:
+        async with _db(settings) as sessions, sessions() as session, session.begin():
+            try:
+                result = await operations.delete_operation(
+                    session, name, confirm=confirm, actor=_actor()
+                )
+            except (operations.OperationNotEmptyError, operations.ConfirmationError) as exc:
+                raise _fail(str(exc)) from exc
+        typer.echo(f"{result['name']}: deleted (audit rows kept)")
 
     _run(go)
 
@@ -1232,6 +1317,7 @@ def cti_focus(
     async def go() -> None:
         async with _db(settings) as sessions, sessions() as session, session.begin():
             op = await operations.get_operation(session, operation)
+            op.require_writable()
             focus = await coverage.get_focus(session, op.id)
             for tid in technique or []:
                 status = await stix_loader.validate_technique_id(session, tid)

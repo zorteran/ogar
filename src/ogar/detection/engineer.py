@@ -103,6 +103,7 @@ async def engineer_detection(
     ``source`` is the connection the rule is written for: the probe, field lookup, backtest and
     the rule's index patterns all use that source and its scope patterns. Default: the source the
     finding's evidence was queried on (see ``_evidence_source``)."""
+    operation.require_writable()
     cfg = deps.settings.detection
     runner = runner or make_runner(cfg)
     snapshot = await deps.hunt.snapshot(mission_id)

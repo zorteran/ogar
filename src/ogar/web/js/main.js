@@ -2,6 +2,7 @@
 // subscriptions. No build step, no external requests (ADR-014).
 
 import * as api from "./api.js";
+import * as archive from "./archive.js";
 import { on } from "./bus.js";
 import { $, clear, h, icon } from "./dom.js";
 import { fmt, lang, setLang, setTimeZone, t, timeZone, tk } from "./i18n.js";
@@ -29,6 +30,10 @@ import * as qualityView from "./views/quality.js";
 import * as sourcesView from "./views/sources.js";
 
 const ROLES = ["viewer", "analyst", "lead", "admin"];
+
+// The shell keeps every operation, archived ones too (an archived operation still opens, read-only);
+// the switcher and the list decide what to show.
+const OPS_URL = "/api/operations?archived=all";
 
 // Screens of an operation: id = path segment and i18n key, key = second key of "g <key>".
 const SCREENS = [
@@ -147,7 +152,7 @@ function context(route) {
     /** Operations changed (created, scope changed): reload the list the shell keeps, then draw again. */
     reload: async () => {
       api.invalidate("/api/");
-      app.ops = await api.get("/api/operations", 0);
+      app.ops = await api.get(OPS_URL, 0);
       render();
     },
     drawer: (content) => {
@@ -219,6 +224,7 @@ function render() {
 
   const ctx = context(route);
   let node;
+  let banner = null;
   try {
     if (route.screen === "unknown") {
       node = ui.empty(t("state.not_found"), t("state.not_found_detail"), { icon: "warning", action: ui.linkButton(t("nav.operations"), "#/") });
@@ -226,13 +232,14 @@ function render() {
       node = ui.empty(t("state.no_operation", { name: route.opName }), t("state.no_operation_detail"), { icon: "warning", action: ui.linkButton(t("nav.operations"), "#/") });
     } else {
       node = VIEWS[route.screen].view(ctx);
+      banner = archive.banner(ctx); // "archived, read-only" on every screen of an archived operation
     }
   } catch (error) {
     console.error(error);
     node = ui.errorBox(error, render);
   }
   if (token !== app.token) return;
-  clear(main, node);
+  clear(main, banner, node);
   setTimeout(() => {
     if (token !== app.token) return;
     if (!app.drawerSet) clear($("drawer"));
@@ -284,7 +291,8 @@ function paintTopbar(route) {
         onchange: (event) => { if (event.target.value) router.go(["o", event.target.value]); else router.go([]); },
       },
       h("option", { value: "" }, t("nav.all_operations")),
-      app.ops.map((o) => h("option", { value: o.name, selected: route.op && o.id === route.op.id }, o.name)))
+      // active operations, plus the one on screen when it is archived
+      app.ops.filter((o) => !o.archived_at || (route.op && o.id === route.op.id)).map((o) => h("option", { value: o.name, selected: route.op && o.id === route.op.id }, o.archived_at ? `${o.name} · ${t("ops.archived")}` : o.name)))
     : null;
   if (opSelect) opSelect.value = route.op ? route.op.name : "";
   const role = app.session.role;
@@ -368,7 +376,7 @@ async function paletteItems() {
       /* the palette still works without missions */
     }
   }
-  for (const op of app.ops) items.push({ group: t("palette.operation"), label: op.name, hint: tk("phase", op.phase), run: () => router.go(["o", op.name]) });
+  for (const op of app.ops) items.push({ group: t("palette.operation"), label: op.name, hint: op.archived_at ? t("ops.archived") : tk("phase", op.phase), run: () => router.go(["o", op.name]) });
   items.push({ group: t("palette.command"), label: t("nav.operations"), hint: "g o", run: () => router.go([]) });
   items.push({ group: t("palette.command"), label: t("nav.sources"), hint: "g s", run: () => router.go(["sources"]) });
   items.push({ group: t("palette.command"), label: t("prefs.theme"), hint: "t", run: toggleTheme });
@@ -653,7 +661,7 @@ async function boot() {
     if (!forcedLang && !pref("lang", null)) await setLang(app.session.language);
     ui.setClassificationLevels(app.session.classification.levels);
     ui.setClassificationMarks(app.session.classification_marks);
-    app.ops = await api.get("/api/operations", 0);
+    app.ops = await api.get(OPS_URL, 0);
   } catch (error) {
     clear($("main"), ui.errorBox(error, () => location.reload()));
     api.watchConnection();

@@ -277,6 +277,7 @@ class QueryService:
         source: str | None = None,
     ) -> QueryOutcome:
         """Run one query. ``analytic=True`` raises the row cap for deterministic primitives."""
+        ctx.operation.require_writable()  # every query writes a ledger row: not on an archived one
         scope = ctx.operation.scope
         limits = scope.limits
         window = time_range or TimeRange(start=scope.time_from, end=scope.time_to)

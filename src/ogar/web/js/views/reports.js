@@ -43,7 +43,7 @@ function operationPane(ctx, kind) {
   const entry = built.get(`${op.id}:${kind}`);
   const title = tk("reports.kind", kind);
   const run = (regenerate) => generate(op, kind, regenerate);
-  const generateButton = (label, regenerate, glyph) => ui.gated(ctx, "analyst", ui.button(label, { kind: regenerate ? undefined : "primary", glyph, onclick: () => run(regenerate), dataset: { fkey: "generate" } }));
+  const generateButton = (label, regenerate, glyph) => ui.gated(ctx, "analyst", ui.button(label, { kind: regenerate ? undefined : "primary", glyph, onclick: () => run(regenerate), dataset: { fkey: "generate" } }), { ignoreArchive: true }); // reports are reads: they keep working on an archived operation
 
   const buttons = entry && entry.state === "done"
     ? [

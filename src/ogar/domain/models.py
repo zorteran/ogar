@@ -164,6 +164,19 @@ class TimeRange(BaseModel):
         return TimeRange(start=start, end=end) if start < end else None
 
 
+class OperationArchivedError(Exception):
+    """A write was attempted on an archived (read-only) operation. ``code`` is machine-readable:
+    the API returns it next to the text (HTTP 409)."""
+
+    code = "operation_archived"
+
+    def __init__(self, name: str) -> None:
+        super().__init__(
+            f"operation {name!r} is archived and read-only; unarchive it to work in it again"
+        )
+        self.operation = name
+
+
 class Operation(BaseModel):
     id: uuid.UUID
     name: str
@@ -172,6 +185,20 @@ class Operation(BaseModel):
     team: str | None = None
     environment: str = "default"
     scope: Scope
+    created_at: datetime | None = None
+    #: archived = put away and read-only; ``None`` = active (reversible, see services.operations)
+    archived_at: datetime | None = None
+    archived_by: str | None = None
+    archive_reason: str | None = None
+
+    @property
+    def archived(self) -> bool:
+        return self.archived_at is not None
+
+    def require_writable(self) -> None:
+        """The one check every write path of an operation makes. Reading is never blocked."""
+        if self.archived:
+            raise OperationArchivedError(self.name)
 
 
 class QueryContext(BaseModel):

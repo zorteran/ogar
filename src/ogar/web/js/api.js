@@ -14,6 +14,7 @@ export class ApiError extends Error {
     this.status = status;
     this.detail = detail;
     this.code = typeof problem === "object" && problem !== null ? problem.code || null : null; // machine-readable: the UI translates it
+    this.body = typeof problem === "object" && problem !== null ? problem.body || null : null; // the whole error object (blockers, counts)
     this.path = path;
   }
 }
@@ -92,8 +93,8 @@ async function detailOf(response) {
   try {
     const body = JSON.parse(text);
     const code = typeof body.code === "string" ? body.code : null;
-    if (typeof body.detail === "string") return { detail: body.detail, code };
-    if (Array.isArray(body.detail)) return { detail: body.detail.map((d) => `${(d.loc || []).slice(1).join(".")}: ${d.msg}`).join("; "), code };
+    if (typeof body.detail === "string") return { detail: body.detail, code, body };
+    if (Array.isArray(body.detail)) return { detail: body.detail.map((d) => `${(d.loc || []).slice(1).join(".")}: ${d.msg}`).join("; "), code, body };
   } catch {
     /* not JSON */
   }
@@ -159,6 +160,11 @@ export async function put(path, payload) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload ?? {}),
   });
+  return body(response);
+}
+
+export async function del(path) {
+  const response = await request(path, { method: "DELETE" });
   return body(response);
 }
 
