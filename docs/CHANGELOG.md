@@ -8,6 +8,53 @@ Testy: 277 jednostkowych/kontraktowych/architektury + 22 integracyjne; ruff i my
 Legenda weryfikacji: **LAB** = sprawdzone na labie z prawdziwym modelem i prawdziwymi usługami;
 **TEST** = tylko testy automatyczne (mock LLM / atrapa API).
 
+## Przebieg end-to-end oczami analityka i poprawki poprawności wyników — 2026-11-28
+
+Pełny tor na pilocie GOAD w nowej operacji (kreator w UI → discovery → hunt łańcucha
+spray / zdalne wykonanie / kerberoasting → ocena ustalenia → reguła → bramka → triage alertów),
+każde twierdzenie misji sprawdzane własnym zapytaniem w Elasticu. Liczby w dowodach się zgadzały;
+błędne bywały wnioski, pokrycie i luki. Poprawione:
+
+- **Pokrycie ATT&CK** liczyło każdą technikę hipotezy wg statusu hipotezy, więc kerberoasting
+  wyszedł „potwierdzony", choć misja go nie potwierdziła. Teraz hipoteza wielotechnikowa zalicza
+  technikę tylko wtedy, gdy niesie ją ustalenie tej hipotezy (także podtechnika / technika
+  nadrzędna); reszta dostaje `inconclusive`.
+- **Intake: jedna rodzina technik na hipotezę** (reguła w kodzie, limit hipotez 3 → 4). Łańcuch to
+  kilka hipotez, po jednej na krok — dzięki temu każdy krok ma własną intencję i własny playbook.
+  Triage alertu jest wyjątkiem (jedna hipoteza z technikami reguły).
+- **Werdykt nie może przeczyć ustaleniom:** `refuted` jest odrzucane, gdy hipotezę wspiera
+  ustalenie; `inconclusive` planner dostaje raz do ponownego rozważenia, gdy ustalenie niesie
+  technikę hipotezy.
+- **Indeksy alertów poza zapytaniami o zdarzenia.** Alerty Kibany to kopie zdarzeń (z tym samym
+  `event.dataset`), więc zapytania po całym zakresie liczyły zdarzenia podwójnie (zmierzone:
+  3 zdarzenia + 4 kopie). `QueryService.targets_for` zwraca domyślnie tylko wzorce zdarzeń;
+  kolejka alertów i przegląd detekcji proszą o indeks alertów jawnie. Dotyczy też discovery,
+  baseline'u, sweepu IOC, backtestu i listy `index` w generowanych regułach. Guard nadal
+  pozwala nazwać indeks alertów wprost.
+- **Mapa adres–host–rola dla agentów.** Discovery zbiera adresy hostów z `host.ip`, synchronizacja
+  katalogu oznacza kontrolery domeny (migracja `0013_asset_roles`). Wynik narzędzia dostaje linię
+  `ADDRESS MAP` dla adresów obecnych w tekście, a intake i planner krótką tabelę hostów.
+- **Klient LLM:** całkowity limit czasu wywołania (`llm.timeout_s`, domyślnie 300 s, jedno
+  ponowienie). Misja triage'u wisiała 30+ minut na wywołaniu, na które serwer modelu nie
+  odpowiadał i którego nie przerywał limit odczytu httpx. `kill -USR1` na `ogar serve` zapisuje
+  w logu, gdzie czeka każde zadanie asyncio.
+- **Prompty i playbook:** bez wniosków przyczynowych ponad obserwacje, luka tylko dla tego, czego
+  szukano, zapytania playbooka przed „nie występuje", bez haseł w tekście; kerberoasting — jeden
+  bilet RC4 dla konta użytkownika wystarcza, semantyka pól 4769.
+
+**LAB (pilot GOAD, Qwen 27B), ten sam brief przed i po:** przed — 2 hipotezy po 3 techniki,
+kerberoasting pominięty mimo biletu w obserwacji, `10.10.20.22` trzykrotnie opisany jako
+winterfell, fałszywa luka „kontrolery to stacje", wniosek o kompromitacji konta bez dowodu.
+Po — 3 hipotezy, wszystkie `supported`, poprawne hosty, T1047 przy WMI, 0 zapytań po indeksie
+alertów, 2,5 min i 433 tys. tokenów. To jeden przebieg: przebieg pośredni (przed regułą o
+werdykcie) znalazł kerberoasting, ale odrzucił zdalne wykonanie, więc zmienność modelu zostaje.
+**Niesprawdzone:** publikacja reguły i emulacja (akcje czekają w bramce na człowieka), zrzut
+zadań na sygnał, limit czasu na prawdziwym zawieszeniu (tylko test), migracja 0013 poza pilotem.
+**Zostało z listy:** podgląd reguły w bramce, redakcja haseł w kodzie (dziś tylko prompt), okno
+czasu misji w UI, powiązanie ustaleń z własną emulacją, odświeżanie oceny w raporcie, odzyskiwanie
+misji po restarcie serwera, liczenie tego samego zdarzenia z dwóch zbiorów (`system.security`
+i `endpoint.events.security`), uwagi UX.
+
 ## Werdykt na dwóch osiach: sprawdzenie na pilocie i zawężenia — 2026-11-27
 
 Decyzja: [ADR-023](adr/ADR-023-werdykt-na-dwoch-osiach.md). Uzupełnia wpis poniżej (backend).
