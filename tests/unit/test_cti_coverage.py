@@ -15,7 +15,7 @@ from ogar.cti.documents import load_document
 from ogar.cti.extract import chunk_text, extract_report
 from ogar.cti.ioc import extract_iocs, refang
 from ogar.cti.sweep import sweep
-from ogar.db.models import AgentStepRow, QueryLedgerRow
+from ogar.db.models import AgentStepRow, GraphNodeRow, QueryLedgerRow
 from ogar.domain.models import Operation
 from ogar.graphs import store
 from ogar.graphs.kinds import GLOBAL_SCOPE, ExistingRule, Graph, Ioc, ThreatFocus
@@ -322,3 +322,58 @@ async def test_ioc_sweep_is_deterministic_and_respects_the_ioc_lifecycle(
         and snap.mission.status == "closed"
         and snap.mission.input_kind == "ioc_sweep"
     )
+
+
+def test_hunt_status_credits_only_techniques_a_finding_carries() -> None:
+    chain = ["T1110.003", "T1021.002", "T1558.003"]
+    findings = [["T1110.003"], ["T1021"]]  # spray exact; the parent of the SMB sub-technique
+    f = coverage.hunt_status_for
+    assert f("T1110.003", chain, "supported", findings) == "supported"
+    assert f("T1021.002", chain, "supported", findings) == "supported"  # finding has the parent
+    assert f("T1558.003", chain, "supported", findings) == "inconclusive"
+    # a finding on a sub-technique credits the parent id of the hypothesis, never a sibling
+    assert f("T1021", ["T1021", "T1110"], "supported", [["T1021.002"]]) == "supported"
+    assert f("T1110", ["T1021", "T1110"], "supported", [["T1021.002"]]) == "inconclusive"
+    assert f("T1021.001", ["T1021.001", "T1110"], "supported", [["T1021.002"]]) == "inconclusive"
+    # no findings at all on a multi-family hypothesis: nothing is evidenced
+    assert f("T1110.003", chain, "supported", []) == "inconclusive"
+
+
+def test_hunt_status_single_family_and_other_statuses_unchanged() -> None:
+    f = coverage.hunt_status_for
+    assert f("T1059.001", ["T1059.001"], "supported", []) == "supported"
+    assert f("T1059.001", ["T1059", "T1059.001"], "supported", [[]]) == "supported"
+    for status in ("refuted", "inconclusive", "open", "testing"):
+        assert f("T1558.003", ["T1110.003", "T1558.003"], status, [["T1110.003"]]) == status
+
+
+async def test_coverage_does_not_credit_unevidenced_techniques_of_a_supported_hypothesis(
+    deps: Deps, operation: Operation
+) -> None:
+    mission = await deps.hunt.create_mission(
+        operation, title="chain", input_text="x", actor=ANALYST
+    )
+    node_id, _ = await deps.hunt.add_hypothesis(
+        mission.id,
+        statement="legacy multi-technique hypothesis",
+        technique_ids=["T1059", "T1059.001"],
+        data_sources=["endpoint.events.process"],
+        actor=ANALYST,
+    )
+    async with deps.sessions() as session, session.begin():
+        node = await session.get(GraphNodeRow, node_id)
+        assert node is not None
+        # force the legacy shape: two families, supported, finding carries only T1059.001
+        node.props = node.props | {"technique_ids": ["T1059.001", "T1021"], "status": "supported"}
+        finding = GraphNodeRow(
+            graph=Graph.HUNT.value, scope=str(mission.id), kind="finding", dedup_key="f1",
+            props={"technique_ids": ["T1059.001"]}, classification="JAWNE",
+            mission_id=mission.id, created_by="test",
+        )  # fmt: skip
+        session.add(finding)
+        await session.flush()
+        await store.upsert_edges(session, [(finding.id, node.id, "supports")], actor=ANALYST)
+    async with deps.sessions() as session:
+        rows = {r.technique_id: r for r in await coverage.compute(session, operation)}
+    assert rows["T1059.001"].hunts == ["chain: supported"]
+    assert rows["T1059.001"].result == "supported"

@@ -537,7 +537,9 @@ async def test_intake_cannot_pad_the_mission_with_hypotheses(
             traffic={"direction": "north-south"},
         )
 
-    deps.llm = ScriptedLLM([hyp(1), hyp(2), hyp(3), hyp(4), call("done")])
+    deps.llm = ScriptedLLM(
+        [hyp(n) for n in range(1, roles.MAX_INTAKE_HYPOTHESES + 2)] + [call("done")]
+    )
     mission_id = await _mission(deps, operation)
     result = await roles.run_intake(deps, operation, mission_id)
     assert result.terminal_tool == "done" and result.invalid_tool_calls == 1
@@ -572,3 +574,52 @@ async def test_intake_sends_an_unverified_missing_telemetry_claim_back_once(
     assert "INCONCLUSIVE" in results[1]
     snap = await deps.hunt.snapshot(mission_id)
     assert len(snap.of("hypothesis")) == 1 and len(snap.of("gap")) == 1
+
+
+async def test_intake_rejects_a_multi_family_hypothesis_and_accepts_one_per_technique(
+    deps: Deps, operation: Operation, tmp_path: Any
+) -> None:
+    """A chain is several hypotheses: one technique family each, enforced by code."""
+    import json
+
+    from ogar.attack.stix_loader import load_bundle
+    from ogar.domain.models import SYSTEM
+
+    ids = {"T1110.003": "Password Spraying", "T1021.002": "SMB/Windows Admin Shares",
+           "T1558.003": "Kerberoasting"}  # fmt: skip
+    objs = [
+        {
+            "type": "attack-pattern", "id": f"attack-pattern--x{i}", "name": name,
+            "external_references": [{"source_name": "mitre-attack", "external_id": tid}],
+            "x_mitre_is_subtechnique": True,
+        }
+        for i, (tid, name) in enumerate(ids.items())
+    ]  # fmt: skip
+    path = tmp_path / "extra.json"
+    path.write_text(json.dumps({"type": "bundle", "id": "bundle--1", "objects": objs}))
+    async with deps.sessions() as session, session.begin():
+        await load_bundle(session, path, classification="JAWNE", actor=SYSTEM)
+
+    chain = list(ids)
+
+    def hyp(tids: list[str]) -> LLMResponse:
+        return call(
+            "propose_hypothesis",
+            statement=f"If {tids} is active, zeek.connection shows it",
+            technique_ids=tids,
+            data_sources=["zeek.connection"],
+            traffic={"direction": "east-west"},
+        )
+
+    deps.llm = ScriptedLLM([hyp(chain)] + [hyp([t]) for t in chain] + [call("done")])
+    mission_id = await _mission(deps, operation)
+    result = await roles.run_intake(deps, operation, mission_id)
+    refused = [s for s in result.steps if s.kind == "tool" and not s.ok]
+    assert len(refused) == 1
+    assert "one hypothesis per technique" in refused[0].text
+    assert "T1110.003, T1021.002, T1558.003" in refused[0].text
+    hyps = (await deps.hunt.snapshot(mission_id)).of("hypothesis")
+    assert [h.props["technique_ids"] for h in hyps] == [[t] for t in chain] or {
+        h.props["technique_ids"][0] for h in hyps
+    } == set(chain)
+    assert len(hyps) == 3 and result.terminal_tool == "done"
