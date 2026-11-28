@@ -65,6 +65,7 @@ from ogar.db.models import (
     SourceRow,
     as_utc,
 )
+from ogar.dco import incidents as dco_incidents
 from ogar.dco import phases
 from ogar.dco import reports as dco_reports
 from ogar.dco.inventory import InventoryError, find_inventory, import_inventory_text
@@ -1014,6 +1015,7 @@ async def mission_state(request: Request, mission_id: uuid.UUID) -> dict[str, An
     await _attach_reviews(deps, mission_op, nodes)
     await _attach_assessments(deps, mission_op, nodes)
     await _attach_emulation_context(deps, mission_op, nodes, mission_id)
+    await dco_incidents.attach_incidents(deps, mission_op, nodes)
     return {
         "mission": _with_queue_position(
             deps, {k: v for k, v in _row(snapshot.mission).items() if k != "report_md"}
@@ -1728,10 +1730,13 @@ async def operation_summary(request: Request, operation_id: uuid.UUID) -> dict[s
             bump(totals["assessments"], verdict)
             if mission_id is not None:
                 bump(per_mission[str(mission_id)]["assessments"], verdict)
+    # one incident identity across missions; next to (never instead of) the finding counts
+    incident_groups = await dco_incidents.load_environment_incidents(deps, op, context=False)
     return {
         "classification": op.classification,
         "missions": {status: count for status, count in missions},
         **totals,
+        "incidents": dco_incidents.summary_counts(incident_groups.for_operation(op.id)),
         "ledger": {status: count for status, count in ledger},
         "ledger_incomplete": incomplete,
         "actions": {status: count for status, count in actions},
@@ -2194,11 +2199,45 @@ async def operation_findings(
     await _attach_reviews(deps, op, found)
     await _attach_assessments(deps, op, found)
     await _attach_emulation_context(deps, op, found)
+    await dco_incidents.attach_incidents(deps, op, found)
     if review == "none":
         found = [n for n in found if n["review"] is None]
     elif review != "any":
         found = [n for n in found if n["review"] and n["review"]["verdict"] == review]
     return found[:limit]
+
+
+@app.get("/api/operations/{operation_id}/incidents")
+async def operation_incidents(request: Request, operation_id: uuid.UUID) -> dict[str, Any]:
+    """The operation's findings grouped by incident (technique family + host + artifact, time
+    overlap), computed now and never stored. Findings of other operations of the same
+    environment that belong to a group are listed in it, named by operation (read-only)."""
+    await _authorize(request)
+    deps = _deps(request)
+    op = await _operation(deps, operation_id)
+    env = await dco_incidents.load_environment_incidents(deps, op)
+    groups = env.for_operation(op.id)
+    mine = str(op.id)
+    return {
+        "operation": op.name,
+        "environment": op.environment,
+        "summary": dco_incidents.summary_counts(groups),
+        "groups": [g.model_dump() for g in groups],
+        "ungrouped": [
+            {
+                "id": m.id,
+                "ref": m.id.replace("-", "")[:8],
+                "title": str(m.props.get("title", "")),
+                "severity": str(m.props.get("severity", "info")),
+                "mission_id": m.mission_id,
+                "created_at": m.created_at.isoformat(),
+                "emulation_traces": list(m.traces),
+            }
+            for m in env.ungrouped
+            if m.operation_id == mine
+        ],
+        "other_operations": sorted({o for g in groups for o in g.operations if o != op.name}),
+    }
 
 
 @app.get("/api/operations/{operation_id}/inventory")

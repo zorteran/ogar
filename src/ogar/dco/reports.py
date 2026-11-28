@@ -20,11 +20,13 @@ from ogar.agents.loop import run_agent
 from ogar.audit import log as audit
 from ogar.coverage import engine as coverage
 from ogar.db.models import ActionRequestRow, GraphNodeRow, MissionRow, QueryLedgerRow, as_utc
+from ogar.dco import incidents as dco_incidents
 from ogar.dco import phases
 from ogar.domain.models import Actor, Operation
 from ogar.graphs import store
 from ogar.graphs.kinds import Graph
 from ogar.hunt.service import short
+from ogar.knowledge.incidents import IncidentGroup
 from ogar.llm.client import LLMError
 
 REPORTER = Actor(type="agent", id="reporter")
@@ -47,6 +49,10 @@ class OperationFacts:
         self.coverage: list[coverage.CoverageRow] = []
         self.sensors: list[dict[str, Any]] = []
         self.terrain: list[dict[str, Any]] = []
+        #: incidents with a finding of this operation (read-time grouping across missions)
+        self.incidents: list[IncidentGroup] = []
+        #: this operation's findings that have no technique (never grouped): id -> title, severity
+        self.ungrouped: list[Any] = []
 
     def of(self, kind: str, since: datetime | None = None) -> list[GraphNodeRow]:
         rows = self.nodes.get(kind, [])
@@ -125,6 +131,9 @@ async def gather(deps: Deps, operation: Operation) -> OperationFacts:
                 session, graph=Graph.ENV, scope=str(operation.id), kind="key_terrain"
             )
         ]
+    env = await dco_incidents.load_environment_incidents(deps, operation)
+    facts.incidents = env.for_operation(operation.id)
+    facts.ungrouped = [m for m in env.ungrouped if m.operation_id == str(operation.id)]
     return facts
 
 
@@ -149,17 +158,108 @@ async def _summary(deps: Deps, operation: Operation, facts_text: str) -> str:
     return NO_SUMMARY[deps.settings.language]
 
 
-def _finding_lines(facts: OperationFacts, since: datetime | None = None) -> list[str]:
-    lines = []
-    for f in facts.of("finding", since):
-        p = f.props
-        lines += [
-            f"- **[{p['severity'].upper()}] {p['title']}** (`{short(f.id)}`, misja: {facts.title(f.mission_id)})",
-            f"  - {p['description']}",
-            f"  - ATT&CK: {', '.join(p['technique_ids']) or '—'}; obiekty: {', '.join(p['entities']) or '—'}; "
-            f"dowody: {len(p['observation_ids'])} obserwacji",
+_SEVERITY_PL = {"info": "INFO", "low": "NISKI", "medium": "ŚREDNI", "high": "WYSOKI",
+                "critical": "KRYTYCZNY"}  # fmt: skip
+_VERDICT_PL = {"confirmed": "POTWIERDZONE", "false_positive": "FAŁSZYWY ALARM",
+               "benign": "OCZEKIWANE"}  # fmt: skip
+_TRACE_PL = {"ogar_runner": "plik runnera OGAR", "atomic_convention": "konwencja Atomic Red Team",
+             "atomic_bundle": "artefakt testu z lokalnego pakietu atomics"}  # fmt: skip
+_SEV_RANK = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
+_pl = dco_incidents.plural_pl
+
+
+def incident_headline(groups: list[IncidentGroup], operation_id: Any, ungrouped: int = 0) -> str:
+    """ "3 incydenty, w tym 1 krytyczny; łącznie 11 ustaleń w 6 misjach": the incident count
+    comes first, the finding count is what is behind it (this operation's findings only)."""
+    mine = str(operation_id)
+    findings = [f for g in groups for f in g.findings if f["operation_id"] == mine]
+    missions = {f["mission_id"] for f in findings}
+    n = len(groups)
+    crit = sum(1 for g in groups if g.severity == "critical")
+    high = sum(1 for g in groups if g.severity == "high")
+    parts = []
+    if crit:
+        parts.append(f"{crit} {_pl(crit, 'krytyczny', 'krytyczne', 'krytycznych')}")
+    if high:
+        parts.append(f"{high} {_pl(high, 'wysoki', 'wysokie', 'wysokich')}")
+    text = f"{n} {_pl(n, 'incydent', 'incydenty', 'incydentów')}"
+    if parts:
+        text += ", w tym " + ", ".join(parts)
+    k, m = len(findings), len(missions)
+    text += (
+        f"; łącznie {k} {_pl(k, 'ustalenie', 'ustalenia', 'ustaleń')} "
+        f"w {m} {_pl(m, 'misji', 'misjach', 'misjach')}"
+    )
+    if ungrouped:
+        text += f"; ponadto {ungrouped} bez techniki ATT&CK (poza grupowaniem)"
+    return text
+
+
+def _incident_lines(
+    facts: OperationFacts, operation_id: Any, since: datetime | None = None
+) -> list[str]:
+    """Each incident once, its member findings (of this operation) underneath."""
+    mine = str(operation_id)
+    groups = [
+        g
+        for g in facts.incidents
+        if since is None
+        or any(
+            f["operation_id"] == mine and datetime.fromisoformat(f["created_at"]) >= since
+            for f in g.findings
+        )
+    ]
+    ungrouped = [m for m in facts.ungrouped if since is None or m.created_at >= since]
+    if not groups and not ungrouped:
+        return ["- brak"]
+    out = [f"**Incydenty:** {incident_headline(groups, operation_id, len(ungrouped))}", ""]
+    for g in groups:
+        members = [f for f in g.findings if f["operation_id"] == mine]
+        lead = max(members or g.findings, key=lambda f: _SEV_RANK.get(f["severity"], 0))
+        where = f"host: {', '.join(g.hosts)}" if g.hosts else "host: nieustalony"
+        n, m = len(g.findings), len(g.missions)
+        out += [
+            f"- **[{_SEVERITY_PL.get(g.severity, g.severity.upper())}] {lead['title']}** "
+            f"(incydent `{g.incident_id}`; ATT&CK: {', '.join(g.techniques) or '—'}; {where}; "
+            f"artefakt: {g.artifact or '—'}; {n} {_pl(n, 'ustalenie', 'ustalenia', 'ustaleń')} "
+            f"w {m} {_pl(m, 'misji', 'misjach', 'misjach')}, "
+            f"pierwsze {dco_incidents.first_date(g)}{', czas nieznany' if g.time_unknown else ''})"
         ]
-    return lines or ["- brak"]
+        out += [
+            f"  - `{f['ref']}` [{_SEVERITY_PL.get(f['severity'], f['severity'].upper())}] "
+            f"{f['title']} (misja: {f['mission'] or '?'})"
+            for f in members
+        ]
+        foreign = [f for f in g.findings if f["operation_id"] != mine]
+        if foreign:
+            names = ", ".join(sorted({f["operation"] for f in foreign}))
+            out.append(f"  - to samo zdarzenie w innych operacjach: {len(foreign)} ({names})")
+        for ctx in g.emulation["from_actions"]:
+            out.append(
+                f"  - Kontekst emulacji OGAR: {ctx.get('technique_id') or '?'} "
+                f"'{ctx.get('test_name') or '?'}' na `{ctx.get('host')}` (to nie jest werdykt)"
+            )
+        for tr in g.emulation["traces"]:
+            out.append(
+                f"  - Wygląda na ślad emulacji ({_TRACE_PL.get(tr['kind'], tr['kind'])}): "
+                f"`{tr['match']}` (kontekst, nie werdykt)"
+            )
+        if g.review:
+            r = g.review
+            verdict = _VERDICT_PL.get(r["verdict"], r["verdict"])
+            out.append(
+                f"  - Ocena analityka w tym incydencie: **{verdict}** "
+                f"({r['reviewer']}) - {r['reason']}"
+            )
+    if ungrouped:
+        out += ["", "Ustalenia bez techniki ATT&CK:"]
+        out += [
+            f"- `{m.id.replace('-', '')[:8]}` "
+            f"[{_SEVERITY_PL.get(str(m.props.get('severity')), '?')}] "
+            f"{m.props.get('title', '')} (misja: {m.mission_title or '?'})"
+            for m in ungrouped
+        ]
+    return out
 
 
 def _facts_text(operation: Operation, facts: OperationFacts, since: datetime | None) -> str:
@@ -173,9 +273,22 @@ def _facts_text(operation: Operation, facts: OperationFacts, since: datetime | N
         f"Hypothesis [{h.props['status']}]: {h.props['statement']}"
         for h in facts.of("hypothesis", since)
     ]
+    mine = str(operation.id)
+    for g in facts.incidents:
+        members = [f for f in g.findings if f["operation_id"] == mine]
+        if since is not None and not any(
+            datetime.fromisoformat(f["created_at"]) >= since for f in members
+        ):
+            continue
+        first = max(members or g.findings, key=lambda f: _SEV_RANK.get(f["severity"], 0))
+        lines.append(
+            f"Incident [{g.severity}]: {first['title']} ({len(g.findings)} findings in "
+            f"{len(g.missions)} missions, hosts {', '.join(g.hosts) or 'unknown'})"
+        )
     lines += [
-        f"Finding [{f.props['severity']}]: {f.props['title']} - {f.props['description'][:300]}"
-        for f in facts.of("finding", since)
+        f"Finding without technique [{m.props.get('severity')}]: {m.props.get('title')}"
+        for m in facts.ungrouped
+        if since is None or m.created_at >= since
     ]
     lines += [f"Gap: {g.props['description'][:250]}" for g in facts.of("gap", since)]
     lines += [
@@ -222,7 +335,7 @@ async def sitrep(deps: Deps, operation: Operation, *, hours: int = 24) -> str:
         "",
         "## 3. Ustalenia w okresie",
         "",
-        *_finding_lines(facts, since),
+        *_incident_lines(facts, operation.id, since),
         "",
         "## 4. Luki telemetryczne w okresie",
         "",
@@ -310,7 +423,7 @@ async def final_report(deps: Deps, operation: Operation) -> str:
         "",
         "## 4. Ustalenia",
         "",
-        *_finding_lines(facts),
+        *_incident_lines(facts, operation.id),
         "",
         "## 5. Luki telemetryczne",
         "",
