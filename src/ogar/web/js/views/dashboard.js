@@ -7,6 +7,7 @@ import { emit } from "../bus.js";
 import { h, icon } from "../dom.js";
 import { fmt, t, tk } from "../i18n.js";
 import { baselineDialog, discoveryButton } from "../jobs.js";
+import * as next from "../next.js";
 import { nodeText } from "../parts.js";
 import { reviewBadge } from "../review.js";
 import { windowText } from "../scope.js";
@@ -226,7 +227,7 @@ export function view(ctx) {
       ],
     }),
     h("div", { class: "grid" },
-      h("div", { class: "span-12" }, phasePanel(ctx, base)),
+      h("div", { class: "span-12" }, ui.loader(() => next.load(base), (data) => next.panel(ctx, data), { lines: 4 })),
       h("div", { class: "span-12" }, alertsStrip(ctx, base)),
       ui.loader(() => api.get(`${base}/summary`), (s) => h("div", { class: "grid" },
         h("div", { class: "span-8" }, resultsPanel(ctx, s)),
@@ -235,6 +236,7 @@ export function view(ctx) {
         h("div", { class: "span-6" }, ledgerPanel(ctx, s))), { class: "span-12", lines: 6 }),
       h("div", { class: "span-6" }, scopePanel(ctx)),
       h("div", { class: "span-6" }, visibilityPanel(ctx, base)),
+      h("div", { class: "span-12" }, phasePanel(ctx, base)),
       h("div", { class: "span-12" }, scopeHistoryPanel(base)),
       h("div", { class: "span-12" }, eventsPanel(ctx, base))),
   ];

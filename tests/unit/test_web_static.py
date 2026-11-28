@@ -173,3 +173,56 @@ def test_sources_and_wizard_never_hold_a_secret_or_address() -> None:
         assert not re.search(r"\b10\.\d+\.\d+\.\d+\b", path.read_text(encoding="utf-8")), _name(
             path
         )
+
+
+def test_every_screen_has_help_checklist_and_tour_text_in_both_languages() -> None:
+    """Guidance text is looked up with computed keys (``tk``), which the literal-key scan cannot
+    see: check each screen of the rail and the shell has its help, each checklist step its text,
+    each tour step its title and text, in Polish and English."""
+    main = (WEB / "js" / "main.js").read_text(encoding="utf-8")
+    rail = re.findall(r'\{ id: "(\w+)", icon: "\w+", key: "\w"', main)
+    assert len(rail) == 12, rail
+    help_js = (WEB / "js" / "help.js").read_text(encoding="utf-8")
+    spec = {
+        name: (int(steps), int(terms or 0))
+        for name, steps, terms in re.findall(
+            r"^  (\w+): \{ steps: (\d+)(?:, terms: (\d+))?", help_js, re.M
+        )
+    }
+    assert set(rail) | {"operations", "sources", "mission"} <= set(spec), "a screen has no help"
+    next_js = (WEB / "js" / "next.js").read_text(encoding="utf-8")
+    ids_block = re.search(r"STEP_IDS = \[(.*?)\]", next_js, re.S)
+    assert ids_block is not None
+    step_ids = re.findall(r'"(\w+)"', ids_block.group(1))
+    tour_js = (WEB / "js" / "tour.js").read_text(encoding="utf-8")
+    tour_ids = re.findall(r'\{ id: "(\w+)", anchor:', tour_js)
+    assert 6 <= len(tour_ids) <= 8 and len(step_ids) == 10
+    for lang in ("pl", "en"):
+        keys = _dict(lang)
+        wanted = {f"hlp.{s}.title" for s in spec} | {f"hlp.{s}.purpose" for s in spec}
+        for screen, (steps, terms) in spec.items():
+            wanted |= {f"hlp.{screen}.step{i}" for i in range(1, steps + 1)}
+            for i in range(1, terms + 1):
+                wanted |= {f"hlp.{screen}.term{i}.k", f"hlp.{screen}.term{i}.d"}
+        tabs = ("hunt", "graph", "ledger", "trace", "report", "chat")
+        wanted |= {f"hlp.mission.tab.{tab}" for tab in tabs}
+        for sid in step_ids:
+            wanted |= {f"next.s.{sid}.{field}" for field in ("name", "desc", "cta")}
+        wanted |= {f"next.state.{s}" for s in ("done", "next", "later", "optional")}
+        for tid in tour_ids:
+            wanted |= {f"tour.{tid}.title", f"tour.{tid}.text"}
+        assert sorted(wanted - set(keys)) == [], lang
+        for sid in step_ids:  # a checklist sentence stays short (docs/UX.md)
+            assert len(keys[f"next.s.{sid}.desc"]) <= 140, (lang, sid)
+
+
+def test_guidance_never_writes_and_stays_dismissible() -> None:
+    """The checklist only navigates or opens existing dialogs; the tour sets its flag on skip and
+    on finish and puts no blocking layer on the page."""
+    nxt = (WEB / "js" / "next.js").read_text(encoding="utf-8")
+    assert "api.post" not in nxt and "api.put" not in nxt and "api.del" not in nxt
+    tour = (WEB / "js" / "tour.js").read_text(encoding="utf-8")
+    assert 'prefs.write(SEEN, "1")' in tour and "function skip" in tour
+    css = (WEB / "css" / "app.css").read_text(encoding="utf-8")
+    block = css.split(".tour {", 1)[1].split("}", 1)[0]
+    assert "inset: 0" not in block and "pointer-events" not in block

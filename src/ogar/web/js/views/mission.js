@@ -5,6 +5,7 @@ import * as api from "../api.js";
 import { emit } from "../bus.js";
 import { h, icon } from "../dom.js";
 import { huntGraph } from "../graph.js";
+import { missionTabHint } from "../help.js";
 import { fmt, t, tk, tn } from "../i18n.js";
 import { detectionDialog } from "../jobs.js";
 import { markdown } from "../md.js";
@@ -620,7 +621,7 @@ export function view(ctx) {
         : chatTab(ctx, m);
       return [
         header(ctx, m, tab),
-        ui.tabs(TABS.map((key) => ({ id: key, label: tk("tab", key), icon: TAB_ICON[key], count: key === "ledger" ? ledger.length : undefined })), tab,
+        ui.tabs(TABS.map((key) => ({ id: key, label: tk("tab", key), icon: TAB_ICON[key], title: missionTabHint(key), count: key === "ledger" ? ledger.length : undefined })), tab,
           (next) => ctx.setQuery({ tab: next === "hunt" ? null : next, row: null, status: null, role: null, intent: null }, false), t("mission.tabs")),
         h("div", { role: "tabpanel", "aria-label": tk("tab", tab) }, body),
       ];

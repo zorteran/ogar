@@ -37,11 +37,11 @@ export function has(key) {
 }
 
 /** Translate an enumerated value: tk("verdict", "supported") -> key "verdict.supported".
- *  An unknown value is shown as is (data may be newer than the UI). */
-export function tk(prefix, value) {
+ *  An unknown value is shown as is (data may be newer than the UI). Optional {name} variables. */
+export function tk(prefix, value, vars) {
   const key = `${prefix}.${value}`;
   const text = state.dict[key] ?? state.fallback[key];
-  return text === undefined ? String(value ?? "") : text;
+  return text === undefined ? String(value ?? "") : fill(text, vars);
 }
 
 /** Plural: tn("n.missions", 3) picks n.missions.one|few|many|other by the language's rules. */

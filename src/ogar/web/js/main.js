@@ -5,8 +5,11 @@ import * as api from "./api.js";
 import { on } from "./bus.js";
 import { $, clear, h, icon } from "./dom.js";
 import { fmt, lang, setLang, setTimeZone, t, timeZone, tk } from "./i18n.js";
+import * as help from "./help.js";
 import * as jobs from "./jobs.js";
+import * as prefs from "./prefs.js";
 import * as router from "./router.js";
+import * as tour from "./tour.js";
 import * as ui from "./ui.js";
 import * as operationsView from "./views/operations.js";
 import * as dashboardView from "./views/dashboard.js";
@@ -77,21 +80,8 @@ const app = {
 
 // ---------------------------------------------------------------- preferences
 
-function pref(key, fallback) {
-  try {
-    return localStorage.getItem(`ogar-${key}`) ?? fallback;
-  } catch {
-    return fallback;
-  }
-}
-
-function setPref(key, value) {
-  try {
-    localStorage.setItem(`ogar-${key}`, value);
-  } catch {
-    /* preferences are best effort */
-  }
-}
+const pref = prefs.read;
+const setPref = prefs.write;
 
 function applyTheme(theme) {
   document.documentElement.dataset.theme = theme;
@@ -250,6 +240,8 @@ function render() {
     main.scrollTop = scroll;
     if (focusKey) restoreFocus(focusKey);
     else if (!samePath) main.focus({ preventScroll: true });
+    tour.maybeStart(route);
+    tour.refresh();
   }, 0);
 }
 
@@ -288,7 +280,7 @@ function paintCrumbs(route) {
 function paintTopbar(route) {
   const opSelect = app.ops.length
     ? h("select", {
-        class: "select", "aria-label": t("nav.operation"), title: t("nav.operation"), style: { "max-width": "220px" },
+        class: "select", "aria-label": t("nav.operation"), title: t("nav.operation"), style: { "max-width": "220px" }, dataset: { tour: "opswitch" },
         onchange: (event) => { if (event.target.value) router.go(["o", event.target.value]); else router.go([]); },
       },
       h("option", { value: "" }, t("nav.all_operations")),
@@ -308,7 +300,7 @@ function paintTopbar(route) {
     ui.iconButton("lang", t("prefs.lang", { lang: lang() === "pl" ? "English" : "polski" }), { onclick: toggleLang }),
     h("button", { class: "btn mono", type: "button", onclick: toggleTz, "aria-pressed": String(timeZone() === "local"), title: t(timeZone() === "utc" ? "prefs.tz_to_local" : "prefs.tz_to_utc"), "aria-label": t("prefs.tz", { zone: fmt.zone() }) }, h("span", { class: "topbar-optional" }, icon("clock")), fmt.zone()),
     ui.iconButton(document.documentElement.dataset.theme === "light" ? "moon" : "sun", t("prefs.theme"), { onclick: toggleTheme }),
-    ui.iconButton("help", t("help.title"), { onclick: openHelp }),
+    ui.iconButton("help", t("help.open_btn"), { onclick: () => openHelp(), dataset: { tour: "help" } }),
     h("span", { class: "chip topbar-optional", title: t("session.title", { actor: app.session.actor, role: tk("role", role), auth: app.session.auth }) }, icon("user"), app.session.actor.replace(/^human:/, ""), " · ", tk("role", role)),
     app.session.auth !== "none" ? h("button", { class: "btn", type: "button", onclick: signOut, title: t("signin.out_title") }, t("signin.out")) : null);
   paintCrumbs(route);
@@ -349,6 +341,7 @@ function paintRail(route) {
 function applyRail() {
   const narrow = window.matchMedia("(max-width: 1100px)").matches;
   $("app").classList.toggle("rail-min", app.railMin || narrow);
+  tour.refresh();
 }
 
 function toggleRail() {
@@ -380,7 +373,9 @@ async function paletteItems() {
   items.push({ group: t("palette.command"), label: t("nav.sources"), hint: "g s", run: () => router.go(["sources"]) });
   items.push({ group: t("palette.command"), label: t("prefs.theme"), hint: "t", run: toggleTheme });
   items.push({ group: t("palette.command"), label: t("prefs.lang", { lang: lang() === "pl" ? "English" : "polski" }), hint: "L", run: toggleLang });
-  items.push({ group: t("palette.command"), label: t("help.title"), hint: "?", run: openHelp });
+  items.push({ group: t("palette.command"), label: t("help.cmd_screen"), hint: "?", run: () => openHelp() });
+  items.push({ group: t("palette.command"), label: t("help.title"), run: () => openHelp({ shortcuts: true }) });
+  items.push({ group: t("palette.command"), label: t("tour.start"), run: () => tour.start() });
   if (app.session.auth !== "none") items.push({ group: t("palette.command"), label: t("signin.out"), run: signOut });
   return items;
 }
@@ -418,17 +413,15 @@ async function openPalette() {
     h("div", { class: "hint" }, h("span", {}, h("kbd", {}, "↑"), " ", h("kbd", {}, "↓"), " ", t("palette.hint_move")), h("span", {}, h("kbd", {}, "Enter"), " ", t("palette.hint_open")), h("span", {}, h("kbd", {}, "Esc"), " ", t("palette.hint_close")))) });
 }
 
-function openHelp() {
+/** Help panel of the screen that is on, with the shortcuts as a second section. */
+function openHelp({ shortcuts = false } = {}) {
   if (ui.dialogOpen()) return;
   const rows = [
     ["Ctrl K", "help.palette"], ["g d m l a t c", "help.go1"], ["g e k i r q w", "help.go2"], ["g o", "help.go_ops"], ["g s", "help.go_sources"],
     ["j  k", "help.move"], ["Enter", "help.open"], ["→  ←", "help.drawer_focus"], ["Esc", "help.close"], ["/", "help.filter"],
     ["[  ]", "help.tabs"], ["1 … 6", "help.tab_n"], ["t", "help.theme"], ["L", "help.lang"], ["?", "help.this"],
   ];
-  ui.dialog({ title: t("help.title"), body: [
-    h("div", { class: "keys-grid" }, rows.map(([keys, key]) => [h("span", {}, keys.split(/\s+/).map((k) => [h("kbd", {}, k), " "])), h("span", {}, t(key))])),
-    ui.note(t("help.writes"), "", "lock"),
-  ] });
+  help.open({ screen: resolve().screen, rows, shortcuts, onTour: () => tour.start() });
 }
 
 // One sign-in dialog at a time, however many requests got a 401 meanwhile.
@@ -562,6 +555,7 @@ function onKey(event) {
   if (event.key === "Escape") {
     // Esc closes the dialog from wherever focus is (the dialog also handles it when focus is inside)
     if (ui.dialogOpen()) { event.preventDefault(); ui.dismissDialog(); return; }
+    if (tour.active() && !typing) { event.preventDefault(); tour.skip(); return; }
     if (typing) { target.blur(); return; }
     const close = document.querySelector("#drawer [data-drawer-close]");
     if (close) { event.preventDefault(); close.click(); }
@@ -650,6 +644,7 @@ async function boot() {
   api.onTokenNeeded(askToken);
   on("net", paintNet);
   on("toast", showToast);
+  on("help", (detail) => openHelp(detail || {}));
   on("refresh", (prefix) => { api.invalidate(prefix || "/api/"); render(); });
   const forcedLang = ["pl", "en"].includes(override.get("lang")) ? override.get("lang") : null;
   await setLang(forcedLang || pref("lang", "pl"));

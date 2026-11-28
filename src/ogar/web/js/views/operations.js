@@ -38,6 +38,18 @@ function card(op) {
     counts);
 }
 
+/** First run: no operation exists, so say what one is and which of the two buttons to press. */
+function firstRun(makeActions) {
+  const [wizard, quick] = makeActions();
+  wizard.classList.remove("primary");
+  quick.classList.add("primary"); // one click is the recommended way in
+  return h("div", { class: "empty first-run" }, icon("operations"), h("strong", {}, t("ops.first_title")), h("p", {}, t("ops.first_text")),
+    h("div", { class: "first-run-choices" },
+      h("div", { class: "col" }, quick, h("span", { class: "faint wrap" }, t("ops.first_quick"))),
+      h("div", { class: "col" }, wizard, h("span", { class: "faint wrap" }, t("ops.first_wizard")))),
+    h("code", { class: "chip mono" }, "ogar operation create --name <nazwa> --index 'logs-*' --from … --to …"));
+}
+
 export function view(ctx) {
   const ops = [...ctx.ops].sort((a, b) => (a.created_at < b.created_at ? 1 : -1));
   const needle = (ctx.q.q || "").toLowerCase();
@@ -51,7 +63,7 @@ export function view(ctx) {
     ui.viewHead({ title: t("ops.title"), sub: t("ops.sub", { n: ops.length }), actions: makeActions() }),
     h("div", { class: "toolbar" }, ui.search(ctx.q.q, (q) => ctx.setQuery({ q }), t("ops.filter"))),
     !ops.length
-      ? ui.empty(t("ops.empty"), t("ops.empty_detail"), { icon: "operations", command: "ogar operation create --name <nazwa> --index 'logs-*' --from … --to …", action: h("div", { class: "row" }, makeActions().slice(0, 2)) })
+      ? firstRun(makeActions)
       : !shown.length ? ui.empty(t("state.no_match"), null, { compact: true })
       : h("div", { class: "cards" }, shown.map(card)),
   ];
