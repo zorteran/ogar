@@ -17,7 +17,7 @@ from ogar.db.models import as_utc
 from ogar.domain.models import Actor, Operation, TimeRange
 from ogar.graphs.kinds import GLOBAL_SCOPE, Graph, Intent, Traffic
 from ogar.graphs.store import find_node
-from ogar.hunt.service import CLOSED, HuntError, Snapshot, short
+from ogar.hunt.service import CLOSED, ConclusionChallenge, HuntError, Snapshot, short
 from ogar.knowledge.context import host_table_block, render_known_assets
 from ogar.playbooks import load_playbooks, render_playbooks
 from ogar.playbooks import select as select_playbooks
@@ -317,11 +317,23 @@ async def run_planner(
         created += 1
         return f"intent {short(node_id)} queued for a {args.profile} worker"
 
+    #: (hypothesis, verdict) already sent back once in this planner run
+    challenged_verdicts: set[tuple[str, str]] = set()
+
     async def conclude(args: ConcludeArgs) -> str:
+        key = (args.hypothesis_id, args.verdict)
         try:
             return await hunt.conclude_hypothesis(
-                mission_id, args.hypothesis_id, args.verdict, args.reason, PLANNER
+                mission_id,
+                args.hypothesis_id,
+                args.verdict,
+                args.reason,
+                PLANNER,
+                challenge=key not in challenged_verdicts,
             )
+        except ConclusionChallenge as exc:
+            challenged_verdicts.add(key)
+            raise ToolError(str(exc)) from exc
         except HuntError as exc:
             raise ToolError(str(exc)) from exc
 

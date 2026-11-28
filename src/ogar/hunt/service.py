@@ -45,6 +45,7 @@ from ogar.graphs.kinds import (
     Sensor,
     Traffic,
     normalise_host,
+    technique_covered,
 )
 from ogar.hunt.events import EventBus, emit
 
@@ -79,6 +80,10 @@ def _names(items: list[str] | tuple[str, ...] | set[str], cap: int = _NAME_LIST_
 
 class HuntError(Exception):
     """A rule was violated. The message is written for the agent that caused it."""
+
+
+class ConclusionChallenge(HuntError):
+    """A verdict the caller should reconsider once; repeating it is accepted."""
 
 
 def short(node_id: uuid.UUID | str) -> str:
@@ -836,7 +841,13 @@ class HuntService:
         verdict: Verdict,
         reason: str,
         actor: Actor,
+        *,
+        challenge: bool = False,
     ) -> str:
+        """Set the verdict. The verdict says whether the predicted activity occurred, so it may
+        not contradict the mission's own findings: ``refuted`` is refused while a finding
+        supports the hypothesis, and with ``challenge`` an ``inconclusive`` is sent back once
+        (``ConclusionChallenge``) when a finding carries the hypothesis's technique."""
         if not reason.strip():
             raise HuntError("a reason is required")
         async with self._sessions() as session, session.begin():
@@ -876,6 +887,30 @@ class HuntService:
                     "cannot conclude supported: no finding and no supporting observation "
                     "with evidence exists for this hypothesis"
                 )
+            if findings and verdict != "supported":
+                refs = ", ".join(short(f.id) for f in findings)
+                evidenced = [
+                    f
+                    for f in findings
+                    if any(
+                        technique_covered(t, hyp.technique_ids) or technique_covered(h, [t])
+                        for t in f.props.get("technique_ids", [])
+                        for h in hyp.technique_ids
+                    )
+                ]
+                if verdict == "refuted":
+                    raise HuntError(
+                        f"cannot conclude refuted: finding {refs} supports this hypothesis. The "
+                        "verdict says whether the predicted activity occurred, not whether it "
+                        "is malicious - conclude supported (or inconclusive, with the reason)."
+                    )
+                if challenge and evidenced:
+                    raise ConclusionChallenge(
+                        f"finding {', '.join(short(f.id) for f in evidenced)} records this "
+                        "hypothesis's technique. If the activity it describes occurred, the "
+                        "verdict is supported, even when a later step of the chain did not "
+                        "happen. Repeat inconclusive only if the finding does not show it."
+                    )
             problem = await self._visibility_problem(session, mission, hyp, node.id)
             if verdict == "refuted":
                 if problem:

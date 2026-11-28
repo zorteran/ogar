@@ -205,6 +205,49 @@ async def test_hypothesis_validation_and_missing_telemetry(
     assert [a.kind for a in anchors] == ["technique"]
 
 
+async def test_verdict_may_not_contradict_the_findings(deps: Deps, operation: Operation) -> None:
+    """A finding that supports a hypothesis rules out `refuted`; `inconclusive` is sent back
+    once when the finding carries the hypothesis's technique."""
+    from ogar.hunt.service import ConclusionChallenge
+
+    mission_id = await _mission(deps, operation)
+    hunt = deps.hunt
+    hyp_id, _ = await hunt.add_hypothesis(
+        mission_id,
+        statement="If encoded PowerShell runs, zeek.connection shows the download",
+        technique_ids=["T1059.001"],
+        data_sources=["zeek.connection"],
+        traffic=Traffic(direction="north-south"),
+        actor=ANALYST,
+    )
+    intent_id = await hunt.add_intent(
+        mission_id, hypothesis_ref=short(hyp_id), description="check", profile="network",
+        actor=ANALYST,
+    )  # fmt: skip
+    await hunt.claim_intent(mission_id)
+    ctx = roles.WorkerContext(deps, operation, mission_id, intent_id)
+    good = await ctx.esql("FROM logs-zeek* | STATS n = COUNT(*)")
+    obs_id = await hunt.record_observation(
+        mission_id, intent_id=intent_id, text="seen", ledger_ref=short(good.ledger_id),
+        stance="supports", actor=ANALYST,
+    )  # fmt: skip
+    await hunt.record_finding(
+        mission_id, title="t", description="d", severity="high", technique_ids=["T1059.001"],
+        observation_refs=[short(obs_id)], entities=[], intent_id=intent_id, actor=ANALYST,
+    )  # fmt: skip
+    await hunt.finish_intent(mission_id, intent_id, "found", failed=False, actor=ANALYST)
+    ref = short(hyp_id)
+    with pytest.raises(HuntError, match="cannot conclude refuted: finding"):
+        await hunt.conclude_hypothesis(mission_id, ref, "refuted", "nothing", ANALYST)
+    with pytest.raises(ConclusionChallenge, match="records this hypothesis's technique"):
+        await hunt.conclude_hypothesis(
+            mission_id, ref, "inconclusive", "unsure", ANALYST, challenge=True
+        )
+    assert "inconclusive" in await hunt.conclude_hypothesis(
+        mission_id, ref, "inconclusive", "the finding does not show it", ANALYST
+    )
+
+
 async def test_evidence_chain_and_visibility_rules(deps: Deps, operation: Operation) -> None:
     mission_id = await _mission(deps, operation)
     hunt = deps.hunt
