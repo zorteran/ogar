@@ -49,6 +49,10 @@ _AGG_SIZE = 500
 _NAMESPACES = ("zeek", "suricata")
 #: ``_index`` buckets read per dataset in discovery (one per backing index and cluster)
 _INDEX_BUCKETS = 200
+#: hosts and addresses per host asked for in the host.ip aggregation (hosts x values stays far
+#: below the bucket limit; loopback and link-local values take a few slots before filtering)
+_HOST_IP_HOSTS = 1000
+_HOST_IP_VALUES = 24
 _REMOTE_TIMEOUT = "5s"
 _CLUSTER_STATUSES = {"successful", "partial", "skipped", "failed"}
 
@@ -431,8 +435,42 @@ class ElasticBackend:
             )
         await self._attach_fields(patterns, time_range, datasets)
         return DiscoveryReport(
-            streams=streams, datasets=datasets, cluster_results=parse_clusters(data)
+            streams=streams,
+            datasets=datasets,
+            cluster_results=parse_clusters(data),
+            host_ips=await self._host_ips(patterns, time_range),
         )
+
+    async def _host_ips(self, patterns: list[str], time_range: TimeRange) -> dict[str, list[str]]:
+        """``host.name`` -> a few ``host.ip`` values; best effort (the field may be absent)."""
+        body = {
+            "size": 0,
+            "track_total_hits": False,
+            "query": {
+                "bool": {
+                    "filter": [self._time_filter(time_range), {"exists": {"field": "host.ip"}}]
+                }
+            },
+            "aggs": {
+                "host": {
+                    "terms": {"field": "host.name", "size": _HOST_IP_HOSTS},
+                    "aggs": {"ip": {"terms": {"field": "host.ip", "size": _HOST_IP_VALUES}}},
+                }
+            },
+        }
+        try:
+            data = await self._es_json(
+                "POST",
+                f"/{','.join(patterns)}/_search",
+                params={"ignore_unavailable": "true", "allow_no_indices": "true"},
+                json=body,
+            )
+        except BackendError:
+            return {}
+        return {
+            str(h["key"]): [str(i["key"]) for i in h.get("ip", {}).get("buckets", [])]
+            for h in data.get("aggregations", {}).get("host", {}).get("buckets", [])
+        }
 
     async def _attach_fields(
         self, patterns: list[str], time_range: TimeRange, datasets: list[DatasetInfo]

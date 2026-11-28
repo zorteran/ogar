@@ -39,6 +39,31 @@ def normalise_host(name: str) -> str:
     return value
 
 
+#: addresses kept per host
+MAX_HOST_IPS = 8
+
+
+def clean_host_ips(values: Iterable[Any], cap: int = MAX_HOST_IPS) -> list[str]:
+    """Canonical, de-duplicated own addresses of a host (ECS ``host.ip``), at most ``cap``.
+
+    Loopback, link-local (169.254/16, fe80::/10) and unspecified addresses say nothing about
+    which machine it is, so they are dropped; non-addresses too."""
+    out: list[str] = []
+    for value in values:
+        try:
+            ip = ipaddress.ip_address(str(value).strip().strip("[]").split("%", 1)[0])
+        except ValueError:
+            continue
+        if ip.is_loopback or ip.is_link_local or ip.is_unspecified:
+            continue
+        text = str(ip)
+        if text not in out:
+            out.append(text)
+        if len(out) >= cap:
+            break
+    return out
+
+
 #: upper bound of host names stored per data source (the true count is stored separately)
 MAX_REPORTING_HOSTS = 2000
 
@@ -197,6 +222,17 @@ class HostInventory(Props):
 
     def dedup_key(self) -> str:
         return "inventory"
+
+
+class HostAddresses(Props):
+    """Own addresses of hosts as their events report them (ECS ``host.ip``), refreshed by every
+    discovery run; one per operation. Feeds the ``ips`` of the environment's host assets."""
+
+    #: normalised host name -> addresses (loopback and link-local already dropped)
+    hosts: dict[str, list[str]] = Field(default_factory=dict)
+
+    def dedup_key(self) -> str:
+        return "addresses"
 
 
 class SourceBaseline(BaseModel):
@@ -611,6 +647,7 @@ NODE_KINDS: dict[Graph, dict[str, type[Props]]] = {
         "threat_focus": ThreatFocus,
         "key_terrain": KeyTerrain,
         "host_inventory": HostInventory,
+        "host_addresses": HostAddresses,
         "baseline": Baseline,
         "asset_profile": AssetProfile,
         "alert_group": AlertGroup,

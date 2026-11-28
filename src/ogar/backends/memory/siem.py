@@ -190,6 +190,7 @@ class MemorySiemBackend:
         streams = [StreamInfo(name=n, kind="index") for n in self._resolve(patterns)]
         buckets: dict[str, DatasetInfo] = {}
         hosts: dict[str, set[str]] = {}
+        host_ips: dict[str, list[str]] = {}
         docs = self._docs(patterns, time_range)
         for index, doc in docs:
             dataset = str(doc.get("event.dataset", "(none)"))
@@ -207,6 +208,11 @@ class MemorySiemBackend:
                     getattr(info, attr).append(str(value))
             if doc.get("host.name"):
                 hosts.setdefault(dataset, set()).add(str(doc["host.name"]))
+                raw_ips = doc.get("host.ip") or []
+                for ip in raw_ips if isinstance(raw_ips, list) else [raw_ips]:
+                    seen_ips = host_ips.setdefault(str(doc["host.name"]), [])
+                    if str(ip) not in seen_ips:
+                        seen_ips.append(str(ip))
             if index not in info.indices:
                 info.indices.append(index)
             cluster = split_cluster(index)[0]
@@ -236,7 +242,9 @@ class MemorySiemBackend:
             buckets[dataset].host_names = sorted(host_set)[:2000]
             buckets[dataset].host_count = len(host_set)
         return DiscoveryReport(
-            streams=streams, datasets=sorted(buckets.values(), key=lambda d: d.dataset)
+            streams=streams,
+            datasets=sorted(buckets.values(), key=lambda d: d.dataset),
+            host_ips=host_ips,
         )
 
     async def remote_clusters(self) -> list[RemoteClusterInfo]:

@@ -32,6 +32,7 @@ from ogar.knowledge.models import (
     AssetView,
     FactStatus,
     FactView,
+    HostMention,
     MatchedFact,
     Origin,
     Role,
@@ -107,6 +108,7 @@ def _asset_view(row: AssetRow) -> AssetView:
         seen_in=list(row.seen_in or []),
         origin=row.origin,
         classification=row.classification,
+        roles=[str(r) for r in row.roles or []],
     )
 
 
@@ -724,6 +726,7 @@ class KnowledgeService:
                 slot.ips = _merge_unique(slot.ips, item.ips, MAX_NAMES)
                 slot.seen_in = _merge_unique(slot.seen_in, item.seen_in, MAX_SEEN_IN)
                 slot.os = slot.os or item.os
+                slot.roles = _merge_unique(slot.roles, item.roles, MAX_NAMES)
         created = updated = 0
         now = datetime.now(UTC)
         async with self._sessions() as session, session.begin():
@@ -763,6 +766,7 @@ class KnowledgeService:
                             first_seen=now,
                             last_seen=now,
                             seen_in=list(item.seen_in)[-MAX_SEEN_IN:],
+                            roles=_merge_unique([], item.roles, MAX_NAMES),
                             origin=origin.value,
                             classification=self._classification,
                         )
@@ -773,6 +777,7 @@ class KnowledgeService:
                 current.ips = _merge_unique(current.ips or [], ips, MAX_NAMES)
                 current.seen_in = _merge_unique(current.seen_in or [], item.seen_in, MAX_SEEN_IN)
                 current.os = item.os or current.os
+                current.roles = _merge_unique(current.roles or [], item.roles, MAX_NAMES)
                 current.last_seen = now
                 updated += 1
             audit.record(
@@ -850,6 +855,48 @@ class KnowledgeService:
             if key in names or (ip is not None and ip in ips):
                 return _asset_view(row)
         return None
+
+    async def hosts_in_text(self, environment: str, text: str) -> list[HostMention]:
+        """Host assets the text mentions: every address that belongs to a host asset (an address
+        shared by several hosts yields one mention per host) and every domain controller named.
+        Hosts mentioned by name only are not returned unless they are domain controllers."""
+        async with self._sessions() as session:
+            rows = (
+                (
+                    await session.execute(
+                        select(AssetRow)
+                        .where(
+                            AssetRow.environment == environment,
+                            AssetRow.kind == AssetKind.HOST.value,
+                        )
+                        .limit(_ASSET_LOAD_CAP)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        by_ip: dict[str, list[AssetRow]] = {}
+        by_name: dict[str, list[AssetRow]] = {}
+        for row in rows:
+            for ip in {i for x in row.ips or [] if (i := parse_ip(str(x)))}:
+                by_ip.setdefault(ip, []).append(row)
+            for name in {row.key, *(normalise_host(str(n)) for n in row.names or [])}:
+                by_name.setdefault(name, []).append(row)
+        dc = Role.DOMAIN_CONTROLLER.value
+        out: list[HostMention] = []
+        named: set[str] = set()
+        for entity in extract_entities(text, set(by_name)):
+            if parse_ip(entity):
+                out += [
+                    HostMention(name=r.key, address=entity, domain_controller=dc in (r.roles or []))
+                    for r in by_ip.get(entity, [])
+                ]
+            else:
+                for r in by_name.get(normalise_host(entity), []):
+                    if dc in (r.roles or []) and r.key not in named:
+                        named.add(r.key)
+                        out.append(HostMention(name=r.key, domain_controller=True))
+        return out
 
     # ------------------------------------------------------------------ lookup
 

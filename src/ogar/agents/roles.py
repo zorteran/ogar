@@ -18,7 +18,7 @@ from ogar.domain.models import Actor, Operation, TimeRange
 from ogar.graphs.kinds import GLOBAL_SCOPE, Graph, Intent, Traffic
 from ogar.graphs.store import find_node
 from ogar.hunt.service import CLOSED, HuntError, Snapshot, short
-from ogar.knowledge.context import render_known_assets
+from ogar.knowledge.context import host_table_block, render_known_assets
 from ogar.playbooks import load_playbooks, render_playbooks
 from ogar.playbooks import select as select_playbooks
 
@@ -160,12 +160,14 @@ async def run_intake(deps: Deps, operation: Operation, mission_id: uuid.UUID) ->
     except Exception:
         log.warning("known-assets lookup failed for the mission request", exc_info=True)
         known = ""
+    hosts = await host_table_block(deps.knowledge, operation.environment)
     user = (
         f"MISSION INPUT ({mission.input_kind}):\n{mission.input_text}\n\n"
         + (f"ATT&CK CONTEXT:\n{techniques}\n\n" if techniques else "")
         + (f"{known}\n\n" if known else "")
         + (f"{past}\n\n" if past else "")
         + env.render()
+        + (f"\n\n{hosts}" if hosts else "")
     )
     return await run_agent(
         deps.llm,
@@ -350,6 +352,8 @@ async def run_planner(
         tools = [t for t in tools if t.name not in ("assign_intent", "todo_add")]
     env = await deps.env_overview(operation)
     state = render_state(await hunt.snapshot(mission_id))
+    hosts = await host_table_block(deps.knowledge, operation.environment)
+    hosts_block = f"\n\n{hosts}" if hosts else ""
     extra = (
         "\n\nNo more work can be assigned. Conclude every hypothesis that is still open or "
         "testing, then call close_mission."
@@ -361,7 +365,7 @@ async def run_planner(
         model=deps.settings.llm.model_for("planner"),
         llm_params=deps.settings.llm.params_for("planner"),
         system=prompts.load("planner") + deps.language_directive(),
-        user=f"{state}\n\n{env.render()}{extra}",
+        user=f"{state}\n\n{env.render()}{hosts_block}{extra}",
         tools=tools,
         max_steps=deps.settings.engine.max_planner_steps,
         context_budget=deps.settings.llm.context_budget,

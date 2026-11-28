@@ -277,7 +277,50 @@ class OpenSearchBackend:
                 )
             )
         await self._attach_fields(patterns, time_range, datasets)
-        return DiscoveryReport(streams=streams, datasets=datasets)
+        return DiscoveryReport(
+            streams=streams, datasets=datasets, host_ips=await self._host_ips(patterns, time_range)
+        )
+
+    async def _host_ips(self, patterns: list[str], time_range: TimeRange) -> dict[str, list[str]]:
+        """``host.name`` -> a few ``host.ip`` values; best effort (the field may be absent)."""
+        ts = self._cfg.timestamp_field
+        body = {
+            "size": 0,
+            "query": {
+                "bool": {
+                    "filter": [
+                        {
+                            "range": {
+                                ts: {
+                                    "gte": time_range.start.isoformat(),
+                                    "lt": time_range.end.isoformat(),
+                                }
+                            }
+                        },
+                        {"exists": {"field": "host.ip"}},
+                    ]
+                }
+            },
+            "aggs": {
+                "host": {
+                    "terms": {"field": "host.name", "size": 1000},
+                    "aggs": {"ip": {"terms": {"field": "host.ip", "size": 24}}},
+                }
+            },
+        }
+        try:
+            data = await self._json(
+                "POST",
+                f"/{','.join(patterns)}/_search",
+                params={"ignore_unavailable": "true"},
+                json=body,
+            )
+        except BackendError:
+            return {}
+        return {
+            str(h["key"]): [str(i["key"]) for i in h.get("ip", {}).get("buckets", [])]
+            for h in data.get("aggregations", {}).get("host", {}).get("buckets", [])
+        }
 
     async def _attach_fields(
         self, patterns: list[str], time_range: TimeRange, datasets: list[DatasetInfo]

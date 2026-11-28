@@ -44,8 +44,8 @@ from ogar.graphs.kinds import AssetProfile, explaining_facts
 from ogar.guard import esql_inspect
 from ogar.guard.scope import cluster_in_scope
 from ogar.hunt.service import HuntError, short
-from ogar.knowledge.context import with_known_assets
-from ogar.knowledge.models import MatchedFact
+from ogar.knowledge.context import with_address_map, with_known_assets
+from ogar.knowledge.models import HostMention, MatchedFact
 from ogar.services.events import NO_ESQL_BACKEND
 from ogar.services.network import NetOutcome, NetworkService, session_ref
 from ogar.services.query import QueryOutcome, SourceError
@@ -1719,9 +1719,13 @@ def build_worker_tools(ctx: WorkerContext, profile: str) -> list[Tool]:
     async def known_assets(text: str) -> list[MatchedFact]:
         return await ctx.deps.knowledge.facts_in_text(ctx.operation.environment, text)
 
+    async def address_map(text: str) -> list[HostMention]:
+        return await ctx.deps.knowledge.hosts_in_text(ctx.operation.environment, text)
+
+    # the address map goes on last so that it ends up first, before KNOWN ASSETS
     return [
         t
         if t.name in NO_KNOWN_ASSETS or t.name.startswith("record_")
-        else with_known_assets(t, known_assets)
+        else with_address_map(with_known_assets(t, known_assets), address_map)
         for t in tools
     ]
