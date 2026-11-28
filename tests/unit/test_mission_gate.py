@@ -6,21 +6,41 @@ from __future__ import annotations
 import asyncio
 import uuid
 from collections.abc import AsyncIterator
+from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
+from sqlalchemy.ext.asyncio import create_async_engine
 
 from ogar.agents import roles
 from ogar.agents.deps import Deps
 from ogar.api import app as api_module
 from ogar.api.app import app
+from ogar.db.models import Base
+from ogar.db.session import SessionFactory, make_session_factory
 from ogar.domain.models import Operation
 from ogar.hunt.gate import MissionGate
 from ogar.hunt.recovery import queued_to_restart, recover_interrupted
 from ogar.services import auth
 from tests.conftest import ANALYST
 from tests.helpers import scripted_team
+
+
+@pytest.fixture
+async def sessions(tmp_path: Path) -> AsyncIterator[SessionFactory]:
+    """A database with one connection per session, like PostgreSQL. The shared fixture uses a
+    single StaticPool connection: there a concurrent reader's ROLLBACK (every closed read-only
+    session issues one) silently discards another session's flushed, uncommitted write, which
+    made the ``queued`` status write vanish about one run in four. Missions run concurrently
+    here, so this file needs real connection isolation."""
+    engine = create_async_engine(
+        f"sqlite+aiosqlite:///{tmp_path / 'gate.db'}", connect_args={"timeout": 30}
+    )
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    yield make_session_factory(engine)
+    await engine.dispose()
 
 
 @pytest.fixture
@@ -103,6 +123,24 @@ async def test_second_mission_waits_for_the_first_then_runs(
 def deps_gate(client: httpx.AsyncClient) -> MissionGate:
     gate: MissionGate = app.state.deps.mission_gate
     return gate
+
+
+async def test_five_missions_run_strictly_in_creation_order(
+    client: httpx.AsyncClient, operation: Operation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = roles.run_intake
+    started: list[str] = []
+
+    async def intake(deps: Deps, op: Operation, mission_id: uuid.UUID) -> Any:
+        started.append(str(mission_id))
+        return await real(deps, op, mission_id)
+
+    monkeypatch.setattr(roles, "run_intake", intake)
+    ids = [await _start(client, operation, f"Look for C2 beaconing ({n})") for n in range(5)]
+    await _finish()
+    assert started == ids
+    for mission_id in ids:
+        assert (await _status(client, mission_id))["status"] == "closed"
 
 
 async def test_failing_first_mission_releases_the_slot(
