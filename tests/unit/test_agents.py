@@ -248,6 +248,49 @@ async def test_verdict_may_not_contradict_the_findings(deps: Deps, operation: Op
     )
 
 
+async def test_refuted_is_refused_while_a_lead_records_the_same_technique(
+    deps: Deps, operation: Operation
+) -> None:
+    """Seen on the pilot: the hypothesis looked at the domain controllers, the worker found the
+    technique on a member server and recorded a lead, and the planner concluded `refuted`."""
+    mission_id = await _mission(deps, operation)
+    hunt = deps.hunt
+    hyp_id, _ = await hunt.add_hypothesis(
+        mission_id,
+        statement="If encoded PowerShell runs on the servers, zeek.connection shows it",
+        technique_ids=["T1059.001"],
+        data_sources=["zeek.connection"],
+        traffic=Traffic(direction="north-south"),
+        actor=ANALYST,
+    )
+    intent_id = await hunt.add_intent(
+        mission_id, hypothesis_ref=short(hyp_id), description="check", profile="network",
+        actor=ANALYST,
+    )  # fmt: skip
+    await hunt.claim_intent(mission_id)
+    ctx = roles.WorkerContext(deps, operation, mission_id, intent_id)
+    good = await ctx.esql("FROM logs-zeek* | STATS n = COUNT(*)")
+    await hunt.record_observation(
+        mission_id, intent_id=intent_id, text="nothing here", ledger_ref=short(good.ledger_id),
+        stance="refutes", actor=ANALYST,
+    )  # fmt: skip
+    lead_id = await hunt.record_lead(
+        mission_id, text="seen on another host", actor=ANALYST, technique_id="T1059.001"
+    )
+    await hunt.finish_intent(mission_id, intent_id, "looked", failed=False, actor=ANALYST)
+    async with deps.sessions() as session, session.begin():
+        await store.upsert_node(
+            session, graph=Graph.ENV, scope=str(operation.id), kind="sensor",
+            props=Sensor(name="sonda-dmz", sensor_kind="zeek", direction="north-south"),
+            classification="JAWNE", actor=ANALYST,
+        )  # fmt: skip
+    with pytest.raises(HuntError, match=f"cannot conclude refuted: lead {short(lead_id)}"):
+        await hunt.conclude_hypothesis(mission_id, short(hyp_id), "refuted", "nothing", ANALYST)
+    assert "inconclusive" in await hunt.conclude_hypothesis(
+        mission_id, short(hyp_id), "inconclusive", "seen outside the scope", ANALYST
+    )
+
+
 async def test_evidence_chain_and_visibility_rules(deps: Deps, operation: Operation) -> None:
     mission_id = await _mission(deps, operation)
     hunt = deps.hunt

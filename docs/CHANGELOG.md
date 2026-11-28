@@ -8,6 +8,48 @@ Testy: 277 jednostkowych/kontraktowych/architektury + 22 integracyjne; ruff i my
 Legenda weryfikacji: **LAB** = sprawdzone na labie z prawdziwym modelem i prawdziwymi usługami;
 **TEST** = tylko testy automatyczne (mock LLM / atrapa API).
 
+## Po recenzji platformy, tura 2: dane obserwacji, techniki, incydenty — 2026-11-28
+
+Punkty 3–5 z `docs/TODO.md`. ADR-024 (technika ustalenia z zamkniętej listy), ADR-025
+(tożsamość incydentu).
+
+- **Dane obserwacji wypełnia program (pkt 3).** Każda obserwacja ma `data` i linię `DATA:`
+  wyliczone z wyniku zapytania: liczba wierszy, zakres czasu, najczęstsze wartości, agregaty,
+  adres z nazwą hosta. Liczby i czasy w tekście modelu, których nie ma w wyniku, zleceniu ani
+  zapytaniu, są raz odsyłane do poprawy; powtórzone zostają z oznaczeniem
+  `unsupported_numbers` (obserwacja, ustalenie, wynik intencji, uzasadnienie werdyktu,
+  podsumowanie misji). Zdanie o związku przyczynowym albo udanej kompromitacji musi wskazać
+  obserwację łączącą (`link_observation`), inaczej dostaje `unlinked_causal_claim`. Raport i UI
+  pokazują linię danych i oba oznaczenia.
+- **Technika ustalenia z zamkniętej listy (pkt 4).** Dozwolone są techniki hipotezy (z rodziną
+  w lokalnym STIX), playbooków intencji i reguły alertu; lista jest enumem w schemacie
+  narzędzia. Inna technika to trop (`record_lead` z `technique_id`), nie etykieta. Pokrycie
+  rozróżnia „potwierdzone przez analityka", „potwierdzone, czeka na ocenę" i „odrzucone
+  oceną"; licznik „potwierdzone" liczy tylko pierwsze.
+- **Incydent zamiast ośmiu ustaleń (pkt 5).** Tożsamość incydentu liczy program przy odczycie:
+  rodziny technik + hosty + artefakt, z testem nakładania się czasu; ustalenia o tym samym
+  pliku lub hashu na wspólnym hoście i w tej samej rodzinie technik łączą się mimo różnych
+  list hostów. Niczego nie scalamy w bazie. Nowy endpoint `/incidents`, liczniki incydentów
+  w podsumowaniu, SITREP i raport końcowy liczą incydenty, lista ustaleń grupuje po incydencie.
+  Ślady emulacji rozpoznawane z samych danych (plik `ogar-<hex>.cmd`, konwencje Atomic Red
+  Team) jako kontekst na ustaleniu i incydencie.
+- **Werdykt a tropy.** `refuted` jest odrzucane, gdy misja ma trop z tą samą techniką (worker
+  znalazł ją poza hostami hipotezy).
+
+**LAB (pilot, Qwen 27B):**
+- Misja o WMI po pkt 3: linie danych zgodne z wynikami („2× whoami.exe" tam, gdzie recenzent
+  dostał „6 razy"), 4 teksty odesłane do poprawy i poprawione, 1 liczba oznaczona jako
+  niepotwierdzona, 5 obserwacji łączących w podsumowaniu, czas misji bez zmian (ok. 2 min).
+- Dane recenzenta po pkt 5: zrzut LSASS to 1 incydent z 6 ustaleń w 6 misjach (było 15 grup,
+  jest 11). Pierwsza wersja zostawiała go w kilku grupach i oznaczała `System32` jako ślad
+  emulacji; poprawione (indeks literałów z paczki Atomic wyłączony).
+- Misja po pkt 4: ustalenie dostało technikę z listy, zrzut LSASS na innym hoście trafił do
+  tropu z techniką. **Ta sama misja pokazała, czego to nie naprawia:** hipoteza o LSASS wyszła
+  „odrzucona", bo intake zawęził ją do kontrolerów domeny (stąd reguła o tropach powyżej,
+  sprawdzona tylko testem), a aktywność bota labu dostała etykietę T1047, choć to nie WMI.
+  Zamknięta lista pilnuje spójności etykiet z hipotezą, nie trafności ustalenia.
+**TEST:** kolory i liczniki pokrycia w UI, grupowanie na liście ustaleń, SITREP z incydentami.
+
 ## Po recenzji platformy, tura 1: ciche zera, blokady, model wieloosobowy — 2026-11-28
 
 Recenzja: `docs/reviews/2026-11-28-recenzja-platformy.md`; kolejność prac w `docs/TODO.md`.

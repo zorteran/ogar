@@ -18,12 +18,6 @@ przenosimy do `CHANGELOG.md` i usuwamy stąd.
 
 **Przed pilotem w prawdziwym SOC-u**
 
-3. Liczby, czasy i pary adres–host w obserwacji wypełnia program ze struktury wyniku, model pisze
-   tylko interpretację; zdanie przyczynowe w podsumowaniu wymaga obserwacji łączącej. (L)
-4. Technikę ustalenia wybiera kod z zamkniętej listy (playbook, technika hipotezy, reguła alertu);
-   pokrycie zalicza tylko ustalenia ocenione przez analityka. (M)
-5. Deduplikacja ustaleń między misjami (technika + host + artefakt + przedział czasu) i znacznik
-   znanych śladów emulacji. (M)
 6. Przełączyć pilota na logowanie (`api.auth: token`, konto zakłada właściciel; opis w
    `docs/DEPLOYMENT.md`); role per operacja. Reszta punktu zrobiona 2026-11-28.
 
@@ -45,6 +39,12 @@ przenosimy do `CHANGELOG.md` i usuwamy stąd.
 12. Procedura aktualizacji i rotacji kluczy, trwały rejestr zadań i historia czatu. (S–M)
 
 **Mniejsze z recenzji**
+
+- Intake zawęża hipotezę do części hostów (np. tylko kontrolery domeny), przez co werdykt
+  dotyczy węższego pytania niż zlecenie; ustalenie bywa błędne mimo poprawnej etykiety
+  techniki (aktywność bota jako T1047). Reguła o tropach łagodzi tylko pierwszy skutek.
+- Indeks literałów z paczki Atomic do rozpoznawania śladów emulacji jest wyłączony (szum:
+  „System32"); wymaga ostrzejszych kryteriów.
 
 - Analityka sesji RDP liczy zdarzenia, nie sesje („123 sesje co 34,6 s" przy 62 sesjach).
 - Treść z logów (linie poleceń, nazwy DNS) trafia do modelu bez oznaczenia jako dane niezaufane.

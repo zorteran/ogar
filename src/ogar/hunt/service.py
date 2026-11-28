@@ -1090,6 +1090,29 @@ class HuntService:
                     "cannot conclude supported: no finding and no supporting observation "
                     "with evidence exists for this hypothesis"
                 )
+            if verdict == "refuted" and hyp.technique_ids:
+                # A worker that met this very technique outside the hypothesis's own hosts or
+                # data records it as a lead. "Refuted" would then say the activity did not
+                # happen while the mission's own lead says where it did.
+                families = {t.split(".", 1)[0].upper() for t in hyp.technique_ids}
+                same_technique = [
+                    lead
+                    for lead in await store.nodes(
+                        session, graph=Graph.HUNT, scope=str(mission_id), kind="lead"
+                    )
+                    if lead.props.get("status", "open") != "rejected"
+                    and str(lead.props.get("technique_id") or "").split(".", 1)[0].upper()
+                    in families
+                ]
+                if same_technique:
+                    raise HuntError(
+                        "cannot conclude refuted: lead "
+                        f"{', '.join(short(lead.id) for lead in same_technique)} of this mission "
+                        "records the same technique elsewhere. Add an intent that checks what "
+                        "the lead names (then conclude from its result), or conclude "
+                        "inconclusive and say that the activity was seen outside the "
+                        "hypothesis's scope."
+                    )
             if findings and verdict != "supported":
                 refs = ", ".join(short(f.id) for f in findings)
                 evidenced = [
