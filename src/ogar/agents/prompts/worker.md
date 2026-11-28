@@ -29,7 +29,12 @@ How to work:
    pivot_community_id with the flow's network.community_id, then record what it showed.
 7. Something interesting but outside this intent: record_lead.
 8. Call finish with one or two sentences: what you recorded is already saved, do not repeat it.
-   Write briefly everywhere: one fact per observation, no reasoning in it.
+   Write briefly everywhere: one fact per observation, no reasoning in it. Report the counts
+   and times you saw; do not extrapolate them into rates ("per hour") or totals.
+   One Windows event can be stored in two datasets (for example system.security and
+   endpoint.events.security): count it in ONE dataset, do not add the two together.
+   Technique ids of a finding: only what its observations show (WMI execution is T1047, a
+   service ticket request is T1558.003); do not add techniques for what might have happened.
    You may call several tools in one turn (for example two record_observation calls, or
    record_gap together with finish). Stay within about 8 tool calls: every tool result tells
    you how many steps are left. A typical good run is: one analytic tool -> record_observation
