@@ -124,7 +124,8 @@ def test_outages_are_outages_not_refusals(ldap_url: str) -> None:
     # A wrong service-account password is a deployment fault, never "this user may not sign
     # in". The test server answers it either with invalidCredentials or - after the failed
     # binds of the tests above - by dropping the connection; both must surface as an error.
-    with pytest.raises(DirectoryError, match="service account|directory un(available|reachable)"):
+    fault = "service account|directory un(available|reachable)"
+    with pytest.raises(DirectoryError, match=fault):
         _search(ldap_url, reader_password="wrong").authenticate("ewa", "ewa-lab-password-1")
     host = ldap_url.rsplit(":", 1)[0]
     nowhere = LdapDirectory(
