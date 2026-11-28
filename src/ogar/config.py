@@ -477,6 +477,23 @@ class AlertsConfig(BaseModel):
     max_per_day: int = Field(default=20, ge=1)
     #: a triaged group is looked at again only after this many hours AND when newer alerts came
     retriage_hours: int = Field(default=24, ge=1)
+    #: first sieve (ADR-026): a group is ``recurring`` (background noise of that host) when it
+    #: has at least this many alerts ...
+    recurring_min_count: int = Field(default=20, ge=1)
+    #: ... spread over at least this many distinct hours of the operation window
+    recurring_min_hours: int = Field(default=12, ge=1)
+    #: groups of one host whose first alerts come within this many minutes of each other
+    #: (chained) form one alert incident: one model run per incident
+    incident_window_minutes: int = Field(default=10, ge=1)
+    #: an incident spans at most this many minutes from its earliest start
+    incident_max_span_minutes: int = Field(default=60, ge=1)
+    #: ... and holds at most this many groups (further groups start a new incident)
+    incident_max_groups: int = Field(default=12, ge=1)
+    #: dispositions the queue's own runs (``alerts triage``, ``run-due``) spend a mission on; a
+    #: human can triage any group or incident by hand whatever its disposition
+    auto_dispositions: list[
+        Literal["emulation", "known_incident", "expected", "recurring", "to_triage"]
+    ] = ["to_triage"]
 
 
 class Settings(BaseSettings):

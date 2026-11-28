@@ -3,7 +3,6 @@
 
 import * as api from "../api.js";
 import * as archive from "../archive.js";
-import { inQueue } from "../alerts.js";
 import { emit } from "../bus.js";
 import { h, icon } from "../dom.js";
 import { fmt, t, tk } from "../i18n.js";
@@ -65,15 +64,15 @@ function resultsPanel(ctx, s) {
   ]);
 }
 
-/** One line about the alert queue; nothing at all while the operation has no alert groups. */
+/** One line about the alert queue (ADR-026): incidents to triage, what the sieve left alone, events to rate. */
 function alertsStrip(ctx, base) {
-  return ui.loader(() => api.get(`${base}/alerts?limit=1000`).catch(() => []), (groups) => {
-    const queue = groups.filter(inQueue);
-    if (!queue.length) return null;
-    const fresh = queue.filter((g) => g.state === "new").length;
-    const real = queue.filter((g) => g.verdict === "true_positive").length;
-    const explained = queue.filter((g) => g.verdict === "explained").length;
-    return ui.note([t("dash.alerts", { new: fmt.num(fresh), real: fmt.num(real) }), explained ? ` ${t("dash.alerts_explained", { n: fmt.num(explained) })}` : "", " ", h("a", { href: ctx.href("alerts", real && !fresh ? { v: "true_positive" } : fresh ? { st: "new" } : {}) }, t("dash.alerts_open"))], fresh || real ? "amber" : "", "alerts");
+  return ui.loader(() => api.get(`${base}/alerts/counts`).catch(() => null), (counts) => {
+    if (!counts || !counts.total) return null;
+    const todo = counts.incidents.to_triage;
+    const sieved = counts.waiting.sieved;
+    const confirmed = counts.by_verdict.true_positive;
+    const explained = counts.by_verdict.explained;
+    return ui.note([t("dash.alerts", { n: fmt.num(todo), sieved: fmt.num(sieved), real: fmt.num(confirmed) }), explained ? ` ${t("dash.alerts_explained", { n: fmt.num(explained) })}` : "", " ", h("a", { href: ctx.href("alerts", todo ? { s: "to_triage" } : confirmed ? { v: "true_positive", s: "all" } : sieved ? { s: "sieved" } : {}) }, t("dash.alerts_open"))], todo || confirmed ? "amber" : "", "alerts");
   }, { lines: 1 });
 }
 

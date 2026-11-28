@@ -10,7 +10,7 @@ say the finding is benign. Nothing is stored and nothing is given to the LLM age
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from pydantic import BaseModel
@@ -67,18 +67,14 @@ async def _aliases(deps: Deps, environment: str) -> dict[str, set[str]]:
     return out
 
 
-async def findings_emulation_context(
-    deps: Deps,
-    environment: str,
-    findings: Sequence[tuple[str, Mapping[str, Any], TimeRange]],
-) -> dict[str, list[EmulationContext]]:
-    """For each ``(key, finding props, mission window)``: the executed emulation actions of the
-    ENVIRONMENT (any operation in it) whose host is one of the finding's entities and whose
-    execution overlaps the window. The host matches by name, or by address through the asset
-    inventory (an asset's names and addresses are one identity). Keys without a match are
-    absent from the result."""
-    if not findings:
-        return {}
+_Run = tuple[ActionRequestRow, datetime, datetime, set[str]]
+
+
+async def _executed_runs(
+    deps: Deps, environment: str
+) -> tuple[dict[Any, str], list[_Run], dict[str, set[str]]]:
+    """The executed emulation actions of the ENVIRONMENT (any operation in it): operation names,
+    ``(action, started, finished, identifiers of its host)`` per run and the asset aliases."""
     async with deps.sessions() as session:
         ops = {
             row.id: row.name
@@ -101,7 +97,7 @@ async def findings_emulation_context(
                 )
             ).scalars()
         )
-    runs: list[tuple[ActionRequestRow, datetime, datetime, set[str]]] = []
+    runs: list[_Run] = []
     aliases: dict[str, set[str]] = {}
     if actions:
         aliases = await _aliases(deps, environment)
@@ -116,6 +112,37 @@ async def findings_emulation_context(
             for ident in list(idents):
                 idents |= aliases.get(ident, set())
             runs.append((action, started, finished, idents))
+    return ops, runs, aliases
+
+
+def _context_of(
+    action: ActionRequestRow, ops: Mapping[Any, str], started: datetime, finished: datetime
+) -> EmulationContext:
+    return EmulationContext(
+        action_id=str(action.id),
+        operation=ops[action.operation_id],
+        host=str(action.params["host"]),
+        technique_id=action.params.get("technique_id"),
+        test_name=action.params.get("test_name"),
+        started_at=started.isoformat(),
+        finished_at=finished.isoformat(),
+        kept_artifacts=bool(action.params.get("skipped_cleanup")),
+    )
+
+
+async def findings_emulation_context(
+    deps: Deps,
+    environment: str,
+    findings: Sequence[tuple[str, Mapping[str, Any], TimeRange]],
+) -> dict[str, list[EmulationContext]]:
+    """For each ``(key, finding props, mission window)``: the executed emulation actions of the
+    ENVIRONMENT (any operation in it) whose host is one of the finding's entities and whose
+    execution overlaps the window. The host matches by name, or by address through the asset
+    inventory (an asset's names and addresses are one identity). Keys without a match are
+    absent from the result."""
+    if not findings:
+        return {}
+    ops, runs, aliases = await _executed_runs(deps, environment)
     out: dict[str, list[EmulationContext]] = {}
     for key, props, window in findings:
         entities = {_norm(str(e)) for e in props.get("entities") or [] if str(e).strip()}
@@ -124,18 +151,44 @@ async def findings_emulation_context(
         for action, started, finished, idents in runs:
             if not entities & idents or finished < window.start or started > window.end:
                 continue
-            out.setdefault(key, []).append(
-                EmulationContext(
-                    action_id=str(action.id),
-                    operation=ops[action.operation_id],
-                    host=str(action.params["host"]),
-                    technique_id=action.params.get("technique_id"),
-                    test_name=action.params.get("test_name"),
-                    started_at=started.isoformat(),
-                    finished_at=finished.isoformat(),
-                    kept_artifacts=bool(action.params.get("skipped_cleanup")),
-                )
-            )
+            out.setdefault(key, []).append(_context_of(action, ops, started, finished))
+    return out
+
+
+#: an alert fires a little after the action that causes it, and a run's artefacts a little before
+#: its recorded start: the window of a run is widened by this much on each side when it is
+#: lined up against an alert group
+RUN_LEAD = timedelta(minutes=1)
+RUN_LAG = timedelta(minutes=5)
+
+
+async def groups_emulation_context(
+    deps: Deps,
+    environment: str,
+    groups: Sequence[tuple[str, str, datetime, datetime]],
+) -> dict[str, list[EmulationContext]]:
+    """For each ``(key, entity, first_seen, last_seen)`` of an alert group: the executed
+    emulation actions of the environment on that host (by name, or by address through the asset
+    inventory) with ``[started - 1 min, finished + 5 min]`` overlapping the group's alert window
+    (ADR-026: the first sieve of the alert queue). Keys without a match are absent."""
+    if not groups:
+        return {}
+    ops, runs, aliases = await _executed_runs(deps, environment)
+    if not runs:
+        return {}
+    out: dict[str, list[EmulationContext]] = {}
+    for key, entity, first, last in groups:
+        if entity.strip() in ("", "-"):
+            continue
+        entities = {_norm(entity)}
+        for ident in list(entities):
+            entities |= aliases.get(ident, set())
+        for action, started, finished, idents in runs:
+            if not entities & idents:
+                continue
+            if finished + RUN_LAG < as_utc(first) or started - RUN_LEAD > as_utc(last):
+                continue
+            out.setdefault(key, []).append(_context_of(action, ops, started, finished))
     return out
 
 

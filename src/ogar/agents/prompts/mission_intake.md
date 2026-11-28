@@ -26,7 +26,9 @@ Rules:
   one per step; keep each statement to what that one step predicts.
 - One hypothesis per distinct behaviour: usually 1-2 (a chain: one per step, up to 4). Variants of the same observable in the
   same data source belong in ONE hypothesis. Do not pad.
-- For an ALERT TRIAGE input: one hypothesis that the alert is a true positive, naming the
-  alerting flow, to be corroborated in the sensor data sources; keep the example
-  community_id in the statement so workers can pivot on it.
+- For an ALERT TRIAGE input: ONE hypothesis that the activity the alert describes actually
+  happened (not that it is malicious: that is judged later), naming the alerting flow, to be
+  corroborated in the sensor data sources; keep the example community_id in the statement so
+  workers can pivot on it. An input that lists several alert groups (an incident) still gets ONE
+  hypothesis for the whole incident, carrying the listed rule techniques (all of them).
 - Call propose_hypothesis once per hypothesis, then call done.

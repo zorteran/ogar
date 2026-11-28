@@ -284,7 +284,7 @@ async def test_triage_gets_the_related_true_positive_as_a_fact_not_a_verdict(
     )
     note = await alert_queue._related_note(adeps, operation, ps.id, NOW + timedelta(hours=1))
     assert f"Related alert group {LSASS} on the same host and time window" in note
-    assert "triaged as true_positive in mission m-1: dump of lsass" in note
+    assert "triaged as 'event confirmed' in mission m-1: dump of lsass" in note
     assert len(note.split(": ", 1)[1]) <= 300
     # older than retriage_hours: no longer news
     assert await alert_queue._related_note(adeps, operation, ps.id, NOW + timedelta(hours=30)) == ""
@@ -353,74 +353,93 @@ async def test_newer_alerts_since_the_verdict_keep_the_group_new(
 
 
 @pytest.fixture
-def fake_triage(monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    """Replace the mission with a marker so the queue's own logic can be asserted."""
-    order: list[str] = []
+def fake_triage(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
+    """Replace the mission with a marker so the queue's own logic can be asserted. The queue
+    runs one mission per alert incident, so the fake records one batch (``sig@entity`` of every
+    member, best first) per call and gives the batch one mission id."""
+    batches: list[list[str]] = []
 
     async def fake(
-        deps: Deps, op: Operation, group_id: uuid.UUID, actor: Any, now: Any
-    ) -> GroupOutcome:
-        async with deps.sessions() as session:
-            row = await store.get_node(session, group_id)
-        assert row is not None
-        props = AlertGroup.model_validate(row.props)
+        deps: Deps, op: Operation, group_ids: list[uuid.UUID], actor: Any, now: Any
+    ) -> list[GroupOutcome]:
         assert actor == ALERT_TRIAGE
-        order.append(f"{props.signature}@{props.entity}")
-        props = await alert_queue._patch(
-            deps,
-            group_id,
-            state="triaged",
-            verdict="needs_review",
-            triaged_at=(now or NOW).isoformat(),
-            triaged_last_seen=props.last_seen,
-        )
-        return alert_queue._outcome(group_id, props)
+        batch: list[str] = []
+        outcomes: list[GroupOutcome] = []
+        mission = str(uuid.uuid4())
+        for group_id in group_ids:
+            async with deps.sessions() as session:
+                row = await store.get_node(session, group_id)
+            assert row is not None
+            props = AlertGroup.model_validate(row.props)
+            batch.append(f"{props.signature}@{props.entity}")
+            props = await alert_queue._patch(
+                deps,
+                group_id,
+                state="triaged",
+                verdict="needs_review",
+                mission_id=mission,
+                triaged_at=(now or NOW).isoformat(),
+                triaged_last_seen=props.last_seen,
+            )
+            outcomes.append(alert_queue._outcome(group_id, props))
+        batches.append(batch)
+        return outcomes
 
-    monkeypatch.setattr(alert_queue, "_triage", fake)
-    return order
+    monkeypatch.setattr(alert_queue, "_triage_members", fake)
+    return batches
 
 
-async def test_queue_takes_the_most_urgent_groups_within_the_run_budget(
-    adeps: Deps, operation: Operation, fake_triage: list[str]
+async def test_queue_takes_the_most_urgent_incidents_within_the_run_budget(
+    adeps: Deps, operation: Operation, fake_triage: list[list[str]]
 ) -> None:
+    adeps.settings.alerts.max_per_run = 2
     run = await alert_queue.triage_next(adeps, operation, ANALYST, now=NOW)
-    assert fake_triage == [f"{LSASS}@winterfell", f"{LSASS}@castelblack", f"{PS}@castelblack"]
+    # three incidents: winterfell (critical), castelblack (LSASS + PowerShell start 3 minutes
+    # apart: one incident, one mission), the sensor alert (unknown severity, lowest score)
+    assert fake_triage == [
+        [f"{LSASS}@winterfell"],
+        [f"{LSASS}@castelblack", f"{PS}@castelblack"],
+    ]
     assert [(s.signature, s.reason) for s in run.skipped] == [("ET TEST", "run_budget")]
-    assert run.sync is not None and run.sync.new == 4 and run.day_used == 3 and not run.busy
-    # next call: only the remaining group (unknown severity sorts last)
+    assert run.sync is not None and run.sync.new == 4 and run.day_used == 2 and not run.busy
+    assert [i.size for i in run.incidents] == [1, 2] and len(run.triaged) == 3
+    # next call: only the remaining incident
     fake_triage.clear()
     await alert_queue.triage_next(adeps, operation, ANALYST, now=NOW)
-    assert fake_triage == ["ET TEST@10.0.0.5"]
+    assert fake_triage == [["ET TEST@10.0.0.5"]]
 
+    fake_triage.clear()
     await alert_queue.triage_next(adeps, operation, ANALYST, now=NOW)
-    assert fake_triage == ["ET TEST@10.0.0.5"]  # nothing new: nothing more triaged
+    assert fake_triage == []  # nothing new: nothing more triaged
 
 
 async def test_limit_can_only_lower_the_budget_and_min_severity_skips_but_unknown_runs(
-    adeps: Deps, operation: Operation, fake_triage: list[str]
+    adeps: Deps, operation: Operation, fake_triage: list[list[str]]
 ) -> None:
     adeps.settings.alerts.min_severity = "high"
     run = await alert_queue.triage_next(adeps, operation, ANALYST, limit=1, now=NOW)
-    assert fake_triage == [f"{LSASS}@winterfell"]
+    assert fake_triage == [[f"{LSASS}@winterfell"]]
     reasons = {(s.signature, s.entity): s.reason for s in run.skipped}
     assert reasons[(PS, "castelblack")] == "severity"
     assert reasons[(LSASS, "castelblack")] == "run_budget"
 
     fake_triage.clear()
     await alert_queue.triage_next(adeps, operation, ANALYST, limit=10, now=NOW)
-    # high ones, then the unknown-severity sensor alert; the medium one stays untouched
-    assert fake_triage == [f"{LSASS}@castelblack", "ET TEST@10.0.0.5"]
+    # the high one (the medium one of its incident stays out of the mission), then the
+    # unknown-severity sensor alert
+    assert fake_triage == [[f"{LSASS}@castelblack"], ["ET TEST@10.0.0.5"]]
     assert (await _groups(adeps, operation))[(PS, "castelblack")].props.state == "new"
 
 
-async def test_daily_budget_counts_triaged_at_of_the_last_24_hours(
-    adeps: Deps, operation: Operation, fake_triage: list[str]
+async def test_daily_budget_counts_incident_missions_started_in_the_last_24_hours(
+    adeps: Deps, operation: Operation, fake_triage: list[list[str]]
 ) -> None:
     adeps.settings.alerts.max_per_run = 10
     adeps.settings.alerts.max_per_day = 2
     run = await alert_queue.triage_next(adeps, operation, ANALYST, now=NOW)
-    assert len(fake_triage) == 2
-    assert {s.reason for s in run.skipped} == {"day_budget"} and len(run.skipped) == 2
+    # winterfell and the castelblack incident (two groups, ONE mission): two missions
+    assert len(fake_triage) == 2 and run.day_used == 2
+    assert [(s.signature, s.reason) for s in run.skipped] == [("ET TEST", "day_budget")]
 
     fake_triage.clear()
     same_day = await alert_queue.triage_next(
@@ -430,7 +449,7 @@ async def test_daily_budget_counts_triaged_at_of_the_last_24_hours(
     next_day = await alert_queue.triage_next(
         adeps, operation, ANALYST, now=NOW + timedelta(hours=25)
     )
-    assert len(fake_triage) == 2 and next_day.day_used == 2
+    assert fake_triage == [["ET TEST@10.0.0.5"]] and next_day.day_used == 1
 
 
 # ------------------------------------------------------------------ verdicts
@@ -642,7 +661,7 @@ async def test_startup_recovery_fails_the_mission_and_its_group_so_it_can_be_ret
 
 
 async def test_a_second_queue_run_is_busy_and_triages_nothing(
-    adeps: Deps, operation: Operation, fake_triage: list[str]
+    adeps: Deps, operation: Operation, fake_triage: list[list[str]]
 ) -> None:
     async with queue_lease(adeps.sessions, operation.id):
         busy = await alert_queue.triage_next(adeps, operation, ANALYST, now=NOW)
@@ -681,17 +700,16 @@ async def _any_ref(deps: Deps, op: Operation) -> str:
 
 
 async def test_overlapping_queue_runs_triage_each_group_once(
-    adeps: Deps, operation: Operation, fake_triage: list[str]
+    adeps: Deps, operation: Operation, fake_triage: list[list[str]]
 ) -> None:
     adeps.settings.alerts.max_per_run = 10
     first, second = await asyncio.gather(
         alert_queue.triage_next(adeps, operation, ANALYST, now=NOW),
         alert_queue.triage_next(adeps, operation, ANALYST, now=NOW),
     )
-    assert sorted([first.busy, second.busy]) == [False, True] or len(set(fake_triage)) == len(
-        fake_triage
-    )
-    assert len(fake_triage) == len(set(fake_triage)) == 4
+    flat = [g for batch in fake_triage for g in batch]
+    assert sorted([first.busy, second.busy]) == [False, True] or len(set(flat)) == len(flat)
+    assert len(flat) == len(set(flat)) == 4
 
 
 # ------------------------------------------------------------------ API
@@ -718,7 +736,7 @@ async def _wait(client: httpx.AsyncClient, job_id: str) -> dict[str, Any]:
 
 
 async def test_api_lists_groups_and_runs_both_job_kinds(
-    client: httpx.AsyncClient, adeps: Deps, operation: Operation, fake_triage: list[str]
+    client: httpx.AsyncClient, adeps: Deps, operation: Operation, fake_triage: list[list[str]]
 ) -> None:
     base = f"/api/operations/{operation.id}"
     assert (await client.get(f"{base}/alerts")).json() == []
@@ -736,6 +754,10 @@ async def test_api_lists_groups_and_runs_both_job_kinds(
         "queries": done["result"]["queries"],
         "ledger_ids": [],
         "errors": [],
+        "dispositions": {"to_triage": 4},
+        "incidents": 3,
+        "hours_queries": done["result"]["hours_queries"],
+        "warnings": done["result"]["warnings"],
     }
 
     listed = (await client.get(f"{base}/alerts")).json()
@@ -745,6 +767,7 @@ async def test_api_lists_groups_and_runs_both_job_kinds(
         "entity", "entity_kind", "count", "first_seen", "last_seen", "severity",
         "technique_ids", "state", "mission_id", "verdict", "verdict_reason", "triaged_at",
         "triaged_last_seen", "ledger_id", "error", "mission", "inherited_from", "related",
+        "hours_active", "pretriage", "incident_id", "incident", "assessment", "review",
     }  # fmt: skip
     assert set(listed[0]) == keys and listed[0]["mission"] is None
     # severity first (critical, high, high, medium), the sensor alert without severity last
@@ -756,19 +779,22 @@ async def test_api_lists_groups_and_runs_both_job_kinds(
     queue = await _wait(client, queue_job["id"])
     assert queue["status"] == "done", queue
     result = queue["result"]
-    assert result["busy"] is False and len(result["triaged"]) == 2 and len(result["skipped"]) == 2
+    # two incident missions (winterfell; the two castelblack groups together): three groups
+    assert result["busy"] is False and len(result["incidents"]) == 2
+    assert len(result["triaged"]) == 3 and len(result["skipped"]) == 1
     assert set(result["triaged"][0]) == {
         "group", "ref", "signature", "entity", "state", "verdict", "verdict_reason",
         "mission_id", "error",
     }  # fmt: skip
     assert result["skipped"][0]["reason"] == "run_budget"
     assert set(result) == {
-        "busy", "sync", "triaged", "skipped", "day_used", "day_max", "proposed_facts",
+        "busy", "sync", "triaged", "incidents", "skipped", "sieved", "day_used", "day_max",
+        "proposed_facts",
     }  # fmt: skip
     assert result["day_used"] == 2 and result["day_max"] == 20
 
     triaged = (await client.get(f"{base}/alerts", params={"state": "triaged"})).json()
-    assert len(triaged) == 2
+    assert len(triaged) == 3
     assert (await client.get(f"{base}/alerts", params={"verdict": "needs_review"})).json()
     assert (await client.get(f"{base}/alerts", params={"verdict": "true_positive"})).json() == []
     assert len((await client.get(f"{base}/alerts", params={"state": "", "limit": 3})).json()) == 3
@@ -902,6 +928,8 @@ def test_cli_alerts_list_on_a_seeded_database(tmp_path: Path) -> None:
     lines = listed.output.strip().splitlines()
     assert len(lines) == 2 and f"{LSASS} @ winterfell" in lines[0]  # newest first
     assert "high" in lines[0] and "new" in lines[0] and "mission=-" in lines[0]
-    assert "false_positive" in lines[1] and "castelblack" in lines[1]
+    assert "to_triage" in lines[0]  # a group that was never synced is still to be triaged
+    # the stored value stays false_positive; the CLI says what it means
+    assert "event not confirmed" in lines[1] and "castelblack" in lines[1]
     only = run(cli, ["alerts", "list", "-o", name, "--state", "triaged", *cfg])
     assert only.exit_code == 0 and len(only.output.strip().splitlines()) == 1

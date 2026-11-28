@@ -12,7 +12,7 @@ import json
 import logging
 import signal
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
@@ -81,8 +81,15 @@ from ogar.emulation.service import EmulationError, request_emulation
 from ogar.emulation.service import verify as verify_emulation
 from ogar.export.docx import markdown_to_docx
 from ogar.graphs import store
-from ogar.graphs.kinds import GLOBAL_SCOPE, Graph, ThreatFocus, finding_match_key
+from ogar.graphs.kinds import (
+    DISPOSITIONS,
+    GLOBAL_SCOPE,
+    Graph,
+    ThreatFocus,
+    finding_match_key,
+)
 from ogar.hunt import alert_queue, recurring
+from ogar.hunt.alert_incidents import order_incidents
 from ogar.hunt.lease import MissionBusyError
 from ogar.hunt.recovery import queued_to_restart, recover_interrupted
 from ogar.hunt.service import HuntError, mission_window, short
@@ -1833,20 +1840,58 @@ async def start_job(
 ALERT_VERDICTS = ("true_positive", "explained", "false_positive", "needs_review")
 
 
+def _incident_bucket(incident: Any, records: list[Any], auto_kinds: Sequence[str]) -> str:
+    """Where an alert incident sits in the UI's segments: ``to_triage`` (a ``new`` group of a
+    kind the queue triages waits for the model), ``sieved`` (``new`` groups wait, but the first
+    sieve left them alone, or they are of a kind left to a human) or ``triaged`` (nothing
+    waits)."""
+    waiting = [r for r in records if r.props.state == "new"]
+    if not waiting:
+        return "triaged"
+    if incident.disposition == "to_triage" and any(r.props.kind in auto_kinds for r in waiting):
+        return "to_triage"
+    return "sieved"
+
+
 @app.get("/api/operations/{operation_id}/alerts/counts")
 async def alert_group_counts(request: Request, operation_id: uuid.UUID) -> dict[str, Any]:
-    """How many alert groups there are in each state and with each verdict (all four verdicts
-    are always present, zero included; ``none`` = no verdict yet)."""
+    """How many alert groups there are in each state, with each verdict and in each first-sieve
+    disposition (all four verdicts and all five dispositions are always present, zero included;
+    ``none`` = no verdict yet), and the alert INCIDENTS (ADR-026): how many there are and how many
+    wait for the model (``to_triage``), were left alone by the sieve (``sieved``) or are done
+    (``triaged``). ``waiting`` counts groups in state ``new`` by what the sieve decided."""
     await _authorize(request)
     deps = _deps(request)
     op = await _operation(deps, operation_id)
     groups = await alert_queue.list_groups(deps.sessions, op)
     by_state = {s: 0 for s in ("new", "triaging", "triaged", "failed")}
     by_verdict = {v: 0 for v in (*ALERT_VERDICTS, "none")}
+    by_disposition: dict[str, int] = {d: 0 for d in DISPOSITIONS}
+    waiting = {"to_triage": 0, "sieved": 0}
     for g in groups:
         by_state[g.props.state] += 1
         by_verdict[g.props.verdict or "none"] += 1
-    return {"total": len(groups), "by_state": by_state, "by_verdict": by_verdict}
+        disposition = alert_queue.group_disposition(g)
+        by_disposition[disposition] += 1
+        if g.props.state == "new":
+            waiting["to_triage" if disposition == "to_triage" else "sieved"] += 1
+    incidents = {"total": 0, "to_triage": 0, "sieved": 0, "triaged": 0}
+    for incident, records in alert_queue.alert_incidents(groups, deps.settings.alerts):
+        incidents["total"] += 1
+        incidents[_incident_bucket(incident, records, deps.settings.alerts.auto_kinds)] += 1
+    return {
+        "total": len(groups),
+        "by_state": by_state,
+        "by_verdict": by_verdict,
+        "by_disposition": by_disposition,
+        "waiting": waiting,
+        "incidents": incidents,
+        "budget": {
+            "max_per_run": deps.settings.alerts.max_per_run,
+            "max_per_day": deps.settings.alerts.max_per_day,
+            "day_used": await alert_queue._day_used(deps, op, datetime.now(UTC)),
+        },
+    }
 
 
 @app.get("/api/operations/{operation_id}/alerts")
@@ -1855,27 +1900,85 @@ async def list_alert_groups(
     operation_id: uuid.UUID,
     state: str | None = Query(default=None, max_length=16),
     verdict: str | None = Query(default=None, max_length=16),
+    disposition: str | None = Query(default=None, max_length=16),
     limit: int = Query(default=200, ge=1, le=1000),
 ) -> list[dict[str, Any]]:
     """Alert groups (one signature on one host) of the standing triage queue.
 
-    Order: state ``new`` / ``failed`` first, then severity (critical > high > medium > low >
-    info > unknown), then ``last_seen`` newest first; ``limit`` applies after ordering. The
-    triage queue takes groups in this same order. Each group carries its mission's id and
-    status when it has one, ``inherited_from`` (verdict copied from another operation of the
-    environment, else null) and ``related``: groups on the same host whose time window overlaps
-    (5 minutes of slack), as ``{id, ref, signature, severity, state, verdict}``."""
+    Order (ADR-026): groups still waiting whose first-sieve disposition is ``to_triage`` first,
+    by score; then the waiting groups the sieve left alone (``emulation``, ``known_incident``,
+    ``expected``, ``recurring``); then the rest (in progress, triaged). ``limit`` applies after
+    ordering. Each group carries its first sieve (``pretriage``: ``disposition``, ``score``,
+    ``reasons``, ``computed_at``), ``hours_active``, its mission's id and status when it has one,
+    ``inherited_from`` (verdict copied from another operation of the environment, else null),
+    ``incident`` (``id``, ``size``, ``signatures``, ``first_seen``, ``last_seen``,
+    ``disposition``, ``score`` of its alert incident), ``assessment`` (``malicious`` |
+    ``explained`` | ``unassessed``: the second axis of the verdict, null when not applicable),
+    ``review`` (the analyst's review of the mission's incident, or null) and ``related``
+    (kept for compatibility: groups on the same host within 5 minutes)."""
     await _authorize(request)
     deps = _deps(request)
     op = await _operation(deps, operation_id)
-    state, verdict = state or None, verdict or None  # a blank filter means "any"
+    state, verdict, disposition = state or None, verdict or None, disposition or None  # blank = any
     if state not in (None, "new", "triaging", "triaged", "failed"):
         raise HTTPException(status_code=422, detail="state: new, triaging, triaged or failed")
     if verdict not in (None, *ALERT_VERDICTS):
         raise HTTPException(status_code=422, detail=f"verdict: {', '.join(ALERT_VERDICTS)}")
+    if disposition not in (None, *DISPOSITIONS):
+        raise HTTPException(status_code=422, detail=f"disposition: {', '.join(DISPOSITIONS)}")
     everything = await alert_queue.list_groups(deps.sessions, op)
-    found = alert_queue.filter_groups(everything, state=state, verdict=verdict, limit=limit)
-    return await alert_queue.group_views(deps.sessions, found, universe=everything)
+    found = alert_queue.filter_groups(
+        everything, state=state, verdict=verdict, disposition=disposition, limit=limit
+    )
+    views = await alert_queue.group_views(
+        deps.sessions, found, universe=everything, cfg=deps.settings.alerts
+    )
+    await alert_queue.attach_outcomes(deps, op, views)
+    return views
+
+
+@app.get("/api/operations/{operation_id}/alerts/incidents")
+async def list_alert_incidents(
+    request: Request,
+    operation_id: uuid.UUID,
+    limit: int = Query(default=200, ge=1, le=1000),
+) -> list[dict[str, Any]]:
+    """Alert incidents (ADR-026): groups of one host whose first alerts come close together,
+    the unit the queue triages with one mission. Each has ``id``, ``entity``, ``size``,
+    ``signatures`` (at most 8, best first), ``first_seen``, ``last_seen``, ``disposition``,
+    ``score``, ``bucket`` (``to_triage`` | ``sieved`` | ``triaged``) and ``members`` (the group
+    rows of ``GET .../alerts``). Order: incidents to triage by score, then sieved ones, then
+    triaged ones (each by score, newest last alert first on a tie)."""
+    await _authorize(request)
+    deps = _deps(request)
+    op = await _operation(deps, operation_id)
+    everything = await alert_queue.list_groups(deps.sessions, op)
+    pairs = alert_queue.alert_incidents(everything, deps.settings.alerts)
+    records_of = {inc.id: recs for inc, recs in pairs}
+    ordered = order_incidents([inc for inc, _ in pairs])
+    buckets = {
+        inc.id: _incident_bucket(inc, records_of[inc.id], deps.settings.alerts.auto_kinds)
+        for inc in ordered
+    }
+    ordered.sort(key=lambda inc: ("to_triage", "sieved", "triaged").index(buckets[inc.id]))
+    ordered = ordered[:limit]
+    wanted = {r.id for inc in ordered for r in records_of[inc.id]}
+    views = await alert_queue.group_views(
+        deps.sessions,
+        [g for g in everything if g.id in wanted],
+        universe=everything,
+        cfg=deps.settings.alerts,
+    )
+    await alert_queue.attach_outcomes(deps, op, views)
+    by_id = {v["id"]: v for v in views}
+    return [
+        {
+            **alert_queue.incident_summary(inc),
+            "bucket": buckets[inc.id],
+            "members": [by_id[str(r.id)] for r in alert_queue.members_in_order(records_of[inc.id])],
+        }
+        for inc in ordered
+    ]
 
 
 @app.get("/api/operations/{operation_id}/jobs")

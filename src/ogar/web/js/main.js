@@ -14,7 +14,6 @@ import * as tour from "./tour.js";
 import * as ui from "./ui.js";
 import * as operationsView from "./views/operations.js";
 import * as dashboardView from "./views/dashboard.js";
-import { newCount } from "./alerts.js";
 import * as alertsView from "./views/alerts.js";
 import * as missionsView from "./views/missions.js";
 import * as missionView from "./views/mission.js";
@@ -338,9 +337,9 @@ function paintRail(route) {
     if (!link || !proposals.length || link.querySelector(".count")) return;
     link.querySelector("kbd").before(h("span", { class: "count alert", title: t("knowledge.proposals_title", { n: proposals.length }) }, String(proposals.length)));
   }).catch(() => {});
-  // alert groups waiting for triage (those the queue works on): visible from every screen
-  api.get(`/api/operations/${route.op.id}/alerts?state=new&limit=1000`).then((groups) => {
-    const waiting = newCount(groups);
+  // alert incidents waiting for triage (ADR-026: what the queue would spend a model run on)
+  api.get(`/api/operations/${route.op.id}/alerts/counts`).then((counts) => {
+    const waiting = counts.incidents.to_triage;
     const link = rail.querySelector('[data-screen="alerts"]');
     if (!link || !waiting || link.querySelector(".count")) return;
     link.querySelector("kbd").before(h("span", { class: "count alert", title: t("alerts.rail_title", { n: waiting }) }, String(waiting)));

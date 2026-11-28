@@ -94,6 +94,7 @@ from ogar.evidence.store import FilesystemEvidenceStore
 from ogar.export.docx import markdown_to_docx
 from ogar.graphs import store as graph_store
 from ogar.graphs.kinds import (
+    DISPOSITIONS,
     AssetProfile,
     Baseline,
     Graph,
@@ -2449,8 +2450,15 @@ def _echo_sync(result: alert_queue.SyncResult) -> None:
         f"{result.groups} group(s): {result.new} new, {result.updated} updated, "
         f"{result.reopened} reopened ({result.queries} query/queries)"
     )
+    if result.dispositions:
+        typer.echo(
+            f"  {result.incidents} incident(s); first sieve: "
+            + ", ".join(f"{n} {name}" for name, n in result.dispositions.items() if n)
+        )
     for error in result.errors:
         typer.secho(f"  query failed: {error}", fg=typer.colors.YELLOW)
+    for warning in result.warnings:
+        typer.secho(f"  note: {warning}", fg=typer.colors.YELLOW)
 
 
 def _echo_queue(run: alert_queue.QueueRun) -> None:
@@ -2460,12 +2468,23 @@ def _echo_queue(run: alert_queue.QueueRun) -> None:
     if run.sync is not None:
         _echo_sync(run.sync)
     for o in run.triaged:
-        detail = o.error if o.state == "failed" else f"{o.verdict}: {o.verdict_reason}"
+        label = alert_queue.VERDICT_LABEL.get(o.verdict or "", o.verdict)
+        detail = o.error if o.state == "failed" else f"{label}: {o.verdict_reason}"
         typer.echo(f"  {o.ref}  {o.state:8} {o.signature} @ {o.entity}  mission {o.mission_id}")
         typer.echo(f"      {detail}")
+    for inc in run.incidents:
+        typer.echo(
+            f"  incident {inc.incident}: {inc.size} group(s) on {inc.entity}, one mission "
+            f"{inc.mission_id}"
+        )
     for sk in run.skipped:
         typer.echo(f"  {sk.ref}  skipped ({sk.reason}): {sk.signature} @ {sk.entity}")
-    typer.echo(f"triaged {len(run.triaged)}; {run.day_used}/{run.day_max} in the last 24 h")
+    if run.sieved:
+        typer.echo(f"{run.sieved} new group(s) left alone by the first sieve (see `alerts list`)")
+    typer.echo(
+        f"triaged {len(run.incidents) or len(run.triaged)} incident mission(s) "
+        f"({len(run.triaged)} group(s)); {run.day_used}/{run.day_max} in the last 24 h"
+    )
     if run.proposed_facts:
         typer.echo(
             f"proposed {len(run.proposed_facts)} fact(s) from recurrence: "
@@ -2497,39 +2516,60 @@ def alerts_list(
     state: Annotated[
         str | None, typer.Option("--state", help="new | triaging | triaged | failed")
     ] = None,
+    disposition: Annotated[
+        str | None,
+        typer.Option(
+            "--disposition",
+            help="to_triage | emulation | known_incident | expected | recurring (first sieve)",
+        ),
+    ] = None,
     limit: Annotated[int, typer.Option("--limit")] = 100,
     config: ConfigOpt = None,
 ) -> None:
-    """Alert groups, newest first: severity, state, verdict, count, last seen, mission."""
+    """Alert groups in queue order: to triage first (by score), then what the first sieve left
+    alone, then triaged. Columns: id, severity, state, disposition, score, verdict, count, last
+    seen, incident, signature @ entity, mission."""
     settings = load_settings(config)
 
     async def go() -> None:
         async with _db(settings) as sessions:
             async with sessions() as session:
                 op = await operations.get_operation(session, operation)
-            found = await alert_queue.list_groups(sessions, op, state=state, limit=limit)
+            if disposition is not None and disposition not in DISPOSITIONS:
+                raise _fail(f"--disposition: {' | '.join(DISPOSITIONS)}")
+            found = await alert_queue.list_groups(
+                sessions, op, state=state, disposition=disposition, limit=limit
+            )
         for g in found:
             p = g.props
             last = (alert_queue.parse_ts(p.last_seen) or datetime.now(UTC)).strftime(
                 "%Y-%m-%d %H:%M"
             )
+            verdict = alert_queue.VERDICT_LABEL.get(p.verdict or "", "-")
             typer.echo(
-                f"{g.ref}  {p.severity:8} {p.state:8} {(p.verdict or '-'):15} {p.count:>6}  "
-                f"{last}  {p.signature} @ {p.entity}  mission={(p.mission_id or '-')[:8]}"
+                f"{g.ref}  {p.severity:8} {p.state:8} {alert_queue.group_disposition(g):14} "
+                f"{alert_queue.group_score(g):>4} {verdict:19} {p.count:>6}  "
+                f"{last}  {(p.incident_id or '-')[:8]}  {p.signature} @ {p.entity}  "
+                f"mission={(p.mission_id or '-')[:8]}"
             )
 
     _run(go)
 
 
 @alerts_app.command("triage")
+@alerts_app.command("next")
 def alerts_triage(
     operation: OperationOpt,
     limit: Annotated[
-        int | None, typer.Option("--limit", min=1, help="At most N groups (never above the budget)")
+        int | None,
+        typer.Option("--limit", min=1, help="At most N incidents (never above the budget)"),
     ] = None,
     config: ConfigOpt = None,
 ) -> None:
-    """Sync, then triage the most urgent new groups within the budgets, one at a time."""
+    """Sync, then triage the most urgent alert incidents to triage within the budgets: one
+    mission per incident (groups of one host starting close together), one at a time. Groups the
+    first sieve left alone (emulation, known incident, expected, recurring) are skipped; triage
+    them by hand with `triage-one` / `triage-incident`."""
     settings = load_settings(config)
 
     async def go() -> None:
@@ -2559,6 +2599,28 @@ def alerts_triage_one(
                 op = await operations.get_operation(session, operation)
             try:
                 _echo_queue(await alert_queue.triage_one(deps, op, group, _actor()))
+            except alerts.AlertError as exc:
+                raise _fail(str(exc)) from exc
+
+    _run(go)
+
+
+@alerts_app.command("triage-incident")
+def alerts_triage_incident(
+    operation: OperationOpt,
+    incident: Annotated[str, typer.Argument(help="Alert incident id (prefix; see `alerts list`)")],
+    config: ConfigOpt = None,
+) -> None:
+    """Triage a whole alert incident now, with one mission, as yourself (outside the queue's
+    budgets, whatever the first sieve said)."""
+    settings = load_settings(config)
+
+    async def go() -> None:
+        async with runtime(settings) as deps:
+            async with deps.sessions() as session:
+                op = await operations.get_operation(session, operation)
+            try:
+                _echo_queue(await alert_queue.triage_incident(deps, op, incident, _actor()))
             except alerts.AlertError as exc:
                 raise _fail(str(exc)) from exc
 

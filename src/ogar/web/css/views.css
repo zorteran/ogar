@@ -1229,3 +1229,22 @@ table.data tr.proposed > td:first-child {
   border: 1px solid var(--border);
   border-radius: var(--r-2);
 }
+
+/* ------------------------------------------------------------------ alert incidents (ADR-026) */
+
+/* An incident is a header row with its member groups indented underneath. */
+table.data.incidents tr.incident-head > td {
+  background: var(--surface-2);
+}
+
+table.data.incidents tr.incident-head > td:first-child {
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+table.data.incidents tr.member > td:first-child {
+  padding-left: var(--s-4);
+}
+
+table.data.incidents tr[hidden] {
+  display: none;
+}

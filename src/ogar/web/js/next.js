@@ -56,7 +56,7 @@ export function steps(d) {
     { id: "discovery", status: discovered === null ? "later" : discovered ? "done" : "todo" },
     { id: "inventory", status: d.inventory && d.inventory.inventory ? "done" : "optional" },
     // once a mission exists, alert triage is a side track rather than a blocker
-    { id: "alerts", status: counts === null ? "later" : triaged > 0 ? "done" : missions > 0 ? "optional" : "todo", cta: counts && counts.by_state.new ? "cta_new" : "cta", n: counts ? counts.by_state.new : 0 },
+    { id: "alerts", status: counts === null ? "later" : triaged > 0 ? "done" : missions > 0 ? "optional" : "todo", cta: counts && counts.incidents.to_triage ? "cta_new" : "cta", n: counts ? counts.incidents.to_triage : 0 },
     { id: "mission", status: missions > 0 ? "done" : "todo" },
     {
       id: "review",
@@ -82,7 +82,7 @@ function button(ctx, step, d, primary) {
     case "scope": return ui.gated(ctx, "lead", ui.button(label, { kind, glyph: "field", onclick: () => scopeDialog(ctx) }));
     case "discovery": return discoveryButton(ctx, { kind });
     case "inventory": return go("environment", null, "environment");
-    case "alerts": return go("alerts", step.n ? { st: "new" } : null, "alerts");
+    case "alerts": return go("alerts", step.n ? { s: "to_triage" } : null, "alerts");
     case "mission": return ui.gated(ctx, "analyst", ui.button(label, { kind, glyph: "plus", onclick: () => newMission(ctx) }));
     case "review": return go("missions", step.cta === "cta_none" ? null : step.cta === "cta_all" ? { tab: "findings", review: "any" } : { tab: "findings" }, "finding");
     case "detection": {
