@@ -1,4 +1,4 @@
-# ADR-024: Jedna tożsamość incydentu między misjami i znane ślady emulacji
+# ADR-025: Jedna tożsamość incydentu między misjami i znane ślady emulacji
 
 Status: przyjęty · Data: 2026-11-28 · Rozszerza: ADR-016 (oceny ustaleń), ADR-023 (ocena) ·
 Weryfikacja: testy jednostkowe (`tests/unit/test_incidents.py`, `test_incidents_api.py`) i
