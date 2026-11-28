@@ -8,6 +8,61 @@ Testy: 277 jednostkowych/kontraktowych/architektury + 22 integracyjne; ruff i my
 Legenda weryfikacji: **LAB** = sprawdzone na labie z prawdziwym modelem i prawdziwymi usługami;
 **TEST** = tylko testy automatyczne (mock LLM / atrapa API).
 
+## Po przebiegu end-to-end: bramka, okno misji, redakcja, alerty, UI — 2026-11-28
+
+Druga i trzecia grupa uwag z przebiegu opisanego niżej.
+
+**Bramka i detekcje**
+- Akcja w kolejce ma `preview` liczone przez serwer z zapisanych artefaktów: treść reguły
+  (zapytanie, indeksy, próg, techniki, „wyłączona"), pliki commita z TOML-em, polecenie emulacji
+  z informacją o sprzątaniu. Szuflada akcji i nowa szuflada detekcji pokazują to w UI;
+  `ogar detection show` w terminalu.
+- `GET …/detections/publish-options`: okno publikacji z góry mówi, których akcji brakuje w
+  zakresie, a przestrzeń Kibany to lista z allowlisty. Błędy API mają pole `code`.
+- Technika w regule jest przypisana do jednej taktyki (najwcześniejszej), nie do wszystkich.
+- Testy Atomic z wymaganiami wstępnymi: OGAR ich nie uruchamia (air-gap), ale zgłoszenie mówi
+  o tym wprost (`HAS PREREQUISITES NOT RUN BY OGAR`), a `ogar emulation tests` je oznacza.
+- Z UI: etap kandydata, zgłoszenie emulacji, weryfikacja wykonanej emulacji.
+
+**Misje**
+- Okno czasu misji (`last_hours` albo od–do) egzekwowane przez program w `QueryService.run`
+  i w guardzie sieciowym; okno poza zakresem operacji jest odrzucane, nie przycinane.
+- Redakcja sekretów w kodzie (`evidence/redact.py`): w tekście dla modelu i przy zapisie
+  obserwacji, ustaleń, luk, tropów i podsumowań. Evidence store zostaje surowy.
+- Ustalenie dostaje `emulation_context`: zatwierdzone emulacje OGAR-a na tym samym hoście
+  w oknie misji. To kontekst, nie werdykt; nie trafia do modelu.
+- Raport: część deterministyczna renderowana przy odczycie (ocena jest aktualna), bez
+  „[N step(s) left]", etykiety w języku raportu, hipoteza w całości tylko raz.
+- Misje przerwane restartem serwera są oznaczane jako przerwane (sprawdzenie po dzierżawie);
+  `ogar mission recover`.
+- Czat zamkniętej misji proponuje misję uzupełniającą zamiast wskazówki dla plannera.
+- Propozycje faktów o adresach loopback / link-local są odrzucane.
+
+**Alerty, środowisko, wywiad**
+- Lista alertów: najpierw nowe i błędne, potem waga, potem czas. Werdykt grupy przechodzi między
+  operacjami tego samego środowiska, jeśli od oceny nie było nowych alertów. Grupy na tym samym
+  hoście, które zaczęły się albo ostatnio zadziałały w odstępie 5 minut, są oznaczone jako
+  powiązane; triage dostaje werdykt powiązanej grupy jako fakt.
+- Inwentarz hostów: operacja bez własnego dziedziczy najnowszy z innej operacji środowiska.
+- Trafienia IOC są liczone per środowisko.
+- Sonda źródła proponuje indeksy alertów; ostrzeżenia mają kody.
+- Z UI: discovery, synchronizacja i import inwentarza, edytor fokusu zagrożeń.
+
+**UI:** czas w UTC z przełącznikiem na lokalny, okna zamykane przez Escape i zmianę ekranu,
+kliknięcie tła nie kasuje wypełnionego formularza, etykiety pól wyboru, opisy akcji w kreatorze,
+ocena ustalenia bez domyślnego wyboru.
+
+**LAB (pilot GOAD):** misja z oknem 14 h — wszystkie 17 zapytań w oknie, hasło z linii poleceń
+nie pojawia się w wynikach ani raporcie, ustalenie o zadaniu zaplanowanym ma w kontekście
+emulację T1053.005 z tej samej minuty; podgląd reguły w oczekującej akcji; sonda znalazła indeks
+alertów; ekrany Akcje, Detekcje, Alerty i nowa misja obejrzane w przeglądarce. Znaleziony i
+poprawiony błąd: `last_hours` było odrzucane przy ruchomym oknie operacji.
+**TEST / niesprawdzone na żywo:** odzyskiwanie misji po restarcie, dziedziczenie werdyktu
+alertu i inwentarza, przycisk weryfikacji emulacji, zapis etapu i fokusu z UI, czat
+z misją uzupełniającą. Publikacja i emulacja nadal czekają w bramce na człowieka.
+**Znane:** relacja „powiązane" po emulacji łączy kilkanaście grup na host; kontekst emulacji
+wymienia wszystkie emulacje hosta w oknie, bez zawężenia do techniki.
+
 ## Przebieg end-to-end oczami analityka i poprawki poprawności wyników — 2026-11-28
 
 Pełny tor na pilocie GOAD w nowej operacji (kreator w UI → discovery → hunt łańcucha
