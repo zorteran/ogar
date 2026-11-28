@@ -17,6 +17,7 @@ from ogar.agents.deps import Deps
 from ogar.agents.loop import run_agent
 from ogar.backends.base import QueryLanguage, QueryRequest
 from ogar.db.models import AgentStepRow, QueryLedgerRow, as_utc
+from ogar.dco.incidents import first_date, load_environment_incidents, plural_pl
 from ogar.domain.models import Operation, TimeRange
 from ogar.emulation.context import mission_report_lines
 from ogar.evidence.redact import clean_entities, clean_text
@@ -78,6 +79,16 @@ L = {
             "unassessed": "NIEOCENIONA (wymaga decyzji analityka)",
         },
         "explained_by": "Wyjaśniają fakty",
+        "same_event": "to samo zdarzenie",
+        "same_event_in": "w",
+        "same_event_first": "pierwsze",
+        "emulation_trace": "Wygląda na ślad emulacji",
+        "trace_note": "kontekst, nie werdykt; prawdziwa aktywność może używać tych samych nazw",
+        "trace_kinds": {
+            "ogar_runner": "plik runnera OGAR",
+            "atomic_convention": "konwencja Atomic Red Team",
+            "atomic_bundle": "artefakt testu z lokalnego pakietu atomics",
+        },
         "intents": "Wykonane intencje",
         "playbooks": "playbooki",
         "queries": "Zapytania",
@@ -168,6 +179,16 @@ L = {
             "unassessed": "UNASSESSED (needs an analyst's decision)",
         },
         "explained_by": "Explained by facts",
+        "same_event": "same event",
+        "same_event_in": "in",
+        "same_event_first": "first seen",
+        "emulation_trace": "Looks like an emulation trace",
+        "trace_note": "context, not a verdict; real activity may use the same names",
+        "trace_kinds": {
+            "ogar_runner": "OGAR runner file",
+            "atomic_convention": "Atomic Red Team convention",
+            "atomic_bundle": "artefact of a test in the local atomics bundle",
+        },
         "intents": "Intents executed",
         "playbooks": "playbooks",
         "queries": "Queries",
@@ -381,6 +402,33 @@ async def _executive_summary(
     return str(summary)
 
 
+def _trace_lines(t: dict[str, Any], member: Any) -> list[str]:
+    """Traces recognised from the finding's own data (context, never a verdict)."""
+    return [
+        f"- {t['emulation_trace']}: `{tr['match']}` ({t['trace_kinds'].get(tr['kind'], tr['kind'])}"
+        f"{', ' + tr['technique_id'] if tr.get('technique_id') else ''}) - {t['trace_note']}"
+        for tr in (member.traces if member is not None else [])
+    ]
+
+
+def _same_event_lines(
+    t: dict[str, Any], language: str, incidents: Any, finding_id: Any, mission_id: uuid.UUID
+) -> list[str]:
+    """One line under a finding that belongs to an incident seen in other missions."""
+    group = incidents.by_finding.get(str(finding_id))
+    if group is None or not any(m["id"] != str(mission_id) for m in group.missions):
+        return []
+    n, m = group.size, len(group.missions)
+    if language == "pl":
+        counts = (
+            f"{n} {plural_pl(n, 'ustalenie', 'ustalenia', 'ustaleń')} "
+            f"{t['same_event_in']} {m} {plural_pl(m, 'misji', 'misjach', 'misjach')}"
+        )
+    else:
+        counts = f"{n} finding{'s' * (n != 1)} {t['same_event_in']} {m} missions"
+    return [f"- {t['same_event']}: {counts}, {t['same_event_first']} {first_date(group)}"]
+
+
 async def render_report(
     deps: Deps, operation: Operation, mission_id: uuid.UUID, summary: str | None
 ) -> str:
@@ -512,6 +560,7 @@ async def render_report(
         operation.environment, [finding_match_key(f.props) for f in findings]
     )
     emulation_lines = await mission_report_lines(deps, operation, snapshot.mission, findings)
+    incidents = await load_environment_incidents(deps, operation)
     for finding in findings:
         p = finding.props
         out += [
@@ -536,6 +585,8 @@ async def render_report(
                     f"fact {fact.ref}{revoked})"
                 )
         out += emulation_lines.get(str(finding.id), [])  # OGAR's own emulation: context only
+        out += _trace_lines(t, incidents.members.get(str(finding.id)))
+        out += _same_event_lines(t, deps.settings.language, incidents, finding.id, mission_id)
         review = reviews.get(finding_match_key(p))
         if review is not None:
             out.append(

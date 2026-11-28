@@ -5,6 +5,7 @@ import * as api from "../api.js";
 import { emit } from "../bus.js";
 import { h, icon } from "../dom.js";
 import { huntGraph } from "../graph.js";
+import { groupFindings, incidentBadge, incidentBlock, ratedInIncident, traceBadge, traceBlock } from "../incidents.js";
 import { missionTabHint } from "../help.js";
 import { fmt, t, tk, tn } from "../i18n.js";
 import { detectionDialog } from "../jobs.js";
@@ -183,11 +184,25 @@ function emulationContext(ctx, finding) {
 function findingCard(ctx, m, finding, selected) {
   const p = finding.props;
   return h("li", { class: "finding", dataset: { sev: p.severity }, ...navAttrs(ctx, finding, selected) },
-    h("div", { class: "row wrapping" }, ui.severity(p.severity), reviewBadge(finding.review), emulationBadge(finding),
+    h("div", { class: "row wrapping" }, ui.severity(p.severity), reviewBadge(finding.review) || ratedInIncident(finding), emulationBadge(finding), traceBadge(finding), incidentBadge(finding),
       (finding.explained_by || []).length ? ui.tag(t("finding.explained_by", { refs: finding.explained_by.join(", ") }), "blue", "check") : null,
       h("span", { class: "mono faint" }, finding.ref), h("span", { class: "spacer" }), h("span", { class: "faint" }, tn("n.observations", (p.observation_ids || []).length))),
     h("strong", { class: "wrap" }, p.title),
     h("div", { class: "row wrapping" }, techniques(ctx, p.technique_ids), (p.entities || []).slice(0, 6).map((e) => h("span", { class: "chip mono" }, e)), (p.entities || []).length > 6 ? h("span", { class: "faint" }, `+${p.entities.length - 6}`) : null));
+}
+
+/** The mission's findings; "group by incident" (OFF here) folds findings of one incident under the first. */
+function findingList(ctx, m, findings, selected) {
+  const grouped = ctx.q.grp === "1";
+  const toggle = ui.check(t("findings.group"), { checked: grouped, title: t("findings.group_title"), onchange: (event) => ctx.setQuery({ grp: event.target.checked ? "1" : null }) });
+  const head = h("div", { style: { "margin-bottom": "6px" } }, toggle);
+  if (!grouped) return [head, h("ul", { class: "findings" }, findings.map((f) => findingCard(ctx, m, f, selected)))];
+  return [head, h("ul", { class: "findings" }, groupFindings(findings).map((g) => {
+    const [first, ...rest] = g.items;
+    if (!rest.length) return findingCard(ctx, m, first, selected);
+    return h("li", { class: "incident" }, h("ul", { class: "findings" }, findingCard(ctx, m, first, selected)),
+      h("details", {}, h("summary", { class: "faint" }, t("incident.more", { n: rest.length })), h("ul", { class: "findings" }, rest.map((f) => findingCard(ctx, m, f, selected)))));
+  }))];
 }
 
 async function triage(ctx, m, lead, status) {
@@ -250,7 +265,7 @@ function huntTab(ctx, m) {
       hyps.length ? hyps.map((hyp) => hypothesisCard(ctx, m, hyp, selected))
         : ui.empty(t("mission.no_hypotheses"), m.mission.status === "closed" ? t("mission.no_hypotheses_closed") : t("mission.no_hypotheses_running"), { icon: "diamond" })),
     h("div", { class: "hunt-side" },
-      sidePanel(t("mission.findings"), findings.length, findings.length ? h("ul", { class: "findings" }, findings.map((f) => findingCard(ctx, m, f, selected))) : h("div", { class: "muted" }, t("mission.no_findings"))),
+      sidePanel(t("mission.findings"), findings.length, findings.length ? findingList(ctx, m, findings, selected) : h("div", { class: "muted" }, t("mission.no_findings"))),
       sidePanel(t("mission.gaps"), gaps.length, gaps.length ? [
         h("p", { class: "faint", style: { "margin-bottom": "6px" } }, t("mission.gaps_note")),
         h("ul", { class: "list" }, gaps.map((gap) => h("li", { class: "gapline", ...navAttrs(ctx, gap, selected) }, ui.gapBadge(gap.props.missing),
@@ -353,6 +368,8 @@ function drawerBody(ctx, m, node) {
       claimChips(p),
       p.causal_link && m.byId.get(p.causal_link) ? h("div", { class: "row wrapping" }, h("span", { class: "faint" }, t("claims.link")), nodeLink(ctx, m.byId.get(p.causal_link), m.byId.get(p.causal_link).ref)) : null,
       emulationContext(ctx, node),
+      traceBlock(ctx, node),
+      incidentBlock(ctx, node),
       reviewBlock(node.review),
       (p.entities || []).length ? h("div", {}, h("h3", { class: "title", style: { "margin-bottom": "4px" } }, t("finding.entities")), h("div", { class: "row wrapping" }, p.entities.map((e) => ui.chip(e, { class: "mono", href: ctx.href("knowledge", { q: e }), title: t("finding.entity_knowledge") })))) : null,
       (node.explained_by || []).length ? ui.note([h("strong", {}, t("finding.explained_by", { refs: node.explained_by.join(", ") })), " ", t("finding.explained_note"), h("div", { class: "row wrapping", style: { "margin-top": "4px" } }, explainedByLinks(ctx, node.explained_by))], "blue", "check") : null,

@@ -754,6 +754,31 @@ async def _related_note(
     )
 
 
+async def _same_incident_suffix(deps: Deps, operation: Operation, mission_id: uuid.UUID) -> str:
+    """Suffix "same incident as finding <ref> in mission <id>" when a finding of this triage
+    belongs to an incident that an analyst already rated or that a hunt found. Read time and
+    best effort: it only annotates the reason, the verdict is not touched."""
+    from ogar.dco.incidents import load_environment_incidents
+
+    try:
+        env = await load_environment_incidents(deps, operation, context=False)
+        for member in env.members.values():
+            if member.mission_id != str(mission_id):
+                continue
+            group = env.by_finding.get(member.id)
+            for other in group.findings if group else []:
+                if other["mission_id"] == member.mission_id:
+                    continue
+                if other["review"] or env.members[other["id"]].mission_kind != "alert":
+                    return (
+                        f" — same incident as finding {other['ref']} "
+                        f"in mission {str(other['mission_id']).replace('-', '')[:8]}"
+                    )
+    except Exception:
+        log.exception("incident lookup for the verdict reason failed")
+    return ""
+
+
 async def _triage(
     deps: Deps, operation: Operation, group_id: uuid.UUID, actor: Actor, now: datetime | None
 ) -> GroupOutcome:
@@ -818,6 +843,7 @@ async def _triage(
             for h in snapshot.of("hypothesis")
         ]
         verdict, reason = decide(hypotheses, forced_close=run.forced_close, errors=run.errors)
+        reason += await _same_incident_suffix(deps, operation, mission_id)
         props = await _patch(
             deps,
             group_id,

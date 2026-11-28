@@ -51,13 +51,16 @@ function resultsPanel(ctx, s) {
       ui.stat(t("nav.missions"), fmt.num(sum(s.missions)), { href: ctx.href("missions") }),
       ui.stat(t("dash.hypotheses"), fmt.num(sum(s.hypotheses))),
       ui.stat(t("dash.findings"), fmt.num(sum(s.findings)), { tone: sum(s.findings) ? "red" : null }),
+      s.incidents ? ui.stat(t("dash.incidents"), fmt.num(s.incidents.total), { tone: s.incidents.total ? "red" : null, href: ctx.href("missions", { tab: "findings" }), title: t("dash.incidents_title", { n: fmt.num(s.incidents.unreviewed) }) }) : null,
       ui.stat(t("dash.gaps"), fmt.num(sum(s.gaps)), { tone: sum(s.gaps) ? "violet" : null }),
       ui.stat(t("dash.leads_open"), fmt.num(s.leads.open || 0)),
       ui.stat(t("dash.detections"), fmt.num(sum(s.detections)), { href: ctx.href("detections") })),
     h("div", { class: "grid" },
       h("div", { class: "span-4" }, h("h3", { class: "title", style: { "margin-bottom": "6px" } }, t("dash.by_verdict")), ui.stackbar(ui.VERDICT_ORDER.map((v) => ({ label: tk("verdict", v), value: s.hypotheses[v] || 0, tone: VERDICT_TONE[v], icon: VERDICT_ICON[v] })), t("dash.no_hypotheses")),
         assessmentSplit(s)),
-      h("div", { class: "span-4" }, h("h3", { class: "title", style: { "margin-bottom": "6px" } }, t("dash.by_severity")), ui.stackbar(ui.SEVERITY_ORDER.map((v) => ({ label: tk("severity", v), value: s.findings[v] || 0, tone: SEV_TONE[v], icon: "finding" })), t("dash.no_findings"))),
+      h("div", { class: "span-4" }, h("h3", { class: "title", style: { "margin-bottom": "6px" } }, t("dash.by_severity")), ui.stackbar(ui.SEVERITY_ORDER.map((v) => ({ label: tk("severity", v), value: s.findings[v] || 0, tone: SEV_TONE[v], icon: "finding" })), t("dash.no_findings")),
+        s.incidents && s.incidents.total ? h("div", { style: { "margin-top": "8px" } }, h("div", { class: "faint", style: { "margin-bottom": "4px" } }, t("dash.incidents_by_severity")),
+          ui.stackbar(ui.SEVERITY_ORDER.map((v) => ({ label: tk("severity", v), value: s.incidents.by_severity[v] || 0, tone: SEV_TONE[v], icon: "finding" })), "")) : null),
       h("div", { class: "span-4" }, h("h3", { class: "title", style: { "margin-bottom": "6px" } }, t("dash.by_gap")), ui.stackbar(gapParts, t("dash.no_gaps")))),
   ]);
 }
