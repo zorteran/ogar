@@ -429,6 +429,51 @@ async def test_a_stale_triaging_group_is_failed_by_the_next_run(
     assert group.state == "failed" and "interrupted" in (group.error or "")
 
 
+async def test_a_stale_group_takes_its_dead_mission_with_it(
+    adeps: Deps, operation: Operation
+) -> None:
+    rec = await _one_group(adeps, operation, PS, "castelblack")
+    mission = await adeps.hunt.create_mission(operation, title="t", input_text="x", actor=ANALYST)
+    await adeps.hunt.set_status(mission.id, "running")
+    await alert_queue._patch(adeps, rec.id, state="triaging", mission_id=str(mission.id))
+    await alert_queue.sync(adeps, operation, ANALYST, now=NOW)
+    group = (await _groups(adeps, operation))[(PS, "castelblack")].props
+    assert group.state == "failed" and "interrupted" in (group.error or "")
+    assert (await adeps.hunt.get_mission(mission.id)).status == "failed"  # not "running" forever
+
+
+async def test_a_group_whose_mission_is_still_driven_stays_triaging(
+    adeps: Deps, operation: Operation
+) -> None:
+    from ogar.hunt.lease import mission_lease
+
+    rec = await _one_group(adeps, operation, PS, "castelblack")
+    mission = await adeps.hunt.create_mission(operation, title="t", input_text="x", actor=ANALYST)
+    await adeps.hunt.set_status(mission.id, "running")
+    await alert_queue._patch(adeps, rec.id, state="triaging", mission_id=str(mission.id))
+    async with mission_lease(adeps.sessions, mission.id):
+        await alert_queue.sync(adeps, operation, ANALYST, now=NOW)
+    group = (await _groups(adeps, operation))[(PS, "castelblack")].props
+    assert group.state == "triaging"
+    assert (await adeps.hunt.get_mission(mission.id)).status == "running"
+
+
+async def test_startup_recovery_fails_the_mission_and_its_group_so_it_can_be_retriaged(
+    adeps: Deps, operation: Operation
+) -> None:
+    from ogar.hunt.recovery import recover_interrupted
+
+    rec = await _one_group(adeps, operation, PS, "castelblack")
+    mission = await adeps.hunt.create_mission(operation, title="t", input_text="x", actor=ANALYST)
+    await adeps.hunt.set_status(mission.id, "running")
+    await alert_queue._patch(adeps, rec.id, state="triaging", mission_id=str(mission.id))
+    done = await recover_interrupted(adeps)
+    assert [r.mission_id for r in done] == [mission.id]
+    group = (await _groups(adeps, operation))[(PS, "castelblack")].props
+    assert group.state == "failed" and group.error == "interrupted: server restarted"
+    assert (await adeps.hunt.get_mission(mission.id)).status == "failed"
+
+
 # ------------------------------------------------------------------ lease
 
 

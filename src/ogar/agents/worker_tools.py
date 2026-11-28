@@ -189,7 +189,11 @@ class WorkerContext:
         self.intent_id = intent_id
         self.actor = Actor(type="agent", id=f"worker:{short(intent_id)}")
         self.query_ctx = QueryContext(
-            operation=operation, actor=self.actor, mission_id=mission_id, intent_id=intent_id
+            operation=operation,
+            actor=self.actor,
+            mission_id=mission_id,
+            intent_id=intent_id,
+            window=window,
         )
         query = deps.query
         #: primary source of the operation's environment, and the in-scope sources (primary first)

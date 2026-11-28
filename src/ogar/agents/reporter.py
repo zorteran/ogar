@@ -19,8 +19,9 @@ from ogar.backends.base import QueryLanguage, QueryRequest
 from ogar.db.models import AgentStepRow, QueryLedgerRow, as_utc
 from ogar.domain.models import Operation, TimeRange
 from ogar.emulation.context import mission_report_lines
+from ogar.evidence.redact import clean_entities, clean_text
 from ogar.graphs.kinds import finding_match_key, hypothesis_fact_context
-from ogar.hunt.service import Snapshot, short
+from ogar.hunt.service import Snapshot, mission_window, short
 from ogar.knowledge.assessment import assess
 from ogar.llm.client import LLMError
 
@@ -28,10 +29,34 @@ L = {
     "pl": {
         "title": "Raport z misji huntingowej",
         "summary": "Podsumowanie",
-        "prepare": "1. Prepare — przygotowanie",
-        "execute": "2. Execute — wykonanie",
-        "act": "3. Act — wnioski i działania",
-        "knowledge": "4. Knowledge — wiedza na przyszłość",
+        "prepare": "1. Przygotowanie",
+        "execute": "2. Wykonanie",
+        "act": "3. Wnioski i działania",
+        "knowledge": "4. Wiedza na przyszłość",
+        "operation": "Operacja",
+        "mission_id": "ID misji",
+        "window": "Okno czasowe misji",
+        "window_own": "węższe niż okno operacji",
+        "entities": "Obiekty",
+        "source": "źródło",
+        "tokens": "Tokeny",
+        "tok_in": "wejściowe",
+        "tok_cached": "z cache",
+        "tok_out": "wyjściowe",
+        "q_ok": "udane",
+        "q_rejected": "odrzucone",
+        "q_error": "błędy",
+        "col_hits": "trafienia",
+        "col_query": "zapytanie",
+        "stances": {"supports": "potwierdza", "refutes": "obala", "neutral": "neutralne"},
+        "profiles": {"host": "host", "network": "sieć", "pcap": "PCAP", "cti": "CTI"},
+        "intent_status": {
+            "pending": "oczekuje", "running": "w toku", "done": "wykonana", "failed": "nieudana",
+        },
+        "severities": {
+            "info": "INFO", "low": "NISKA", "medium": "ŚREDNIA", "high": "WYSOKA",
+            "critical": "KRYTYCZNA",
+        },
         "input": "Wejście misji",
         "scope": "Zakres operacji",
         "hypotheses": "Hipotezy",
@@ -93,6 +118,30 @@ L = {
         "execute": "2. Execute",
         "act": "3. Act",
         "knowledge": "4. Knowledge",
+        "operation": "Operation",
+        "mission_id": "Mission ID",
+        "window": "Mission time window",
+        "window_own": "narrower than the operation window",
+        "entities": "Entities",
+        "source": "source",
+        "tokens": "Tokens",
+        "tok_in": "prompt",
+        "tok_cached": "cached",
+        "tok_out": "completion",
+        "q_ok": "ok",
+        "q_rejected": "rejected",
+        "q_error": "error",
+        "col_hits": "hits",
+        "col_query": "query",
+        "stances": {"supports": "supports", "refutes": "refutes", "neutral": "neutral"},
+        "profiles": {"host": "host", "network": "network", "pcap": "PCAP", "cti": "CTI"},
+        "intent_status": {
+            "pending": "pending", "running": "running", "done": "done", "failed": "failed",
+        },
+        "severities": {
+            "info": "INFO", "low": "LOW", "medium": "MEDIUM", "high": "HIGH",
+            "critical": "CRITICAL",
+        },
         "input": "Mission input",
         "scope": "Operation scope",
         "hypotheses": "Hypotheses",
@@ -188,16 +237,18 @@ def _facts(snapshot: Snapshot) -> str:
     for hyp in snapshot.of("hypothesis"):
         p = hyp.props
         lines.append(
-            f"Hypothesis [{p['status']}]: {p['statement']} Reason: {p.get('conclusion_reason')}"
+            f"Hypothesis [{p['status']}]: {p['statement']} "
+            f"Reason: {clean_text(p.get('conclusion_reason') or '')}"
         )
     for finding in snapshot.of("finding"):
         p = finding.props
         lines.append(
-            f"Finding [{p['severity']}]: {p['title']} - {p['description'][:400]} "
-            f"Entities: {', '.join(p['entities'])}"
+            f"Finding [{p['severity']}]: {clean_text(p['title'])} - "
+            f"{clean_text(p['description'])[:400]} "
+            f"Entities: {', '.join(clean_entities(p['entities']))}"
         )
-    lines += [f"Gap: {g.props['description'][:300]}" for g in snapshot.of("gap")]
-    lines += [f"Lead: {n.props['text'][:200]}" for n in snapshot.of("lead")]
+    lines += [f"Gap: {clean_text(g.props['description'])[:300]}" for g in snapshot.of("gap")]
+    lines += [f"Lead: {clean_text(n.props['text'])[:200]}" for n in snapshot.of("lead")]
     return "\n".join(lines)
 
 
@@ -215,14 +266,55 @@ def arkime_lines(refs: list[dict[str, Any]], sessions_label: str) -> list[str]:
     ]
 
 
-async def build_report(deps: Deps, operation: Operation, mission_id: uuid.UUID) -> str:
-    t: dict[str, Any] = L[deps.settings.language]
-    snapshot = await deps.hunt.snapshot(mission_id)
-    ledger = await _ledger(deps, mission_id)
-    by_id = {str(r.id): r for r in ledger}
-    observations = {str(o.id): o for o in snapshot.of("observation")}
-    intents = snapshot.of("intent")
+def _brief(text: str, limit: int = 120) -> str:
+    """A hypothesis statement shortened for the places where its full text was already given."""
+    flat = " ".join(text.split())
+    return flat if len(flat) <= limit else flat[:limit].rstrip() + "…"
 
+
+def cached_summary(report_md: str | None) -> str | None:
+    """The executive summary of a stored report (the text between its summary heading and the
+    Prepare heading), whichever language it was written in; ``None`` when there is none."""
+    if not report_md:
+        return None
+    for table in L.values():
+        for prepare in (table["prepare"], *_LEGACY_PREPARE):
+            _head, sep, tail = report_md.partition(f"\n## {table['summary']}\n\n")
+            if not sep:
+                continue
+            body, found, _ = tail.partition(f"\n\n## {prepare}\n")
+            if found and body.strip() and body.strip() != table["no_summary"]:
+                return body.strip()
+    return None
+
+
+#: Prepare headings of earlier report versions (the cached summary is found by them too)
+_LEGACY_PREPARE = ("1. Prepare — przygotowanie",)
+
+
+async def build_report(deps: Deps, operation: Operation, mission_id: uuid.UUID) -> str:
+    """Write the executive summary (LLM), render the whole report and store it."""
+    snapshot = await deps.hunt.snapshot(mission_id)
+    summary = await _executive_summary(deps, operation, mission_id, snapshot)
+    report = await render_report(deps, operation, mission_id, summary)
+    await deps.hunt.save_report(mission_id, report)
+    return report
+
+
+async def current_report(deps: Deps, operation: Operation, mission_id: uuid.UUID) -> str | None:
+    """The report as of now: the stored executive summary (LLM text, cached) around a freshly
+    rendered body, so assessment, analyst reviews and known context are never stale (ADR-023).
+    ``None`` when no report was ever built."""
+    mission = await deps.hunt.get_mission(mission_id)
+    if not mission.report_md:
+        return None
+    return await render_report(deps, operation, mission_id, cached_summary(mission.report_md))
+
+
+async def _executive_summary(
+    deps: Deps, operation: Operation, mission_id: uuid.UUID, snapshot: Snapshot
+) -> str | None:
+    t: dict[str, Any] = L[deps.settings.language]
     summary = t["no_summary"]
     # A thinking model can burn its whole output budget on reasoning and return no text;
     # the second attempt asks for the answer with reasoning switched off.
@@ -246,14 +338,33 @@ async def build_report(deps: Deps, operation: Operation, mission_id: uuid.UUID) 
         if result.final_text.strip():
             summary = result.final_text.strip()
             break
+    return str(summary)
+
+
+async def render_report(
+    deps: Deps, operation: Operation, mission_id: uuid.UUID, summary: str | None
+) -> str:
+    """The deterministic report. Everything but ``summary`` is computed from the graph, the
+    ledger and the analysts' reviews and facts at call time."""
+    t: dict[str, Any] = L[deps.settings.language]
+    summary = summary or t["no_summary"]
+    snapshot = await deps.hunt.snapshot(mission_id)
+    ledger = await _ledger(deps, mission_id)
+    by_id = {str(r.id): r for r in ledger}
+    observations = {str(o.id): o for o in snapshot.of("observation")}
+    intents = snapshot.of("intent")
 
     scope = operation.scope
+    own = mission_window(snapshot.mission)
+    window = own or TimeRange(start=scope.time_from, end=scope.time_to)
     out = [
         f"# {t['title']}: {snapshot.mission.title}",
         "",
         f"**{t['classification']}:** {snapshot.mission.classification}  ",
-        f"**Operacja / Operation:** {operation.name}  ",
-        f"**Mission ID:** `{mission_id}`",
+        f"**{t['operation']}:** {operation.name}  ",
+        f"**{t['mission_id']}:** `{mission_id}`  ",
+        f"**{t['window']}:** {window.start.isoformat()} — {window.end.isoformat()}"
+        + (f" ({t['window_own']})" if own else ""),
         "",
         f"## {t['summary']}",
         "",
@@ -295,9 +406,9 @@ async def build_report(deps: Deps, operation: Operation, mission_id: uuid.UUID) 
         out += [
             f"### {short(hyp.id)} — {t['status'][p['status']]}",
             "",
-            f"{p['statement']}",
+            _brief(p["statement"]),
             "",
-            f"**{t['reason']}:** {p.get('conclusion_reason') or t['none']}",
+            f"**{t['reason']}:** {clean_text(p.get('conclusion_reason') or '') or t['none']}",
             "",
         ]
         # a label next to the verdict, computed by the program: which analyst facts the
@@ -327,16 +438,18 @@ async def build_report(deps: Deps, operation: Operation, mission_id: uuid.UUID) 
         for intent in mine:
             ip = intent.props
             out.append(
-                f"- `{short(intent.id)}` ({ip['profile']}, {ip['status']}) {ip['description']}"
+                f"- `{short(intent.id)}` ({t['profiles'].get(ip['profile'], ip['profile'])}, "
+                f"{t['intent_status'].get(ip['status'], ip['status'])}) {ip['description']}"
             )
             if ip.get("playbooks"):
                 out.append(f"  - {t['playbooks']}: {', '.join(ip['playbooks'])}")
-            if ip.get("outcome"):
-                out.append(f"  - {ip['outcome']}")
+            if outcome := clean_text(ip.get("outcome") or ""):
+                out.append(f"  - {outcome}")
             for obs in (o for o in observations.values() if o.props["intent_id"] == str(intent.id)):
                 op = obs.props
                 out.append(
-                    f"  - _{op['stance']}_ `{short(obs.id)}`: {op['text']} "
+                    f"  - _{t['stances'].get(op['stance'], op['stance'])}_ `{short(obs.id)}`: "
+                    f"{clean_text(op['text'])} "
                     f"(ledger `{short(op['ledger_id'])}`, sha256 `{op['evidence_ref'][:16]}…`)"
                 )
         out.append("")
@@ -351,12 +464,14 @@ async def build_report(deps: Deps, operation: Operation, mission_id: uuid.UUID) 
     for finding in findings:
         p = finding.props
         out += [
-            f"#### [{p['severity'].upper()}] {p['title']}",
+            f"#### [{t['severities'].get(p['severity'], p['severity'].upper())}] "
+            f"{clean_text(p['title'])}",
             "",
-            p["description"],
+            clean_text(p["description"]),
             "",
             f"- {t['technique']}: {', '.join(p['technique_ids']) or t['none']}",
-            f"- Entities: {', '.join(f'`{e}`' for e in p['entities']) or t['none']}",
+            f"- {t['entities']}: "
+            f"{', '.join(f'`{e}`' for e in clean_entities(p['entities'])) or t['none']}",
         ]
         # analyst-supplied facts matching the entities: context only, never a verdict
         for ref in p.get("context_facts", []):
@@ -381,14 +496,14 @@ async def build_report(deps: Deps, operation: Operation, mission_id: uuid.UUID) 
             if cited_obs is None:
                 continue
             row = by_id.get(cited_obs.props["ledger_id"])
-            out.append(f"  - `{short(oid)}` {cited_obs.props['text']}")
+            out.append(f"  - `{short(oid)}` {clean_text(cited_obs.props['text'])}")
             if row is not None:
                 out.append(f"    - sha256 `{row.evidence_ref}`")
                 if row.hit_count is not None:
                     out.append(f"    - {row.hit_count} {t['rows']}")
                 if row.source and row.source != deps.query.primary_of(operation):
-                    out.append(f"    - source `{row.source}`")
-                out.append(f"    - `{' '.join(row.query_text.split())}`")
+                    out.append(f"    - {t['source']} `{row.source}`")
+                out.append(f"    - `{clean_text(' '.join(row.query_text.split()))}`")
                 if row.language == "esql" and row.time_from and row.time_to:
                     link = deps.query.deep_link_for(
                         QueryRequest(
@@ -407,7 +522,9 @@ async def build_report(deps: Deps, operation: Operation, mission_id: uuid.UUID) 
     for kind, label, key in (("gap", "gaps", "description"), ("lead", "leads", "text")):
         out += [f"### {t[label]}", ""]
         nodes = snapshot.of(kind)
-        out += [f"- `{short(n.id)}` {n.props[key]}" for n in nodes] or [f"_{t['none']}_"]
+        out += [f"- `{short(n.id)}` {clean_text(n.props[key])}" for n in nodes] or [
+            f"_{t['none']}_"
+        ]
         out.append("")
     notes = snapshot.of("note")
     if notes:
@@ -420,9 +537,9 @@ async def build_report(deps: Deps, operation: Operation, mission_id: uuid.UUID) 
     prompt_tokens, completion_tokens, cached_tokens = await mission_usage(deps, mission_id)
     cited = {o.props["ledger_id"] for o in observations.values() if o.props["stance"] == "supports"}
     out += [f"## {t['knowledge']}", "", f"### {t['reuse']}", ""]
-    out += [f"- `{' '.join(by_id[i].query_text.split())}`" for i in cited if i in by_id] or [
-        f"_{t['none']}_"
-    ]
+    out += [
+        f"- `{clean_text(' '.join(by_id[i].query_text.split()))}`" for i in cited if i in by_id
+    ] or [f"_{t['none']}_"]
     proposals = [
         f
         for f in await deps.knowledge.list_facts(operation.environment, status="proposed")
@@ -442,23 +559,23 @@ async def build_report(deps: Deps, operation: Operation, mission_id: uuid.UUID) 
         "",
         f"### {t['metrics']}",
         "",
-        f"- {t['queries']}: {len(ledger)} (ok {len(ok)}, rejected {len(rejected)}, "
-        f"error {len(ledger) - len(ok) - len(rejected)})",
-        f"- Tokens: prompt {prompt_tokens} (cached {cached_tokens}), completion {completion_tokens}",
+        f"- {t['queries']}: {len(ledger)} ({t['q_ok']} {len(ok)}, "
+        f"{t['q_rejected']} {len(rejected)}, "
+        f"{t['q_error']} {len(ledger) - len(ok) - len(rejected)})",
+        f"- {t['tokens']}: {t['tok_in']} {prompt_tokens} ({t['tok_cached']} {cached_tokens}), "
+        f"{t['tok_out']} {completion_tokens}",
         f"- {t['intents']}: {len(intents)}",
         "",
         f"### {t['ledger']}",
         "",
-        "| # | status | hits | sha256 | query |",
+        f"| # | status | {t['col_hits']} | sha256 | {t['col_query']} |",
         "|---|---|---|---|---|",
     ]
     for row in ledger:
-        query = " ".join(row.query_text.split()).replace("|", "\\|")[:160]
+        query = clean_text(" ".join(row.query_text.split())).replace("|", "\\|")[:160]
         hits = row.hit_count if row.hit_count is not None else ""
         out.append(
             f"| `{short(row.id)}` | {row.status} | {hits} "
             f"| `{(row.evidence_ref or '')[:12]}` | `{query}` |"
         )
-    report = "\n".join(out) + "\n"
-    await deps.hunt.save_report(mission_id, report)
-    return report
+    return "\n".join(out) + "\n"

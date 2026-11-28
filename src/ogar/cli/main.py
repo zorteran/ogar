@@ -98,7 +98,9 @@ from ogar.graphs.kinds import (
 )
 from ogar.hunt import alert_queue, alerts, recurring
 from ogar.hunt.lease import MissionBusyError
+from ogar.hunt.recovery import recover_interrupted
 from ogar.hunt.service import HuntError, short
+from ogar.hunt.window import resolve_window
 from ogar.knowledge.importer import import_facts_csv
 from ogar.knowledge.inventory import sync_assets_from_env
 from ogar.knowledge.models import AssetKind, FactDraft, Role
@@ -556,12 +558,28 @@ def ledger_list(
 
 
 async def _run_mission(
-    deps: Deps, op: Operation, title: str, input_text: str, input_kind: str, out: Path | None
+    deps: Deps,
+    op: Operation,
+    title: str,
+    input_text: str,
+    input_kind: str,
+    out: Path | None,
+    window: TimeRange | None = None,
 ) -> None:
-    mission = await deps.hunt.create_mission(
-        op, title=title, input_text=input_text, input_kind=input_kind, actor=_actor()
-    )
+    try:
+        mission = await deps.hunt.create_mission(
+            op,
+            title=title,
+            input_text=input_text,
+            input_kind=input_kind,
+            actor=_actor(),
+            window=window,
+        )
+    except HuntError as exc:
+        raise _fail(str(exc)) from exc
     typer.echo(f"mission {mission.id}")
+    if window is not None:
+        typer.echo(f"  window: {window.start.isoformat()} .. {window.end.isoformat()}")
     await roles.run_intake(deps, op, mission.id)
     for hyp in (await deps.hunt.snapshot(mission.id)).of("hypothesis"):
         typer.echo(f"  hypothesis [{hyp.props['status']}] {hyp.props['statement']}")
@@ -587,16 +605,34 @@ def mission_run(
     input_text: Annotated[str, typer.Option("--input", "-m", help="Hypothesis, technique, CTI…")],
     title: Annotated[str | None, typer.Option("--title")] = None,
     out: Annotated[Path | None, typer.Option("--out", help="Write the report here")] = None,
+    last_hours: Annotated[
+        int | None,
+        typer.Option("--last-hours", min=1, help="Only the last N hours (inside the operation)"),
+    ] = None,
+    time_from: Annotated[str | None, typer.Option("--from", help="Window start, ISO 8601")] = None,
+    time_to: Annotated[str | None, typer.Option("--to", help="Window end, ISO 8601")] = None,
     config: ConfigOpt = None,
 ) -> None:
-    """Create a mission and run it to a report: intake -> planner/workers -> PEAK report."""
+    """Create a mission and run it to a report: intake -> planner/workers -> PEAK report.
+
+    The window options narrow the operation's time window for this mission; a window outside
+    the operation's is refused, never clamped."""
     settings = load_settings(config)
 
     async def go() -> None:
         async with runtime(settings) as deps:
             async with deps.sessions() as session:
                 op = await operations.get_operation(session, operation)
-            await _run_mission(deps, op, title or input_text[:80], input_text, "text", out)
+            try:
+                window = resolve_window(
+                    op.scope,
+                    last_hours=last_hours,
+                    window_from=_parse_ts(time_from) if time_from else None,
+                    window_to=_parse_ts(time_to) if time_to else None,
+                )
+            except (HuntError, ValueError) as exc:
+                raise _fail(str(exc)) from exc
+            await _run_mission(deps, op, title or input_text[:80], input_text, "text", out, window)
 
     _run(go)
 
@@ -1840,6 +1876,26 @@ def mission_resume(
     _run(go)
 
 
+@mission_app.command("recover")
+def mission_recover(operation: OperationOpt, config: ConfigOpt = None) -> None:
+    """Mark missions nobody drives any more (server restarted, process killed) as failed.
+
+    Decided by the mission lease: a mission another process is running is left alone."""
+    settings = load_settings(config)
+
+    async def go() -> None:
+        async with runtime(settings) as deps:
+            async with deps.sessions() as session:
+                op = await operations.get_operation(session, operation)
+            done = await recover_interrupted(deps, op.id)
+            for item in done:
+                typer.echo(f"{item.mission_id}  failed ({item.intents_failed} running intent(s))")
+            if not done:
+                typer.echo("no interrupted missions")
+
+    _run(go)
+
+
 @mission_app.command("chat")
 def mission_chat(
     operation: OperationOpt, mission: MissionOpt, message: str, config: ConfigOpt = None
@@ -1855,7 +1911,11 @@ def mission_chat(
                 deps, op, uuid.UUID(mission), message, analyst=_actor()
             )
             for action in actions:
-                typer.echo(f"  * {action}")
+                typer.echo(
+                    f"  * {action}"
+                    if isinstance(action, str)
+                    else f"  * follow-up: {action['title']}\n      {action['input_text']}"
+                )
             typer.echo(reply)
 
     _run(go)

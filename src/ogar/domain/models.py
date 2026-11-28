@@ -158,6 +158,11 @@ class TimeRange(BaseModel):
     def width(self) -> timedelta:
         return self.end - self.start
 
+    def intersect(self, other: TimeRange) -> TimeRange | None:
+        """The common part of two ranges; ``None`` when they do not overlap."""
+        start, end = max(self.start, other.start), min(self.end, other.end)
+        return TimeRange(start=start, end=end) if start < end else None
+
 
 class Operation(BaseModel):
     id: uuid.UUID
@@ -176,3 +181,14 @@ class QueryContext(BaseModel):
     actor: Actor
     mission_id: uuid.UUID | None = None
     intent_id: uuid.UUID | None = None
+    #: the mission's own time window (narrower than the operation's); the guard intersects
+    #: every query's range with it, so no tool or model can look outside it
+    window: TimeRange | None = None
+
+    def effective_window(self, requested: TimeRange | None = None) -> TimeRange | None:
+        """Range a query actually covers: the requested one (default: the operation's window)
+        cut to the mission window. ``None`` means the request lies wholly outside the mission
+        window (the guard rejects it)."""
+        scope = self.operation.scope
+        base = requested or TimeRange(start=scope.time_from, end=scope.time_to)
+        return base if self.window is None else base.intersect(self.window)

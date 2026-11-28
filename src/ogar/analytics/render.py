@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from ogar.evidence.redact import redact_secrets
 from ogar.evidence.summary import ResultSummary
 from ogar.services.query import QueryOutcome
 
@@ -16,7 +17,10 @@ def short_id(value: Any) -> str:
 
 
 def _cell(value: Any) -> str:
-    text = str(value)
+    """One value as the model sees it. Every cell of every result passes through here, so
+    this is the single point where secrets in command lines are masked (the evidence store
+    keeps the raw result)."""
+    text = redact_secrets(str(value))
     return text if len(text) <= MAX_CELL else text[:MAX_CELL] + "…"
 
 

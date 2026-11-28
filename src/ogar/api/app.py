@@ -41,7 +41,7 @@ from ogar.actuator.service import ActionError
 from ogar.agents import mainagent, roles
 from ogar.agents.deps import Deps
 from ogar.agents.engine import run_mission
-from ogar.agents.reporter import build_report, mission_usage
+from ogar.agents.reporter import build_report, current_report, mission_usage
 from ogar.api import jobs
 from ogar.api import metrics as metrics_module
 from ogar.backends.base import BackendError, QueryLanguage, QueryRequest
@@ -68,7 +68,8 @@ from ogar.detection.publish import PublishError, request_publication
 from ogar.detection.view import candidate_detail
 from ogar.domain.models import Actor, Operation, Scope, TimeRange
 from ogar.emulation import atomics as emulation_atomics
-from ogar.emulation.context import findings_emulation_context, mission_window
+from ogar.emulation.context import findings_emulation_context
+from ogar.emulation.context import mission_window as emulation_window
 from ogar.emulation.service import EmulationError, request_emulation
 from ogar.emulation.service import verify as verify_emulation
 from ogar.export.docx import markdown_to_docx
@@ -76,7 +77,9 @@ from ogar.graphs import store
 from ogar.graphs.kinds import GLOBAL_SCOPE, Graph, finding_match_key
 from ogar.hunt import alert_queue, recurring
 from ogar.hunt.lease import MissionBusyError
-from ogar.hunt.service import HuntError, short
+from ogar.hunt.recovery import recover_interrupted
+from ogar.hunt.service import HuntError, mission_window, short
+from ogar.hunt.window import resolve_window
 from ogar.knowledge.assessment import assess
 from ogar.knowledge.models import MAX_EXPLAINS, AssetKind, AssetView, FactDraft, FactView
 from ogar.knowledge.reviews import ReviewError, ReviewResult, ReviewView
@@ -119,6 +122,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.tasks = set()
         app.state.jobs = jobs.JobRegistry()
         _install_task_dump()
+        # a mission the previous process was driving has nobody now: say so, not "running"
+        try:
+            await recover_interrupted(deps)
+        except Exception:
+            log.exception("recovery of interrupted missions failed")
         yield
         for task in app.state.tasks:
             task.cancel()
@@ -293,7 +301,7 @@ async def _attach_emulation_context(
     for node in findings:
         mission = missions.get(mission_of(node) or uuid.UUID(int=0))
         if mission is not None:
-            items.append((node["id"], node["props"], mission_window(op, mission)))
+            items.append((node["id"], node["props"], emulation_window(op, mission)))
     found = await findings_emulation_context(deps, op.environment, items)
     for node in findings:
         node["emulation_context"] = [c.model_dump() for c in found.get(node["id"], [])]
@@ -724,6 +732,13 @@ class NewMission(BaseModel):
     title: str | None = Field(default=None, max_length=300)
     input_kind: str = "text"
     start: bool = True
+    #: optional narrower time window for this mission (inside the operation's window; a request
+    #: outside it is refused with 422, never clamped). ``last_hours`` excludes the range.
+    window_from: datetime | None = None
+    window_to: datetime | None = None
+    last_hours: int | None = Field(default=None, ge=1, le=24 * 365)
+    #: the mission this one follows up (a closed mission's suggested follow-up)
+    parent_mission_id: uuid.UUID | None = None
 
 
 @app.get("/api/operations/{operation_id}/missions")
@@ -763,18 +778,51 @@ async def create_mission(
     actor = await _authorize(request, "analyst")
     deps = _deps(request)
     op = await _operation(deps, operation_id)
-    mission = await deps.hunt.create_mission(
-        op,
-        title=body.title or body.input_text[:80],
-        input_text=body.input_text,
-        input_kind=body.input_kind,
-        actor=actor,
-    )
+    try:
+        window = resolve_window(
+            op.scope,
+            last_hours=body.last_hours,
+            window_from=body.window_from,
+            window_to=body.window_to,
+        )
+    except HuntError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if body.parent_mission_id is not None:
+        parent = await _mission(deps, body.parent_mission_id)
+        if parent.operation_id != op.id:
+            raise HTTPException(
+                status_code=422, detail="parent_mission_id belongs to another operation"
+            )
+    try:
+        mission = await deps.hunt.create_mission(
+            op,
+            title=body.title or body.input_text[:80],
+            input_text=body.input_text,
+            input_kind=body.input_kind,
+            actor=actor,
+            window=window,
+            parent_mission_id=body.parent_mission_id,
+        )
+    except HuntError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     if body.start:
         task = asyncio.create_task(_drive(deps, op, mission.id))
         request.app.state.tasks.add(task)
         task.add_done_callback(request.app.state.tasks.discard)
-    return {"id": str(mission.id), "status": mission.status}
+    return {
+        "id": str(mission.id),
+        "status": mission.status,
+        "window_from": mission.window_from,
+        "window_to": mission.window_to,
+        "parent_mission_id": mission.parent_mission_id,
+    }
+
+
+def _effective_window(op: Operation, mission: MissionRow) -> dict[str, Any]:
+    """The window every query of the mission is cut to: its own, else the operation's."""
+    own = mission_window(mission)
+    window = own or TimeRange(start=op.scope.time_from, end=op.scope.time_to)
+    return {"from": window.start, "to": window.end, "narrowed": own is not None}
 
 
 @app.get("/api/missions/{mission_id}")
@@ -796,7 +844,8 @@ async def mission_state(request: Request, mission_id: uuid.UUID) -> dict[str, An
     await _attach_assessments(deps, mission_op, nodes)
     await _attach_emulation_context(deps, mission_op, nodes, mission_id)
     return {
-        "mission": {k: v for k, v in _row(snapshot.mission).items() if k != "report_md"},
+        "mission": {k: v for k, v in _row(snapshot.mission).items() if k != "report_md"}
+        | {"effective_window": _effective_window(mission_op, snapshot.mission)},
         "nodes": nodes,
         "edges": [{"src": str(s), "dst": str(d), "kind": k} for s, d, k in snapshot.edges],
         "anchors": [
@@ -859,10 +908,12 @@ async def mission_report(request: Request, mission_id: uuid.UUID, rebuild: bool 
     await _authorize(request)
     deps = _deps(request)
     mission = await _mission(deps, mission_id)
+    op = await _operation(deps, mission.operation_id)
     if rebuild or not mission.report_md:
-        op = await _operation(deps, mission.operation_id)
         return await build_report(deps, op, mission_id)
-    return mission.report_md
+    # ADR-023: assessment, reviews and known context are read-time values; only the
+    # executive summary (LLM text) comes from the stored report
+    return await current_report(deps, op, mission_id) or mission.report_md
 
 
 async def event_stream(
@@ -986,7 +1037,8 @@ async def mission_chat(request: Request, mission_id: uuid.UUID, body: ChatBody) 
     mission = await _mission(deps, mission_id)
     op = await _operation(deps, mission.operation_id)
     reply, actions = await mainagent.chat(deps, op, mission_id, body.message, analyst=actor)
-    return {"reply": reply, "actions": actions}
+    # actions: strings, plus {"kind": "follow_up", "title", "input_text"} on a finished mission
+    return {"reply": reply, "actions": actions, "mission_status": mission.status}
 
 
 @app.get("/api/operations/{operation_id}/actions")
@@ -1072,9 +1124,11 @@ async def mission_report_docx(request: Request, mission_id: uuid.UUID) -> Respon
     await _authorize(request)
     deps = _deps(request)
     mission = await _mission(deps, mission_id)
-    if not mission.report_md:
+    op = await _operation(deps, mission.operation_id)
+    report = await current_report(deps, op, mission_id)
+    if not report:
         raise HTTPException(status_code=404, detail="report not generated yet")
-    data = markdown_to_docx(mission.report_md, classification=mission.classification)
+    data = markdown_to_docx(report, classification=mission.classification)
     return Response(
         content=data,
         media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",

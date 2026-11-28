@@ -9,6 +9,7 @@ from __future__ import annotations
 from ogar.analytics.query_builder import BuildError, Filter, esql_condition
 from ogar.backends.base import FieldInfo, QueryLanguage
 from ogar.domain.models import SYSTEM, Operation, QueryContext
+from ogar.evidence.redact import redact_secrets
 from ogar.services.query import QueryService
 
 SIGNATURE_FIELDS = ("rule.name", "suricata.eve.alert.signature", "kibana.alert.rule.name")
@@ -206,7 +207,7 @@ async def alert_mission_input(
         ]
     else:
         techniques = _top(docs, "kibana.alert.rule.threat.technique.id")
-        command = str(example.get("process.command_line") or "")[:300]
+        command = redact_secrets(str(example.get("process.command_line") or ""))[:300]
         lines += [
             f"Hosts: {_top(docs, 'host.name')}. Accounts: {_top(docs, 'user.name')}.",
             f"Processes: {_top(docs, 'process.name')}; "
