@@ -110,7 +110,7 @@ function missionPane(ctx, mission) {
     : ui.panel(null, ui.empty(t("report.not_ready"), t("report.not_ready_detail"), { icon: "clock", action: ui.linkButton(t("reports.open_mission"), ctx.hrefMission(mission.id), { glyph: "missions" }) }));
 
   return [
-    paneHead(mission.title, mission.classification, buttons, [ui.badge("mission", mission.status), h("span", { class: "faint" }, ui.time(stamp(mission), "dt"))]),
+    paneHead(mission.title, mission.classification, buttons, [ui.missionBadge(mission), h("span", { class: "faint" }, ui.time(stamp(mission), "dt"))]),
     body,
   ];
 }
@@ -154,7 +154,7 @@ function listPane(ctx, missions, selection) {
         ? h("ul", { class: "list", "aria-label": t("reports.group_missions") }, shown.map((m) => listItem(ctx, {
           key: `m-${m.id}`, selected: selection.mission && selection.mission.id === m.id, onOpen: () => ctx.setQuery({ m: m.id, kind: null }),
           head: h("div", { class: "clamp", style: { "--lines": "2" }, title: m.title }, m.title),
-          sub: h("div", { class: "row wrapping faint" }, ui.badge("mission", m.status), ui.time(stamp(m))),
+          sub: h("div", { class: "row wrapping faint" }, ui.missionBadge(m), ui.time(stamp(m))),
         })))
         : h("div", { class: "muted rep-empty" }, closed.length ? t("state.no_match") : t("reports.no_closed")),
       open ? h("div", { class: "faint rep-empty" }, tn("reports.open_missions", open)) : null),

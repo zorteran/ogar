@@ -4,7 +4,7 @@
 import { ApiError } from "./api.js";
 import { emit } from "./bus.js";
 import { $, clear, h, icon } from "./dom.js";
-import { fmt, t, tk } from "./i18n.js";
+import { fmt, has, t, tk } from "./i18n.js";
 
 // ---------------------------------------------------------------- classification
 
@@ -85,6 +85,7 @@ const TONES = {
     running: ["accent", "play"],
     closed: ["grey", "check"],
     failed: ["red", "cross"],
+    interrupted: ["amber", "clock"],
   },
   lead: {
     open: ["blue", "lead"],
@@ -142,6 +143,17 @@ const GAP_ICONS = {
 export function badge(kind, value, label) {
   const [tone, glyph] = (TONES[kind] && TONES[kind][String(value)]) || ["grey", null];
   return h("span", { class: `badge tone-${tone}`, dataset: { kind, value: String(value) } }, glyph ? icon(glyph) : null, label ?? tk(kind, value));
+}
+
+/** Status of a mission as shown: a failed mission whose summary starts with "Interrupted" was cut
+ *  off by a restart of the process driving it, which is not the same as the agents failing. */
+export const missionState = (mission) => (mission.status === "failed" && String(mission.summary || "").startsWith("Interrupted") ? "interrupted" : mission.status);
+
+export function missionBadge(mission) {
+  const state = missionState(mission);
+  const node = badge("mission", state);
+  if (state === "interrupted") node.title = t("mission.interrupted_title");
+  return node;
 }
 
 /** Plain badge with an explicit tone. */
@@ -248,6 +260,18 @@ export function field(label, control, help) {
   return h("div", { class: "field" }, h("label", { for: id }, label), control, help ? h("span", { class: "help" }, help) : null);
 }
 
+let controlSeq = 0;
+
+/** Checkbox (or radio: ``type: "radio"``) whose label is tied to it by id, so it has an
+ *  accessible name. ``label`` is text or nodes; with nodes pass ``ariaLabel`` as the name. */
+export function check(label, attrs = {}) {
+  const { ariaLabel, class: extra, style, type = "checkbox", ...rest } = attrs;
+  controlSeq += 1;
+  const id = rest.id || `ctl-${controlSeq}`;
+  const input = h("input", { ...rest, id, type, "aria-label": ariaLabel || (typeof label === "string" ? label : null) });
+  return h("label", { class: ["check", extra], style, for: id }, input, typeof label === "string" ? h("span", {}, label) : label);
+}
+
 export function segmented(options, value, onChange, label) {
   return h("div", { class: "seg", role: "group", "aria-label": label },
     options.map((option) => h("button", { type: "button", "aria-pressed": String(option.value === value), onclick: () => onChange(option.value) }, option.icon ? icon(option.icon) : null, option.label, option.count !== undefined ? count(option.count) : null)));
@@ -349,12 +373,19 @@ export function empty(title, text, attrs = {}) {
     attrs.command ? h("code", { class: "chip mono" }, attrs.command) : null, attrs.action || null);
 }
 
+/** Readable text of a failure: the translation of its API ``code`` when the UI has one, else the
+ *  server's own ``detail``. Never the raw request path. */
+export function errorText(error) {
+  if (error instanceof ApiError && error.status === 0) return t("state.offline_detail");
+  if (error && error.code && has(`err.${error.code}`)) return t(`err.${error.code}`);
+  return (error && (error.detail || error.message)) || String(error);
+}
+
 export function errorBox(error, retry) {
   const offline = error instanceof ApiError && error.status === 0;
   const title = offline ? t("state.offline") : error instanceof ApiError ? t("state.error_status", { status: error.status }) : t("state.error");
-  const detail = offline ? t("state.offline_detail") : error.detail || error.message || String(error);
   return h("div", { class: "errorbox", role: "alert" }, icon("warning"),
-    h("div", { class: "grow" }, h("strong", {}, title), h("div", { class: "muted wrap" }, detail), error.path ? h("div", { class: "faint mono" }, error.path) : null),
+    h("div", { class: "grow" }, h("strong", {}, title), h("div", { class: "muted wrap" }, errorText(error))),
     retry ? button(t("action.retry"), { glyph: "refresh", onclick: retry }) : null);
 }
 
@@ -466,11 +497,13 @@ export function drawer({ title, kicker, classification: level, onClose, body, ac
 }
 
 let restoreFocus = null;
+let topDialog = null; // {close, keep} of the dialog on screen
 
 export function closeDialog() {
   const host = $("overlays");
   if (!host.firstChild) return false;
   clear(host);
+  topDialog = null;
   if (restoreFocus && document.contains(restoreFocus)) restoreFocus.focus();
   restoreFocus = null;
   return true;
@@ -478,15 +511,27 @@ export function closeDialog() {
 
 export const dialogOpen = () => Boolean($("overlays").firstChild);
 
-/** Modal dialog with a focus trap; Esc and the backdrop close it. */
-export function dialog({ title, body, actions, wide, onClose, node }) {
+/** Close the dialog on screen the way its own close button does (its ``onClose`` runs, so a
+ *  pending confirm resolves). Used by Escape from anywhere and by route changes; a dialog opened
+ *  with ``keep`` (the sign-in) survives a route change. */
+export function dismissDialog({ route = false } = {}) {
+  if (!topDialog || (route && topDialog.keep)) return false;
+  topDialog.close();
+  return true;
+}
+
+/** Modal dialog with a focus trap. Esc closes it from anywhere; a click on the backdrop closes
+ *  it only while the user has entered nothing (a stray click must not discard a filled form). */
+export function dialog({ title, body, actions, wide, onClose, node, keep = false }) {
   restoreFocus = document.activeElement;
+  let touched = false;
   const close = () => { closeDialog(); if (onClose) onClose(); };
   const box = node || h("div", { class: ["dialog", wide ? "wide" : ""], role: "dialog", "aria-modal": "true", "aria-labelledby": "dialog-title" },
     h("div", { class: "dialog-head" }, h("h2", { id: "dialog-title", class: "grow" }, title), iconButton("close", t("action.close"), { onclick: close })),
     h("div", { class: "dialog-body" }, body),
     actions ? h("div", { class: "dialog-foot" }, actions) : null);
-  const backdrop = h("div", { class: "backdrop", onmousedown: (event) => { if (event.target === backdrop) close(); },
+  if (!node) for (const type of ["input", "change"]) box.addEventListener(type, () => { touched = true; });
+  const backdrop = h("div", { class: "backdrop", onmousedown: (event) => { if (event.target === backdrop && !touched) close(); },
     onkeydown: (event) => {
       if (event.key === "Escape") { event.stopPropagation(); close(); return; }
       if (event.key !== "Tab") return;
@@ -497,7 +542,8 @@ export function dialog({ title, body, actions, wide, onClose, node }) {
       else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
     } }, box);
   clear($("overlays"), backdrop);
-  const target = box.querySelector("[autofocus]") || box.querySelector("input,textarea,select,button.btn:not(.ghost)") || box;
+  topDialog = { close, keep };
+  const target =box.querySelector("[autofocus]") || box.querySelector("input,textarea,select,button.btn:not(.ghost)") || box;
   target.focus();
   return { close, box };
 }

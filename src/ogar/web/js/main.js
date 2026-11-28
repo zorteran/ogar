@@ -4,7 +4,7 @@
 import * as api from "./api.js";
 import { on } from "./bus.js";
 import { $, clear, h, icon } from "./dom.js";
-import { lang, setLang, t, tk } from "./i18n.js";
+import { fmt, lang, setLang, setTimeZone, t, timeZone, tk } from "./i18n.js";
 import * as jobs from "./jobs.js";
 import * as router from "./router.js";
 import * as ui from "./ui.js";
@@ -101,6 +101,16 @@ function toggleTheme() {
   const next = document.documentElement.dataset.theme === "light" ? "dark" : "light";
   applyTheme(next);
   setPref("theme", next);
+  render();
+}
+
+/** UTC <-> the browser's local zone. A datetime typed in an open dialog would change meaning, so
+ *  open dialogs are closed first. */
+function toggleTz() {
+  ui.dismissDialog();
+  const next = timeZone() === "utc" ? "local" : "utc";
+  setTimeZone(next);
+  setPref("tz", next);
   render();
 }
 
@@ -296,6 +306,7 @@ function paintTopbar(route) {
     h("a", { class: "btn", href: router.href(["sources"]), title: `${t("nav.sources")} (g s)`, "aria-current": route.screen === "sources" ? "page" : null }, icon("database"), h("span", { class: "topbar-optional" }, t("nav.sources"))),
     h("button", { class: "btn", type: "button", onclick: openPalette, title: t("palette.title") }, icon("search"), h("span", { class: "topbar-optional" }, t("palette.open")), h("kbd", {}, "Ctrl K")),
     ui.iconButton("lang", t("prefs.lang", { lang: lang() === "pl" ? "English" : "polski" }), { onclick: toggleLang }),
+    h("button", { class: "btn mono", type: "button", onclick: toggleTz, "aria-pressed": String(timeZone() === "local"), title: t(timeZone() === "utc" ? "prefs.tz_to_local" : "prefs.tz_to_utc"), "aria-label": t("prefs.tz", { zone: fmt.zone() }) }, h("span", { class: "topbar-optional" }, icon("clock")), fmt.zone()),
     ui.iconButton(document.documentElement.dataset.theme === "light" ? "moon" : "sun", t("prefs.theme"), { onclick: toggleTheme }),
     ui.iconButton("help", t("help.title"), { onclick: openHelp }),
     h("span", { class: "chip topbar-optional", title: t("session.title", { actor: app.session.actor, role: tk("role", role), auth: app.session.auth }) }, icon("user"), app.session.actor.replace(/^human:/, ""), " · ", tk("role", role)),
@@ -358,7 +369,7 @@ async function paletteItems() {
     try {
       const missions = await api.get(`/api/operations/${route.op.id}/missions`);
       for (const m of missions.slice(0, 200)) {
-        items.push({ group: t("palette.mission"), label: m.title, hint: tk("mission", m.status), run: () => router.go(["o", route.op.name, "m", m.id]) });
+        items.push({ group: t("palette.mission"), label: m.title, hint: tk("mission", ui.missionState(m)), run: () => router.go(["o", route.op.name, "m", m.id]) });
       }
     } catch {
       /* the palette still works without missions */
@@ -501,7 +512,7 @@ function openSignIn() {
     paintTabs();
     const form = h("form", { class: "col", novalidate: true, onsubmit: (event) => { event.preventDefault(); attempt(); } }, tabs, message, accountPane, tokenPane,
       h("div", { class: "row" }, ui.button(t("action.cancel"), { onclick: () => finish(null) }), submit));
-    ui.dialog({ title: t("signin.title"), body: form, onClose: () => finish(null) });
+    ui.dialog({ title: t("signin.title"), body: form, keep: true, onClose: () => finish(null) });
   });
 }
 
@@ -549,7 +560,8 @@ function onKey(event) {
     return;
   }
   if (event.key === "Escape") {
-    if (ui.dialogOpen()) return; // the dialog handles its own Esc
+    // Esc closes the dialog from wherever focus is (the dialog also handles it when focus is inside)
+    if (ui.dialogOpen()) { event.preventDefault(); ui.dismissDialog(); return; }
     if (typing) { target.blur(); return; }
     const close = document.querySelector("#drawer [data-drawer-close]");
     if (close) { event.preventDefault(); close.click(); }
@@ -631,6 +643,7 @@ async function boot() {
   const override = new URLSearchParams(location.search);
   const theme = override.get("theme");
   applyTheme(theme === "light" || theme === "dark" ? theme : pref("theme", window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark"));
+  setTimeZone(pref("tz", "utc"));
   app.railMin = pref("rail", "full") === "min";
   applyRail();
   window.matchMedia("(max-width: 1100px)").addEventListener("change", applyRail);
@@ -652,7 +665,8 @@ async function boot() {
     on("net", ({ offline }) => { if (!offline) location.reload(); });
     return;
   }
-  window.addEventListener("hashchange", render);
+  // a route change closes any open dialog (a stale one must not float over another screen)
+  window.addEventListener("hashchange", () => { ui.dismissDialog({ route: true }); render(); });
   document.addEventListener("keydown", onKey);
   api.watchConnection();
   render();

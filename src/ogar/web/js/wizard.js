@@ -13,7 +13,7 @@ const STEPS = ["basics", "data", "time", "actions", "summary"];
 const pad = (n) => String(n).padStart(2, "0");
 
 /** The message of an API failure (a readable string even for validation errors). */
-const problem = (error) => error.detail || error.message || String(error);
+const problem = (error) => ui.errorText(error);
 
 function failure(error) {
   return ui.errorBox(error);

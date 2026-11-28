@@ -31,6 +31,11 @@ export function t(key, vars) {
   return fill(text, vars);
 }
 
+/** Is there a translation for this key? (to fall back to the server's own text when not) */
+export function has(key) {
+  return (state.dict[key] ?? state.fallback[key]) !== undefined;
+}
+
 /** Translate an enumerated value: tk("verdict", "supported") -> key "verdict.supported".
  *  An unknown value is shown as is (data may be newer than the UI). */
 export function tk(prefix, value) {
@@ -54,6 +59,31 @@ function date(value) {
 
 const pad = (n) => String(n).padStart(2, "0");
 
+// Display zone of every timestamp: UTC by default (logs and the SIEM are UTC), or the browser's
+// local zone with its offset shown. One switch (the top bar); all formatting goes through here.
+const zone = { mode: "utc" };
+
+export function setTimeZone(mode) {
+  zone.mode = mode === "local" ? "local" : "utc";
+}
+
+export const timeZone = () => zone.mode;
+
+/** Calendar fields of a date in the display zone. */
+function fields(d) {
+  return zone.mode === "local"
+    ? { y: d.getFullYear(), mo: d.getMonth() + 1, d: d.getDate(), h: d.getHours(), mi: d.getMinutes(), s: d.getSeconds() }
+    : { y: d.getUTCFullYear(), mo: d.getUTCMonth() + 1, d: d.getUTCDate(), h: d.getUTCHours(), mi: d.getUTCMinutes(), s: d.getUTCSeconds() };
+}
+
+/** "UTC", or the local offset at that moment: "+01:00". */
+function zoneTag(d) {
+  if (zone.mode !== "local") return "UTC";
+  const minutes = -d.getTimezoneOffset();
+  const sign = minutes < 0 ? "-" : "+";
+  return `${sign}${pad(Math.floor(Math.abs(minutes) / 60))}:${pad(Math.abs(minutes) % 60)}`;
+}
+
 export const fmt = {
   num(n) {
     return n === null || n === undefined ? "–" : new Intl.NumberFormat(LOCALE[state.lang]).format(n);
@@ -66,28 +96,53 @@ export const fmt = {
     if (ratio === null || ratio === undefined) return "–";
     return new Intl.NumberFormat(LOCALE[state.lang], { style: "percent", maximumFractionDigits: digits }).format(ratio);
   },
-  /** 2026-11-26 19:16:05 in local time: sortable, unambiguous, same width in every row. */
+  /** 2026-11-26 19:16:05 UTC: sortable, unambiguous, same width in every row. */
   dt(value) {
     const d = date(value);
     if (!d) return "–";
-    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+    const f = fields(d);
+    return `${f.y}-${pad(f.mo)}-${pad(f.d)} ${pad(f.h)}:${pad(f.mi)}:${pad(f.s)} ${zoneTag(d)}`;
   },
   day(value) {
     const d = date(value);
-    return d ? `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}` : "–";
+    if (!d) return "–";
+    const f = fields(d);
+    return `${f.y}-${pad(f.mo)}-${pad(f.d)}`;
   },
   time(value) {
     const d = date(value);
-    return d ? `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}` : "–";
+    if (!d) return "–";
+    const f = fields(d);
+    return `${pad(f.h)}:${pad(f.mi)}:${pad(f.s)} ${zoneTag(d)}`;
   },
-  /** Short date and minute, for dense tables: 11-26 19:16. */
+  /** Short date and minute, for dense tables: 11-26 19:16 UTC. */
   short(value) {
     const d = date(value);
-    return d ? `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}` : "–";
+    if (!d) return "–";
+    const f = fields(d);
+    return `${pad(f.mo)}-${pad(f.d)} ${pad(f.h)}:${pad(f.mi)} ${zoneTag(d)}`;
   },
   iso(value) {
     const d = date(value);
     return d ? d.toISOString() : "";
+  },
+  /** Name of the display zone for labels next to datetime inputs: "UTC" or "+01:00". */
+  zone() {
+    return zoneTag(new Date());
+  },
+  /** Value of a datetime-local input for a moment, written in the display zone. */
+  toInput(value) {
+    const d = date(value);
+    if (!d) return "";
+    const f = fields(d);
+    return `${f.y}-${pad(f.mo)}-${pad(f.d)}T${pad(f.h)}:${pad(f.mi)}`;
+  },
+  /** The moment a datetime-local input value means, read in the display zone (null if empty). */
+  fromInput(text) {
+    const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/.exec(String(text || ""));
+    if (!m) return null;
+    const [y, mo, d, h, mi] = m.slice(1).map(Number);
+    return zone.mode === "local" ? new Date(y, mo - 1, d, h, mi) : new Date(Date.UTC(y, mo - 1, d, h, mi));
   },
   rel(value) {
     const d = date(value);

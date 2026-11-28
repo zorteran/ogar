@@ -24,15 +24,55 @@ export function newMission(ctx) {
   const text = h("textarea", { class: "textarea", rows: "6", required: true, minlength: "5", maxlength: "20000", autofocus: true, placeholder: t("missions.new_placeholder"), style: { width: "100%" } });
   const title = h("input", { class: "input", maxlength: "300", style: { width: "100%" } });
   const error = h("div", {});
+
+  // time window: the whole operation window (default), the last N hours, or a range inside it
+  const scope = ctx.op.scope || {};
+  let mode = "whole";
+  const hoursInput = h("input", { class: "input mono", type: "number", min: "1", max: "8760", step: "1", value: "24", style: { width: "88px" }, "aria-label": t("missions.window_hours"), disabled: true });
+  const from = h("input", { class: "input", type: "datetime-local", "aria-label": `${t("wiz.from")} (${fmt.zone()})`, disabled: true });
+  const to = h("input", { class: "input", type: "datetime-local", "aria-label": `${t("wiz.to")} (${fmt.zone()})`, disabled: true });
+  const sync = () => { hoursInput.disabled = mode !== "hours"; from.disabled = mode !== "range"; to.disabled = mode !== "range"; };
+  const radioName = `mission-window-${Math.random().toString(36).slice(2, 8)}`;
+  const radio = (value, label, content) => ui.check(content, { type: "radio", name: radioName, ariaLabel: label, checked: mode === value, onchange: () => { mode = value; sync(); } });
+  const windowBox = h("div", { class: "col", style: { gap: "6px" }, role: "radiogroup", "aria-label": t("missions.window") },
+    radio("whole", t("missions.window_whole"), h("span", {}, t("missions.window_whole"), scope.time_from ? h("span", { class: "faint mono" }, ` (${fmt.window(scope.time_from, scope.time_to)})`) : null)),
+    radio("hours", t("missions.window_last"), h("span", { class: "row wrapping", style: { gap: "6px" } }, t("missions.window_last"), hoursInput, t("missions.window_hours_unit"))),
+    radio("range", t("missions.window_range"), t("missions.window_range")),
+    h("div", { class: "row wrapping", style: { "margin-left": "20px" } }, from, h("span", { "aria-hidden": "true" }, "→"), to, h("span", { class: "chip mono", title: t("wiz.zone_help") }, icon("clock"), fmt.zone())));
+
+  const windowBody = () => {
+    if (mode === "hours") {
+      const n = Number(hoursInput.value);
+      if (!Number.isInteger(n) || n < 1 || n > 8760) throw new Error(t("missions.err_hours"));
+      return { last_hours: n };
+    }
+    if (mode === "range") {
+      const start = fmt.fromInput(from.value);
+      const end = fmt.fromInput(to.value);
+      if (!start || !end) throw new Error(t("wiz.err_window_whole"));
+      if (!(end > start)) throw new Error(t("wiz.err_window_order"));
+      return { window_from: start.toISOString(), window_to: end.toISOString() };
+    }
+    return {};
+  };
+
   const submit = async () => {
     if (text.value.trim().length < 5) { text.focus(); return; }
+    error.replaceChildren();
+    let narrowed;
     try {
-      const created = await api.post(`/api/operations/${ctx.op.id}/missions`, { input_text: text.value.trim(), title: title.value.trim() || null });
+      narrowed = windowBody();
+    } catch (err) {
+      error.replaceChildren(ui.note(err.message, "amber", "warning"));
+      return;
+    }
+    try {
+      const created = await api.post(`/api/operations/${ctx.op.id}/missions`, { input_text: text.value.trim(), title: title.value.trim() || null, ...narrowed });
       ui.closeDialog();
       api.invalidate(`/api/operations/${ctx.op.id}`);
       ctx.go(["o", ctx.op.name, "m", created.id]);
     } catch (err) {
-      error.replaceChildren(ui.errorBox(err));
+      error.replaceChildren(ui.errorBox(err)); // a window outside the operation's is a 422: its detail says so
     }
   };
   ui.dialog({
@@ -40,7 +80,9 @@ export function newMission(ctx) {
     body: [
       ui.note(t("missions.new_note", { op: ctx.op.name }), "", "info"),
       ui.field(t("missions.new_input"), text, t("missions.new_help")),
-      ui.field(t("missions.new_title"), title), error,
+      ui.field(t("missions.new_title"), title),
+      h("div", { class: "field" }, h("span", { class: "label" }, t("missions.window")), windowBox, h("span", { class: "help" }, t("missions.window_help"))),
+      error,
     ],
     actions: [ui.button(t("action.cancel"), { onclick: ui.closeDialog }), ui.button(t("missions.start"), { kind: "primary", glyph: "play", onclick: submit })],
   });
@@ -70,17 +112,17 @@ export function view(ctx) {
           : ui.note(t("findings.unavailable"), "amber", "warning"))];
       }
       const byStatus = {};
-      for (const m of missions) byStatus[m.status] = (byStatus[m.status] || 0) + 1;
-      const rows = missions.filter((m) => (!status || m.status === status) && (!needle || `${m.title} ${m.input_kind} ${m.created_by}`.toLowerCase().includes(needle)));
+      for (const m of missions) byStatus[ui.missionState(m)] = (byStatus[ui.missionState(m)] || 0) + 1;
+      const rows = missions.filter((m) => (!status || ui.missionState(m) === status) &&(!needle || `${m.title} ${m.input_kind} ${m.created_by}`.toLowerCase().includes(needle)));
       const per = (m) => summary.per_mission[m.id] || {};
       const toolbar = h("div", { class: "toolbar" },
         ui.search(ctx.q.q, (q) => ctx.setQuery({ q }), t("missions.filter")),
-        ui.segmented([{ value: "", label: t("filter.all"), count: missions.length }, ...["open", "running", "closed", "failed"].filter((s) => byStatus[s]).map((s) => ({ value: s, label: tk("mission", s), count: byStatus[s] }))], status, (value) => ctx.setQuery({ status: value }), t("missions.status")));
+        ui.segmented([{ value: "", label: t("filter.all"), count: missions.length }, ...["open", "running", "closed", "failed", "interrupted"].filter((s) => byStatus[s]).map((s) => ({ value: s, label: tk("mission", s), count: byStatus[s] }))], status, (value) => ctx.setQuery({ status: value }), t("missions.status")));
       if (!missions.length) {
         return ui.empty(t("missions.empty"), t("missions.empty_detail"), { icon: "missions", command: `ogar mission run -o ${ctx.op.name} "…"`, action: ui.gated(ctx, "analyst", ui.button(t("missions.new"), { kind: "primary", glyph: "plus", onclick: () => newMission(ctx) })) });
       }
       return [tabBar, h("div", { role: "tabpanel", "aria-label": t("nav.missions") }, toolbar, ui.table([
-        { label: t("missions.col.status"), cls: "fit", render: (m) => ui.badge("mission", m.status), sort: (m) => m.status },
+        { label: t("missions.col.status"), cls: "fit", render: (m) => ui.missionBadge(m), sort: (m) => ui.missionState(m) },
         { label: t("missions.col.title"), render: (m) => h("a", { class: "clip", href: ctx.hrefMission(m.id), title: m.title }, m.title), sort: (m) => m.title.toLowerCase() },
         { label: t("missions.col.kind"), cls: "opt fit", render: (m) => h("span", { class: "row" }, h("span", { class: "chip" }, tk("input", m.input_kind)), m.parent_mission_id ? h("span", { class: "chip", title: t("missions.rerun") }, icon("refresh")) : null), sort: (m) => m.input_kind },
         { label: t("missions.col.verdicts"), cls: "fit", render: (m) => verdicts(per(m).hypotheses) },

@@ -6,7 +6,7 @@ import { inQueue } from "../alerts.js";
 import { emit } from "../bus.js";
 import { h, icon } from "../dom.js";
 import { fmt, t, tk } from "../i18n.js";
-import { baselineDialog } from "../jobs.js";
+import { baselineDialog, discoveryButton } from "../jobs.js";
 import { nodeText } from "../parts.js";
 import { reviewBadge } from "../review.js";
 import { windowText } from "../scope.js";
@@ -137,7 +137,7 @@ function visibilityPanel(ctx, base) {
     const clusters = env.nodes.filter((n) => n.kind === "remote_cluster");
     const blindSensors = sensors.filter((n) => n.props.direction === "unknown").length;
     return ui.panel(t("dash.visibility"), [
-      !sensors.length && !clusters.length && !inventory.sources.length ? ui.empty(t("env.no_discovery"), t("env.no_discovery_detail"), { compact: true, icon: "environment", command: `ogar discover -o ${ctx.op.name}` }) : null,
+      !sensors.length && !clusters.length && !inventory.sources.length ? ui.empty(t("env.no_discovery"), t("env.no_discovery_detail"), { compact: true, icon: "environment", action: discoveryButton(ctx, { kind: "primary" }) }) : null,
       blindSensors ? ui.note(t("dash.blind_sensors", { n: blindSensors }), "violet", "eyeoff") : null,
       sensors.length ? h("div", { class: "table-wrap", style: { "margin-top": "8px" } }, h("table", { class: "data" },
         h("thead", {}, h("tr", {}, [t("env.sensor"), t("env.cluster"), t("env.direction"), t("env.tls")].map((label) => h("th", { scope: "col" }, label)))),

@@ -3,8 +3,9 @@
 
 import * as api from "../api.js";
 import { clear, h, icon } from "../dom.js";
-import { t, tk, tn } from "../i18n.js";
+import { fmt, t, tk, tn } from "../i18n.js";
 import { markdown } from "../md.js";
+import { actionTitle } from "../scope.js";
 import * as ui from "../ui.js";
 
 const STATUS_ORDER = ["pending", "executed", "failed", "rejected", "approved"];
@@ -106,6 +107,117 @@ function confirmRows(action) {
   return rows;
 }
 
+// ---------------------------------------------------------------- preview (what is being approved)
+
+const chipList = (values, cls = "chip mono") => (list(values).length ? h("span", { class: "row wrapping", style: { gap: "4px" } }, values.map((value) => h("span", { class: cls }, String(value)))) : null);
+
+function kibanaPreview(ctx, p) {
+  const threshold = p.threshold && typeof p.threshold === "object" ? p.threshold : null;
+  return ui.kv([
+    [t("actions.pv.rule_name"), h("strong", { class: "wrap" }, p.rule_name)],
+    [t("actions.pv.enabled"), p.enabled ? ui.tag(t("actions.pv.enabled_on"), "red", "warning") : ui.tag(t("actions.pv.disabled"), "green", "blocked")],
+    [t("actions.p.description"), p.description ? h("span", { class: "wrap" }, p.description) : null],
+    [t("actions.pv.type"), h("span", { class: "row wrapping" }, h("span", { class: "chip mono" }, p.type), p.language ? h("span", { class: "chip mono" }, p.language) : null)],
+    [t("actions.pv.query"), isText(p.query) ? ui.code(p.query, { label: t("actions.pv.query") }) : null],
+    [t("actions.pv.index"), chipList(p.index)],
+    [t("actions.pv.threshold"), threshold
+      ? h("span", { class: "col", style: { gap: "2px" } },
+        h("span", {}, t("actions.pv.threshold_value", { value: threshold.value, field: list(threshold.field).join(", ") || "–" })),
+        list(threshold.cardinality).length ? h("span", { class: "faint" }, t("actions.pv.cardinality", { items: threshold.cardinality.map((c) => `${c.field} ≥ ${c.value}`).join(", ") })) : null)
+      : null],
+    [t("actions.pv.severity"), p.severity ? h("span", { class: "row wrapping" }, ui.severity(p.severity), p.risk_score !== null && p.risk_score !== undefined ? h("span", { class: "faint" }, t("actions.pv.risk", { n: p.risk_score })) : null) : null],
+    [t("actions.pv.techniques"), list(p.techniques).length ? h("span", { class: "row wrapping" }, p.techniques.map((id) => ui.technique(id, ctx.op.name))) : null],
+    [t("actions.pv.tactics"), chipList(p.tactics, "chip")],
+    [t("actions.pv.schedule"), p.interval || p.from ? h("span", { class: "mono" }, t("actions.pv.schedule_value", { interval: p.interval || "–", from: p.from || "–" })) : null],
+    [t("actions.p.space"), isText(p.space) ? h("span", { class: "chip mono" }, p.space) : null],
+    [t("actions.pv.artifact"), isText(p.artifact_sha256) ? h("span", { class: "mono wrap" }, p.artifact_sha256) : null],
+  ]);
+}
+
+function repoPreview(p) {
+  const files = list(p.files);
+  return [
+    ui.kv([
+      [t("actions.p.branch"), isText(p.branch) ? h("span", { class: "mono wrap" }, p.branch) : null],
+      [t("actions.p.title"), isText(p.title) ? h("span", { class: "wrap" }, p.title) : null],
+      [t("actions.pv.rule_path"), isText(p.rule_path) ? h("span", { class: "mono wrap" }, p.rule_path) : null],
+    ]),
+    files.length ? ui.table([
+      { label: t("actions.pv.file"), render: (f) => h("span", { class: "mono wrap" }, f.path) },
+      { label: t("actions.pv.size"), cls: "fit num", render: (f) => h("span", { class: "mono" }, fmt.num(f.size)) },
+      { label: "sha256", cls: "fit", render: (f) => h("span", { class: "mono", title: f.sha256 }, String(f.sha256 || "").slice(0, 12)) },
+    ], files, { label: t("actions.pv.files") }) : null,
+    isText(p.rule_toml) ? h("div", {}, h("div", { class: "faint", style: { "margin-bottom": "4px" } }, t("actions.pv.rule_toml")), ui.code(p.rule_toml, { nowrap: true, label: t("actions.pv.rule_toml") }),
+      p.rule_toml_truncated ? h("div", { style: { "margin-top": "6px" } }, ui.note(t("actions.pv.toml_truncated"), "amber", "warning")) : null) : null,
+  ];
+}
+
+function emulationPreview(ctx, p) {
+  const prereqs = list(p.prerequisites);
+  return [
+    p.cleanup_skipped || p.has_prerequisites
+      ? ui.note([
+        p.has_prerequisites ? h("div", {}, h("strong", {}, t("actions.pv.warn_prereq"))) : null,
+        p.cleanup_skipped ? h("div", {}, h("strong", {}, t("actions.pv.warn_cleanup")), p.cleanup_note ? [" ", h("span", { class: "mono wrap" }, p.cleanup_note)] : null) : null,
+      ], "amber", "warning") : null,
+    ui.kv([
+      [t("actions.p.host"), isText(p.host) ? h("span", { class: "chip mono" }, icon("host"), p.host) : null],
+      [t("actions.p.technique"), isText(p.technique_id) ? ui.technique(p.technique_id, ctx.op.name) : null],
+      [t("actions.p.test_name"), isText(p.test_name) ? h("span", { class: "wrap" }, p.test_name) : null],
+      [t("actions.pv.guid"), isText(p.test_guid) ? h("span", { class: "mono wrap" }, p.test_guid) : null],
+      [t("actions.p.executor"), isText(p.executor) ? h("span", { class: "chip mono" }, p.executor) : null],
+      [t("actions.pv.scenario"), isText(p.scenario) ? h("span", { class: "wrap" }, p.scenario) : null],
+      [t("actions.p.command"), isText(p.command) ? ui.code(p.command, { label: t("actions.p.command") }) : null],
+      [t("actions.p.cleanup"), p.cleanup_skipped ? ui.tag(t("actions.pv.cleanup_skipped"), "amber", "warning") : isText(p.cleanup) ? ui.code(p.cleanup, { label: t("actions.p.cleanup") }) : isText(p.cleanup_note) ? h("span", { class: "muted wrap" }, p.cleanup_note) : null],
+    ]),
+    prereqs.length ? h("div", {}, h("div", { class: "faint", style: { "margin-bottom": "4px" } }, t("actions.pv.prereqs", { n: prereqs.length })),
+      h("ul", { class: "list" }, prereqs.map((item) => h("li", { class: "top" }, h("div", { class: "grow col", style: { gap: "4px" } },
+        h("span", { class: "wrap" }, item.description || "–"),
+        isText(item.check) ? ui.code(item.check, { label: t("actions.pv.prereq_check") }) : null,
+        isText(item.executor) ? h("span", { class: "chip mono" }, item.executor) : null))))) : null,
+  ];
+}
+
+/** What the approver is approving, computed by the server from the stored artefacts (not from the
+ *  requester's summary). Null for kinds without a preview. */
+function previewBlock(ctx, action) {
+  const pv = action.preview;
+  if (!pv) return null;
+  if (pv.error) return ui.panel(t("actions.pv.title"), ui.note([h("strong", {}, t("actions.pv.unreadable")), " ", h("span", { class: "mono wrap" }, pv.error)], "red", "cross"));
+  let body = null;
+  if (action.kind === "kibana.rule_create") body = kibanaPreview(ctx, pv);
+  else if (action.kind === "repo.commit" || action.kind === "gitlab.merge_request") body = repoPreview(pv);
+  else if (action.kind === "emulation.run") body = emulationPreview(ctx, pv);
+  if (!body) return null;
+  return ui.panel(t("actions.pv.title"), h("div", { class: "col", style: { gap: "12px" } }, ui.note(t("actions.pv.note"), "", "info"), body), null, { class: "act-preview" });
+}
+
+/** "Did the detection fire?" for an executed emulation tied to a detection candidate. */
+function verifyBlock(ctx, action, base) {
+  const p = action.params || {};
+  if (action.kind !== "emulation.run" || action.status !== "executed" || !p.mission || !p.candidate) return null;
+  const slot = h("div", { "aria-live": "polite" });
+  const button = ui.gated(ctx, "analyst", ui.button(t("actions.verify"), { glyph: "check", dataset: { fkey: "verify-action" } }));
+  button.addEventListener("click", async () => {
+    if (button.disabled) return;
+    button.disabled = true;
+    clear(slot, ui.spinner(t("actions.verifying")));
+    try {
+      const r = await api.post(`${base}/actions/${action.id}/verify`);
+      api.invalidate(base);
+      clear(slot, h("div", { class: "col", style: { gap: "6px" } },
+        h("div", { class: "row wrapping" }, ui.badge("emulation", r.verdict), h("span", { class: "mono" }, t("actions.verify_hits", { n: fmt.num(r.hits) }))),
+        r.note ? h("div", { class: "muted wrap" }, r.note) : null,
+        r.ledger_id ? h("a", { class: "mono", href: ctx.href("ledger", { row: r.ledger_id }) }, short(r.ledger_id)) : null));
+    } catch (error) {
+      clear(slot, ui.errorBox(error));
+    } finally {
+      if (ctx.can("analyst")) button.disabled = false;
+    }
+  });
+  return ui.panel(t("actions.verify_title"), h("div", { class: "col", style: { gap: "8px" } }, h("p", { class: "muted", style: { margin: "0" } }, t("actions.verify_help")), h("div", { class: "row" }, button), slot));
+}
+
 // ---------------------------------------------------------------- result
 
 function resultBlock(action) {
@@ -155,7 +267,7 @@ function drawerFor(ctx, action, titles, close) {
       else if (row && row.status === "failed") ctx.toast(t("actions.toast_failed"), "error");
       else ctx.toast(t("actions.toast_approved"));
     } catch (error) {
-      ctx.toast(error.detail || error.message, "error");
+      ctx.toast(ui.errorText(error), "error");
     } finally {
       busy = false;
       ctx.refresh(base);
@@ -165,9 +277,12 @@ function drawerFor(ctx, action, titles, close) {
   const params = paramRows(ctx, action.params);
   const body = [
     h("div", { class: "row wrapping" }, ui.badge("action", action.status), h("span", { class: "chip mono" }, action.kind), ui.classification(action.classification)),
-    h("p", { class: "wrap", style: { margin: "0" } }, action.summary),
+    h("div", { class: "col", style: { gap: "2px" } }, h("strong", { class: "wrap" }, actionTitle(action.kind)),
+      h("p", { class: "wrap muted", style: { margin: "0" }, lang: "en", title: t("actions.summary_english") }, action.summary)),
     refused ? ui.note(t("actions.scope_refuses", { kind: action.kind }), "amber", "warning") : null,
     pending ? ui.note(t("actions.pending_note"), "amber", "clock") : null,
+    previewBlock(ctx, action),
+    verifyBlock(ctx, action, base),
     ui.panel(pending ? t("actions.will_execute") : t("actions.was_executed"), [
       params.length ? ui.kv(params) : h("div", { class: "muted" }, t("actions.no_readable")),
       h("details", { class: "summary", open: pending, style: { "margin-top": "12px", "margin-bottom": "0" } }, h("summary", {}, t("actions.all_params")), ui.json(action.params === undefined ? {} : action.params)),
@@ -184,7 +299,7 @@ function drawerFor(ctx, action, titles, close) {
     ui.gated(ctx, "lead", ui.button(t("actions.reject"), { glyph: "blocked", onclick: () => decide(false) })),
     ui.gated(ctx, "lead", ui.button(t("actions.approve"), { kind: "primary", glyph: "checks", onclick: () => decide(true) })),
   ] : null;
-  return ui.drawer({ title: action.kind, kicker: ui.badge("action", action.status), classification: action.classification, onClose: close, body, actions: buttons });
+  return ui.drawer({ title: actionTitle(action.kind), kicker: [ui.badge("action", action.status), h("span", { class: "chip mono" }, action.kind)], classification: action.classification, onClose: close, body, actions: buttons });
 }
 
 // ---------------------------------------------------------------- screen
@@ -215,7 +330,7 @@ export function view(ctx) {
 
       const columns = [
         { label: t("actions.col.status"), cls: "fit", render: (a) => ui.badge("action", a.status), sort: (a) => STATUS_ORDER.indexOf(a.status) },
-        { label: t("actions.col.kind"), cls: "fit", render: (a) => h("span", { class: "chip mono" }, a.kind), sort: (a) => a.kind },
+        { label: t("actions.col.kind"), cls: "fit", render: (a) => h("span", { class: "chip", title: a.kind }, actionTitle(a.kind)), sort: (a) => a.kind },
         { label: t("actions.col.summary"), render: (a) => h("span", { class: "clip", title: a.summary }, a.summary), sort: (a) => a.summary },
         { label: t("actions.col.mission"), cls: "fit opt cell-mission", render: (a) => (a.mission_id ? h("a", { class: "clip", href: ctx.hrefMission(a.mission_id), title: titles[a.mission_id] || "" }, titles[a.mission_id] || short(a.mission_id)) : h("span", { class: "faint" }, "–")), sort: (a) => titles[a.mission_id] || "" },
         { label: t("actions.col.requested"), cls: "fit", render: (a) => h("span", { class: "row" }, ui.actor(a.requested_by), ui.time(a.requested_at)), sort: (a) => a.requested_at },

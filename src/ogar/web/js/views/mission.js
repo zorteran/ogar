@@ -60,9 +60,16 @@ function nodeLink(ctx, node, label) {
   return h("a", { href: ctx.hrefWith({ n: node.ref }), class: "wrap" }, label || nodeText(node));
 }
 
+/** Accessible name of a clickable node card: what it is, its ref and the start of its text. */
+function navLabel(node) {
+  const p = node.props || {};
+  const text = String(p.statement || p.title || p.description || p.text || "").slice(0, 120);
+  return `${tk("kind", node.kind)} ${node.ref}${text ? `: ${text}` : ""}`;
+}
+
 function navAttrs(ctx, node, selected) {
   return {
-    tabindex: "-1", role: "button", "aria-selected": selected === node.ref ? "true" : null,
+    tabindex: "-1", role: "button", "aria-label": navLabel(node), "aria-selected": selected === node.ref ? "true" : null,
     dataset: { navItem: "1", fkey: `n-${node.ref}` },
     onclick: (event) => { if (!event.target.closest("a,button,input,textarea,summary")) ctx.setQuery({ n: node.ref }); },
   };
@@ -148,10 +155,33 @@ function hypothesisCard(ctx, m, hyp, selected) {
       : h("div", { class: "faint obs-none" }, p.status === "open" || p.status === "testing" ? t("mission.no_intents_yet") : t("mission.no_intents")));
 }
 
+/** OGAR's own emulation runs inside the finding's window on its hosts (context, never a verdict). */
+function emulationBadge(finding) {
+  const runs = finding.emulation_context || [];
+  if (!runs.length) return null;
+  const node = ui.tag(t("finding.emulation_badge"), "amber", "warning");
+  node.title = t("finding.emulation_badge_title", { n: runs.length });
+  return node;
+}
+
+function emulationContext(ctx, finding) {
+  const runs = finding.emulation_context || [];
+  if (!runs.length) return null;
+  return ui.note([
+    h("strong", {}, t("finding.emulation_title", { n: runs.length })), " ", t("finding.emulation_note"),
+    h("ul", { class: "list", style: { "margin-top": "6px" } }, runs.map((run) => h("li", {}, h("div", { class: "grow col", style: { gap: "2px" } },
+      h("div", { class: "row wrapping" }, run.host ? h("span", { class: "chip mono" }, icon("host"), run.host) : null, run.technique_id ? ui.technique(run.technique_id, ctx.op.name) : null, h("span", { class: "wrap" }, run.test_name || "–")),
+      h("div", { class: "faint mono" }, `${fmt.dt(run.started_at)} → ${fmt.time(run.finished_at)}`),
+      h("div", { class: "row wrapping faint" }, run.operation ? h("span", {}, t("finding.emulation_operation", { name: run.operation })) : null,
+        run.action_id ? h("a", { href: ctx.href("actions", { a: run.action_id }) }, t("detections.em.action")) : null,
+        (run.kept_artifacts || []).length ? h("span", { title: run.kept_artifacts.join(", ") }, t("finding.emulation_kept", { n: run.kept_artifacts.length })) : null))))),
+  ], "amber", "warning");
+}
+
 function findingCard(ctx, m, finding, selected) {
   const p = finding.props;
   return h("li", { class: "finding", dataset: { sev: p.severity }, ...navAttrs(ctx, finding, selected) },
-    h("div", { class: "row wrapping" }, ui.severity(p.severity), reviewBadge(finding.review),
+    h("div", { class: "row wrapping" }, ui.severity(p.severity), reviewBadge(finding.review), emulationBadge(finding),
       (finding.explained_by || []).length ? ui.tag(t("finding.explained_by", { refs: finding.explained_by.join(", ") }), "blue", "check") : null,
       h("span", { class: "mono faint" }, finding.ref), h("span", { class: "spacer" }), h("span", { class: "faint" }, tn("n.observations", (p.observation_ids || []).length))),
     h("strong", { class: "wrap" }, p.title),
@@ -180,7 +210,8 @@ function leadItem(ctx, m, lead, selected) {
 
 function noteForm(ctx, m) {
   const text = h("textarea", { class: "textarea", rows: "2", maxlength: "5000", required: true, placeholder: t("mission.note_placeholder"), "aria-label": t("mission.note_add"), style: { width: "100%" }, dataset: { fkey: "note-text" } });
-  const hint = h("input", { type: "checkbox" });
+  const hintLabel = ui.check(t("mission.hint"), { title: t("mission.hint_title") });
+  const hint = hintLabel.querySelector("input");
   const send = ui.gated(ctx, "analyst", ui.button(t("mission.note_add"), { type: "submit", class: "small" }));
   text.disabled = !ctx.can("analyst");
   return h("form", { class: "col", onsubmit: async (event) => {
@@ -193,7 +224,7 @@ function noteForm(ctx, m) {
     } catch (error) {
       ui.toast(error.detail || error.message, "error");
     }
-  } }, text, h("div", { class: "row" }, h("label", { class: "check", title: t("mission.hint_title") }, hint, t("mission.hint")), h("span", { class: "spacer" }), send));
+  } }, text, h("div", { class: "row" }, hintLabel, h("span", { class: "spacer" }), send));
 }
 
 function sidePanel(title, n, body, tone) {
@@ -302,6 +333,7 @@ function drawerBody(ctx, m, node) {
     return [
       h("div", { class: "row wrapping" }, ui.severity(p.severity), reviewBadge(node.review), techniques(ctx, p.technique_ids)),
       h("p", { class: "prose" }, p.description),
+      emulationContext(ctx, node),
       reviewBlock(node.review),
       (p.entities || []).length ? h("div", {}, h("h3", { class: "title", style: { "margin-bottom": "4px" } }, t("finding.entities")), h("div", { class: "row wrapping" }, p.entities.map((e) => ui.chip(e, { class: "mono", href: ctx.href("knowledge", { q: e }), title: t("finding.entity_knowledge") })))) : null,
       (node.explained_by || []).length ? ui.note([h("strong", {}, t("finding.explained_by", { refs: node.explained_by.join(", ") })), " ", t("finding.explained_note"), h("div", { class: "row wrapping", style: { "margin-top": "4px" } }, explainedByLinks(ctx, node.explained_by))], "blue", "check") : null,
@@ -443,7 +475,7 @@ function chatHistory(id) {
 function chatTab(ctx, m) {
   const id = m.mission.id;
   const history = chatHistory(id);
-  const log = h("ol", { class: "chat-log", "aria-live": "polite" }, history.map((turn) => chatTurn(turn)));
+  const log = h("ol", { class: "chat-log", "aria-live": "polite" }, history.map((turn) => chatTurn(ctx, m, turn)));
   const text = h("textarea", { class: "textarea", rows: "3", maxlength: "4000", required: true, placeholder: t("chat.placeholder"), "aria-label": t("chat.message"), style: { width: "100%" }, dataset: { fkey: "chat-text" } });
   text.disabled = !ctx.can("analyst");
   const send = ui.gated(ctx, "analyst", ui.button(t("chat.send"), { type: "submit", kind: "primary", glyph: "arrowright" }));
@@ -452,7 +484,7 @@ function chatTab(ctx, m) {
     const message = text.value.trim();
     if (!message) return;
     const mine = { who: "me", text: message, at: new Date().toISOString() };
-    log.append(chatTurn(mine));
+    log.append(chatTurn(ctx, m, mine));
     const waiting = h("li", { class: "chat-turn agent" }, ui.skeleton(2));
     log.append(waiting);
     text.value = "";
@@ -462,9 +494,9 @@ function chatTab(ctx, m) {
       const result = await api.post(`/api/missions/${id}/chat`, { message });
       reply = { who: "agent", text: result.reply, actions: result.actions, at: new Date().toISOString() };
     } catch (error) {
-      reply = { who: "error", text: error.detail || error.message || t("state.offline"), at: new Date().toISOString() };
+      reply = { who: "error", text: ui.errorText(error) || t("state.offline"), at: new Date().toISOString() };
     }
-    waiting.replaceWith(chatTurn(reply));
+    waiting.replaceWith(chatTurn(ctx, m, reply));
     send.disabled = !ctx.can("analyst");
     try { sessionStorage.setItem(`ogar-chat-${id}`, JSON.stringify([...history, mine, reply].slice(-60))); } catch { /* history is best effort */ }
     history.push(mine, reply);
@@ -478,11 +510,39 @@ function chatTab(ctx, m) {
     h("form", { class: "col chat-form", onsubmit: submit }, text, h("div", { class: "row" }, h("span", { class: "faint" }, h("kbd", {}, "Ctrl"), " ", h("kbd", {}, "Enter"), " ", t("chat.send_hint")), h("span", { class: "spacer" }), send)));
 }
 
-function chatTurn(turn) {
+/** A follow-up the main agent suggests on a finished mission: one click starts it as a new mission
+ *  that follows this one (parent_mission_id), then opens it. */
+function followUpCard(ctx, m, action) {
+  const button = ui.gated(ctx, "analyst", ui.button(t("chat.follow_up_start"), { kind: "primary", glyph: "play", dataset: { fkey: "follow-up" } }));
+  const slot = h("div", { "aria-live": "polite" });
+  button.addEventListener("click", async () => {
+    if (button.disabled) return;
+    button.disabled = true;
+    slot.replaceChildren();
+    try {
+      const created = await api.post(`/api/operations/${ctx.op.id}/missions`, { title: action.title, input_text: action.input_text, parent_mission_id: m.mission.id, start: true });
+      api.invalidate(`/api/operations/${ctx.op.id}`);
+      ctx.go(["o", ctx.op.name, "m", created.id]);
+    } catch (error) {
+      button.disabled = false;
+      slot.replaceChildren(ui.errorBox(error));
+    }
+  });
+  return h("li", { class: "panel follow-up", style: { "flex-direction": "column", "align-items": "flex-start" } },
+    h("div", { class: "row wrapping" }, ui.tag(t("chat.follow_up"), "blue", "arrowright"), h("strong", { class: "wrap" }, action.title)),
+    h("p", { class: "prose wrap", style: { margin: "6px 0" } }, action.input_text),
+    h("div", { class: "row" }, button), slot);
+}
+
+function chatTurn(ctx, m, turn) {
+  const actions = turn.actions || [];
+  const plain = actions.filter((a) => typeof a === "string");
+  const followUps = actions.filter((a) => a && typeof a === "object" && a.kind === "follow_up");
   return h("li", { class: ["chat-turn", turn.who] },
     h("div", { class: "row faint" }, icon(turn.who === "me" ? "user" : turn.who === "error" ? "warning" : "chat"), turn.who === "me" ? t("chat.you") : turn.who === "error" ? t("state.error") : t("chat.agent"), h("span", { class: "mono" }, fmt.time(turn.at))),
-    (turn.actions || []).length ? h("ul", { class: "chat-actions" }, turn.actions.map((a) => h("li", {}, icon("check"), " ", a))) : null,
-    h("div", { class: "prose" }, turn.text));
+    plain.length ? h("ul", { class: "chat-actions" }, plain.map((a) => h("li", {}, icon("check"), " ", a))) : null,
+    h("div", { class: "prose" }, turn.text),
+    followUps.length ? h("ul", { class: "list follow-ups" }, followUps.map((a) => followUpCard(ctx, m, a))) : null);
 }
 
 // ---------------------------------------------------------------- view
@@ -497,8 +557,10 @@ function header(ctx, m, tab) {
   return [
     ui.viewHead({
       title: mission.title, classification: mission.classification,
-      kicker: [ui.badge("mission", mission.status), h("span", { class: "chip" }, tk("input", mission.input_kind)), ui.actor(mission.created_by), ui.time(mission.created_at, "dt"),
-        mission.window_from ? h("span", { class: "chip mono", title: t("mission.window") }, fmt.window(mission.window_from, mission.window_to)) : null,
+      kicker: [ui.missionBadge(mission), h("span", { class: "chip" }, tk("input", mission.input_kind)), ui.actor(mission.created_by), ui.time(mission.created_at, "dt"),
+        mission.effective_window && mission.effective_window.narrowed
+          ? h("span", { class: "chip mono", title: t("mission.window_narrowed_title") }, icon("clock"), t("mission.window_narrowed"), " ", fmt.window(mission.effective_window.from, mission.effective_window.to))
+          : null,
         mission.parent_mission_id ? h("a", { class: "chip", href: ctx.hrefMission(mission.parent_mission_id), title: t("missions.rerun") }, icon("refresh"), t("mission.previous_run")) : null,
         h("span", { class: "mono faint", title: t("trace.tokens_title") }, `${fmt.compact(tokens.prompt)} + ${fmt.compact(tokens.completion)} tok (${t("trace.cached", { n: fmt.compact(tokens.cached || 0) })})`)],
       actions: [ui.VERDICT_ORDER.filter((v) => counts[v]).map((v) => ui.badge("verdict", v, `${tk("verdict", v)} ${counts[v]}`)),

@@ -4,7 +4,8 @@
 
 import * as api from "./api.js";
 import { h, icon } from "./dom.js";
-import { fmt, t } from "./i18n.js";
+import { fmt, t, tk } from "./i18n.js";
+import { probeNotes } from "./probe.js";
 import * as ui from "./ui.js";
 
 const DATASETS_SHOWN = 6;
@@ -15,6 +16,10 @@ export function splitPatterns(text) {
 }
 
 const unique = (items) => [...new Set(items)];
+
+/** SIEM alert indices (kept apart from event patterns: an alert is a copy of the event). */
+const ALERT_PREFIXES = [".alerts-", ".internal.alerts-", ".siem-signals-"];
+const isAlertPattern = (pattern) => ALERT_PREFIXES.some((prefix) => String(pattern).trim().replace(/^-/, "").split(":").pop().startsWith(prefix));
 
 // ---------------------------------------------------------------- patterns per source
 
@@ -29,7 +34,7 @@ export function dataPicker(envSources, initial = {}) {
 
   for (const source of envSources) {
     const manual = h("textarea", { class: "textarea mono", rows: "2", spellcheck: "false", "aria-label": t("wiz.manual"), placeholder: "logs-*, winlogbeat-*", style: { width: "100%" } });
-    const row = { source, ticked: new Set(initial[source.name] || []), manual, skipped: false, probe: null, box: h("section", { class: "panel source-pick" }) };
+    const row = { source, ticked: new Set(initial[source.name] || []), manual, skipped: false, probe: null, allDatasets: false, box: h("section", { class: "panel source-pick" }) };
     rows.set(source.name, row);
     node.append(row.box);
     paint(row);
@@ -43,9 +48,21 @@ export function dataPicker(envSources, initial = {}) {
       (error) => { row.probe = { status: "error", error }; paint(row); });
   }
 
+  /** Event patterns and alert patterns offered for a row: the scope's own plus what the probe found. */
+  function offeredPatterns(row) {
+    const result = row.probe && row.probe.result && row.probe.result.ok ? row.probe.result : null;
+    const start = initial[row.source.name] || [];
+    const alertDocs = new Map((result ? result.alert_patterns || [] : []).map((a) => [a.pattern, a.doc_count]));
+    return {
+      events: unique([...start.filter((p) => !isAlertPattern(p)), ...(result ? result.patterns : [])]),
+      alerts: unique([...start.filter(isAlertPattern), ...alertDocs.keys()]),
+      alertDocs,
+    };
+  }
+
   function paint(row) {
     const { source } = row;
-    const patterns = unique([...(initial[source.name] || []), ...(row.probe && row.probe.result && row.probe.result.ok ? row.probe.result.patterns : [])]);
+    const { events: patterns, alerts, alertDocs } = offeredPatterns(row);
     const head = h("div", { class: "row wrapping" }, icon("database"), h("strong", { class: "mono" }, source.name),
       source.primary ? ui.tag(t("wiz.primary_required"), "accent") : null,
       source.kind ? h("span", { class: "chip" }, source.kind) : null);
@@ -54,32 +71,50 @@ export function dataPicker(envSources, initial = {}) {
     if (!probe || probe.status === "loading") {
       body.push(ui.spinner(t("wiz.probing")));
     } else if (probe.status === "error" || !probe.result.ok) {
-      const text = probe.status === "error" ? probe.error.detail || probe.error.message : probe.result.error;
+      const text = probe.status === "error" ? ui.errorText(probe.error) : probe.result.error;
       body.push(ui.note([h("strong", {}, t("wiz.probe_failed")), h("div", { class: "mono wrap", style: { "margin-top": "4px" } }, text || "?")], "red", "cross"));
       body.push(h("div", { class: "row wrapping" },
         ui.button(t("wiz.retry"), { glyph: "refresh", onclick: () => run(row) }),
         source.primary ? h("span", { class: "muted" }, t("wiz.primary_cannot_skip"))
-          : h("label", { class: "check" }, h("input", { type: "checkbox", checked: row.skipped, onchange: (event) => { row.skipped = event.target.checked; paint(row); } }), t("wiz.skip_source"))));
+          : ui.check(t("wiz.skip_source"), { checked: row.skipped, onchange: (event) => { row.skipped = event.target.checked; paint(row); } })));
     } else {
       const result = probe.result;
       const datasets = Object.entries(result.datasets || {}).sort((a, b) => b[1] - a[1]);
       if (datasets.length) {
+        const shown = row.allDatasets ? datasets : datasets.slice(0, DATASETS_SHOWN);
         body.push(h("div", { class: "row wrapping faint", style: { gap: "4px" } }, h("span", {}, t("wiz.datasets", { n: fmt.num(datasets.length) })),
-          datasets.slice(0, DATASETS_SHOWN).map(([name, docs]) => h("span", { class: "chip mono" }, `${name} · ${fmt.compact(docs)}`))));
+          shown.map(([name, docs]) => h("span", { class: "chip mono" }, `${name} · ${fmt.compact(docs)}`)),
+          datasets.length > DATASETS_SHOWN
+            ? h("button", { class: "chip", type: "button", "aria-expanded": String(row.allDatasets), onclick: () => { row.allDatasets = !row.allDatasets; paint(row); } },
+              row.allDatasets ? t("wiz.datasets_less") : t("wiz.datasets_more", { n: fmt.num(datasets.length - DATASETS_SHOWN) }))
+            : null));
       }
-      (result.notes || []).forEach((text) => body.push(ui.note(text, "amber", "warning")));
+      probeNotes(result).forEach((text) => body.push(ui.note(text, "amber", "warning")));
     }
     if (!(probe && probe.status !== "loading" && !source.primary && row.skipped && (probe.status === "error" || !probe.result.ok))) {
       if (patterns.length) {
         body.push(h("div", { class: "col", style: { gap: "4px" } },
           h("div", { class: "row" }, h("span", { class: "label" }, t("wiz.patterns")), h("span", { class: "spacer" }),
             ui.button(t("wiz.all"), { class: "small", onclick: () => { patterns.forEach((p) => row.ticked.add(p)); paint(row); } }),
-            ui.button(t("wiz.none"), { class: "small", onclick: () => { row.ticked.clear(); paint(row); } })),
-          h("div", { class: "pattern-list" }, patterns.map((pattern) => h("label", { class: "check" },
-            h("input", { type: "checkbox", checked: row.ticked.has(pattern), onchange: (event) => { if (event.target.checked) row.ticked.add(pattern); else row.ticked.delete(pattern); } }),
-            h("span", { class: "mono" }, pattern))))));
+            ui.button(t("wiz.none"), { class: "small", onclick: () => { patterns.forEach((p) => row.ticked.delete(p)); paint(row); } })),
+          h("div", { class: "pattern-list" }, patterns.map((pattern) => ui.check(h("span", { class: "mono" }, pattern), {
+            ariaLabel: pattern, checked: row.ticked.has(pattern),
+            onchange: (event) => { if (event.target.checked) row.ticked.add(pattern); else row.ticked.delete(pattern); },
+          })))));
       } else if (probe && probe.status !== "loading") {
         body.push(h("div", { class: "muted" }, t("wiz.no_patterns")));
+      }
+      if (alerts.length) {
+        body.push(h("div", { class: "col alert-patterns", style: { gap: "4px" }, role: "group", "aria-label": t("wiz.alert_patterns") },
+          h("div", { class: "row" }, h("span", { class: "label" }, t("wiz.alert_patterns"))),
+          h("div", { class: "faint" }, t("wiz.alert_patterns_help")),
+          h("div", { class: "pattern-list" }, alerts.map((pattern) => {
+            const docs = alertDocs.get(pattern);
+            return ui.check(h("span", { class: "row wrapping", style: { gap: "6px" } }, h("span", { class: "mono" }, pattern), docs === null || docs === undefined ? null : h("span", { class: "faint" }, t("wiz.alert_docs", { n: fmt.compact(docs) }))), {
+              ariaLabel: pattern, checked: row.ticked.has(pattern),
+              onchange: (event) => { if (event.target.checked) row.ticked.add(pattern); else row.ticked.delete(pattern); },
+            });
+          }))));
       }
       body.push(h("details", { open: Boolean(row.manual.value.trim()) || !patterns.length },
         h("summary", { class: "faint" }, t("wiz.advanced")), h("div", { class: "field", style: { "margin-top": "6px" } }, row.manual, h("span", { class: "help" }, t("wiz.manual_help")))));
@@ -114,36 +149,29 @@ export function dataPicker(envSources, initial = {}) {
 
 // ---------------------------------------------------------------- time window
 
-const pad = (n) => String(n).padStart(2, "0");
-
-/** Value of a datetime-local input for a date (local time, minutes). */
-function localInput(value) {
-  const d = value ? new Date(value) : null;
-  if (!d || Number.isNaN(d.getTime())) return "";
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
-}
-
 /** "Last N days" text of a window body or a stored scope. */
 export function windowText(win) {
   if (win.days || win.window_days) return t("scope.window_days", { n: fmt.num(win.days || win.window_days) });
   return `${fmt.dt(win.time_from)} → ${fmt.dt(win.time_to)}`;
 }
 
-/** initial: a Scope (window_days / time_from / time_to) or nothing (rolling, 7 days). */
+/** initial: a Scope (window_days / time_from / time_to) or nothing (rolling, 7 days). Datetimes are
+ *  entered in the display zone (UTC unless the top bar says otherwise), named next to the fields. */
 export function windowPicker(initial) {
   const name = `win-${Math.random().toString(36).slice(2, 8)}`;
   let mode = initial && !initial.window_days && initial.time_from ? "fixed" : "days";
   const days = h("input", { class: "input mono", type: "number", min: "1", max: "3650", step: "1", value: String((initial && initial.window_days) || 7), style: { width: "88px" }, "aria-label": t("wiz.days") });
-  const from = h("input", { class: "input", type: "datetime-local", value: initial && initial.time_from ? localInput(initial.time_from) : "", "aria-label": t("wiz.from") });
-  const to = h("input", { class: "input", type: "datetime-local", value: initial && initial.time_to ? localInput(initial.time_to) : "", "aria-label": t("wiz.to") });
+  const from = h("input", { class: "input", type: "datetime-local", value: initial && initial.time_from ? fmt.toInput(initial.time_from) : "", "aria-label": `${t("wiz.from")} (${fmt.zone()})` });
+  const to = h("input", { class: "input", type: "datetime-local", value: initial && initial.time_to ? fmt.toInput(initial.time_to) : "", "aria-label": `${t("wiz.to")} (${fmt.zone()})` });
   const sync = () => { days.disabled = mode !== "days"; from.disabled = mode !== "fixed"; to.disabled = mode !== "fixed"; };
-  const radio = (value) => h("input", { type: "radio", name, checked: mode === value, onchange: () => { mode = value; sync(); } });
+  const radio = (value, label, content) => ui.check(content, { type: "radio", name, ariaLabel: label, checked: mode === value, onchange: () => { mode = value; sync(); } });
   sync();
   const node = h("div", { class: "col", style: { gap: "8px" } },
-    h("label", { class: "check" }, radio("days"), t("wiz.last"), days, t("wiz.days_unit")),
+    radio("days", t("wiz.rolling"), h("span", { class: "row wrapping", style: { gap: "6px" } }, t("wiz.last"), days, t("wiz.days_unit"))),
     h("div", { class: "faint", style: { "margin-left": "20px" } }, t("wiz.rolling_help")),
-    h("label", { class: "check" }, radio("fixed"), t("wiz.fixed")),
-    h("div", { class: "row wrapping", style: { "margin-left": "20px" } }, from, h("span", { "aria-hidden": "true" }, "→"), to));
+    radio("fixed", t("wiz.fixed"), t("wiz.fixed")),
+    h("div", { class: "row wrapping", style: { "margin-left": "20px" } }, from, h("span", { "aria-hidden": "true" }, "→"), to,
+      h("span", { class: "chip mono", title: t("wiz.zone_help") }, icon("clock"), fmt.zone())));
   return {
     node,
     /** Window body for the API; throws an Error with a readable message. */
@@ -154,8 +182,8 @@ export function windowPicker(initial) {
         return { days: n };
       }
       if (!from.value || !to.value) throw new Error(t("wiz.err_window_whole"));
-      const start = new Date(from.value);
-      const end = new Date(to.value);
+      const start = fmt.fromInput(from.value);
+      const end = fmt.fromInput(to.value);
       if (!(end > start)) throw new Error(t("wiz.err_window_order"));
       return { time_from: start.toISOString(), time_to: end.toISOString() };
     },
@@ -164,14 +192,23 @@ export function windowPicker(initial) {
 
 // ---------------------------------------------------------------- allowed actions
 
+/** Action kinds the UI knows how to describe (items 4 and 18); others are shown by their id only. */
+export const ACTION_KINDS = ["kibana.rule_create", "repo.commit", "gitlab.merge_request", "emulation.run", "arkime.tag_sessions", "arkime.hunt", "gitlab.issue"];
+
+/** Translated title of an action kind; the id itself when the UI has no title for it. */
+export const actionTitle = (kind) => tk("actkind", kind);
+
 /** Checkboxes of action kinds, all off unless `initial` has them. */
 export function actionsPicker(kinds, initial = []) {
   const chosen = new Set(initial);
   const all = unique([...kinds, ...initial]);
   const node = h("div", { class: "col", style: { gap: "6px" } },
-    all.length ? all.map((kind) => h("label", { class: "check" },
-      h("input", { type: "checkbox", checked: chosen.has(kind), onchange: (event) => { if (event.target.checked) chosen.add(kind); else chosen.delete(kind); } }),
-      h("span", { class: "mono" }, kind))) : h("div", { class: "muted" }, t("wiz.no_action_kinds")),
+    ui.note(t("wiz.actions_publish"), "", "detections"),
+    all.length ? all.map((kind) => ui.check(h("span", { class: "col", style: { gap: "0" } },
+      h("span", { class: "mono" }, kind), h("span", { class: "faint" }, ACTION_KINDS.includes(kind) ? tk("actdesc", kind) : "")), {
+      ariaLabel: `${kind}: ${ACTION_KINDS.includes(kind) ? tk("actdesc", kind) : ""}`, checked: chosen.has(kind),
+      onchange: (event) => { if (event.target.checked) chosen.add(kind); else chosen.delete(kind); },
+    })) : h("div", { class: "muted" }, t("wiz.no_action_kinds")),
     ui.note(t("wiz.actions_note"), "", "lock"));
   return { node, value: () => [...chosen].sort() };
 }
