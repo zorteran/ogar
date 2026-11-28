@@ -78,7 +78,10 @@ async def traces_of(
     items: Sequence[tuple[Mapping[str, Any], Sequence[Mapping[str, Any]]]],
 ) -> list[list[dict[str, Any]]]:
     """Emulation traces per ``(finding props, its observations' props)``, as plain dicts."""
-    index = await atomic_index(deps) if items else None
+    # The index of literals from the local atomics bundle is NOT used here: on a full Atomic
+    # Red Team tree it matched ordinary words ("System32"). Naming conventions and OGAR's own
+    # runner are specific enough; the index stays available for a stricter future use.
+    index = None
     return [
         [t.model_dump() for t in emulation_traces(finding_texts(props, obs), index)]
         for props, obs in items

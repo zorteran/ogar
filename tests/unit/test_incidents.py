@@ -395,3 +395,32 @@ def test_atomic_bundle_index_is_conservative() -> None:
 def test_builtin_bundle_index_builds() -> None:
     index = build_atomic_index(load_tests(None))
     assert "t.example-tunnel.test" in index.literals
+
+
+def test_a_specific_artifact_joins_findings_with_different_host_lists_and_extra_techniques() -> (
+    None
+):
+    """Seen on the pilot: one LSASS dump described by several missions, each with its own host
+    list and extra techniques. The same file on a shared host in a shared family is one event."""
+    a = member(finding(entities=("ws-01", "C:\\Temp\\lsass-comsvcs.dmp")), [obs(T0)])
+    b = member(
+        finding(
+            techniques=("T1003.001", "T1059.001"),
+            entities=("ws-01", "dc-01", "lsass-comsvcs.dmp"),
+        ),
+        [obs(T0 + timedelta(minutes=2))],
+        "m2",
+    )
+    groups, _ = group_incidents([a, b], ALIAS)
+    assert len(groups) == 1 and len(groups[0].findings) == 2
+    # a process name is too common to join findings whose host lists differ
+    c = member(finding(techniques=("T1053.005",), entities=("ws-01", "cmd.exe")), [obs(T0)])
+    d = member(
+        finding(techniques=("T1053.005",), entities=("ws-01", "dc-01", "cmd.exe")),
+        [obs(T0)],
+        "m2",
+    )
+    assert len(group_incidents([c, d], ALIAS)[0]) == 2
+    # the same file on hosts that do not overlap stays apart
+    e = member(finding(entities=("dc-01", "lsass-comsvcs.dmp")), [obs(T0)], "m3")
+    assert len(group_incidents([a, e], ALIAS)[0]) == 2

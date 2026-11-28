@@ -75,6 +75,8 @@ class IncidentKey(BaseModel):
     families: tuple[str, ...]
     hosts: tuple[str, ...] = ()
     artifact: str = ""
+    #: how specific the artifact is (hash > file name > process > name > network); 0 = none
+    artifact_level: int = 0
     #: union of the cited observations' result times; ``None`` when none carries any
     time_from: datetime | None = None
     time_to: datetime | None = None
@@ -208,6 +210,7 @@ def incident_key(
     for entity in finding.get("entities") or []:
         _classify(str(entity), alias, known, address_map, found)
     artifact = ""
+    best = 0
     if found.artifacts:
         best = max(level for level, _ in found.artifacts)
         artifact = min(name for level, name in found.artifacts if level == best)
@@ -215,6 +218,7 @@ def incident_key(
         families=families,
         hosts=tuple(sorted(found.hosts))[:MAX_HOSTS],
         artifact=artifact,
+        artifact_level=best,
         time_from=min(starts) if starts else None,
         time_to=max(ends) if ends else None,
     )
@@ -260,6 +264,23 @@ class IncidentGroup(BaseModel):
     @property
     def size(self) -> int:
         return len(self.findings)
+
+
+def same_identity(a: IncidentKey, b: IncidentKey) -> bool:
+    """Do two keys name the same thing (time aside)? Equal keys do. So do two findings about
+    the same SPECIFIC artifact - a file hash or a file name - that share a host and a technique
+    family: missions describe one event with different host lists and extra techniques, and
+    exact equality would keep such copies apart. A process name, an account or an address is
+    too common to join findings on its own."""
+    if a.key == b.key:
+        return True
+    return bool(
+        a.artifact
+        and a.artifact == b.artifact
+        and min(a.artifact_level, b.artifact_level) >= _FILE_LEVEL
+        and set(a.families) & set(b.families)
+        and set(a.hosts) & set(b.hosts)
+    )
 
 
 def _cluster(
@@ -373,14 +394,30 @@ def group_incidents(
     without a technique has no key and stays on its own (it is listed, never dropped). A group
     holds one or more findings; a lone finding is an incident of size 1. Groups are ordered by
     last activity, newest first."""
-    by_key: dict[str, list[tuple[IncidentMember, IncidentKey]]] = {}
+    keyed: list[tuple[IncidentMember, IncidentKey]] = []
     ungrouped: list[IncidentMember] = []
     for member in members:
         key = incident_key(member.props, member.observations, host_alias)
         if key is None:
             ungrouped.append(member)
         else:
-            by_key.setdefault(key.key, []).append((member, key))
-    groups = [_build(c) for items in by_key.values() for c in _cluster(items)]
+            keyed.append((member, key))
+    # buckets: union-find over "same identity" (equal key, or the same specific artifact)
+    parent = list(range(len(keyed)))
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for i, (_, a) in enumerate(keyed):
+        for j in range(i):
+            if same_identity(a, keyed[j][1]):
+                parent[find(i)] = find(j)
+    buckets: dict[int, list[tuple[IncidentMember, IncidentKey]]] = {}
+    for i, item in enumerate(keyed):
+        buckets.setdefault(find(i), []).append(item)
+    groups = [_build(c) for items in buckets.values() for c in _cluster(items)]
     groups.sort(key=lambda g: (g.last_seen or g.first_seen or "", g.incident_id), reverse=True)
     return groups, ungrouped
