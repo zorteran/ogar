@@ -52,11 +52,11 @@ def test_clean_host_ips_drops_loopback_link_local_unspecified_and_caps() -> None
         "0.0.0.0",
         "::",
         "not-an-ip",
-        "10.10.20.11",
-        "10.10.20.11",
+        "192.0.2.11",
+        "192.0.2.11",
         "[2001:db8::5]",
     ]
-    assert clean_host_ips(raw) == ["10.10.20.11", "2001:db8::5"]
+    assert clean_host_ips(raw) == ["192.0.2.11", "2001:db8::5"]
     many = [f"10.0.0.{i}" for i in range(1, 30)]
     assert clean_host_ips(many) == many[:MAX_HOST_IPS]
     assert MAX_HOST_IPS == 8
@@ -75,8 +75,8 @@ def _doc(i: int, host: str, ips: list[str]) -> dict[str, Any]:
 
 def _backend() -> MemorySiemBackend:
     docs = [
-        _doc(0, "WINTERFELL.north.local", ["127.0.0.1", "fe80::1", "10.10.20.11"]),
-        _doc(1, "castelblack", ["169.254.3.3", "10.10.20.22"]),
+        _doc(0, "WINTERFELL.north.local", ["127.0.0.1", "fe80::1", "192.0.2.11"]),
+        _doc(1, "castelblack", ["169.254.3.3", "192.0.2.22"]),
         _doc(2, "braavos", [f"10.20.0.{i}" for i in range(1, 15)]),
         _doc(3, "quiet", []),
     ]
@@ -91,22 +91,22 @@ async def test_discovery_records_host_addresses_and_assets_get_them(
     report = await backend.discover(["logs-*"], window)
     assert host_addresses(report) == {
         "braavos": [f"10.20.0.{i}" for i in range(1, 9)],
-        "castelblack": ["10.10.20.22"],
-        "winterfell": ["10.10.20.11"],
+        "castelblack": ["192.0.2.22"],
+        "winterfell": ["192.0.2.11"],
     }
     await run_discovery(sessions, backend, operation, actor=SYSTEM)
     kb = KnowledgeService(sessions)
     await sync_assets_from_env(kb, operation, sessions=sessions)
     wf = await kb.get_asset(ENV, "winterfell")
-    assert wf is not None and wf.ips == ["10.10.20.11"] and wf.roles == []
-    assert await kb.get_asset(ENV, "10.10.20.22") is not None  # castelblack, by its address
+    assert wf is not None and wf.ips == ["192.0.2.11"] and wf.roles == []
+    assert await kb.get_asset(ENV, "192.0.2.22") is not None  # castelblack, by its address
     quiet = await kb.get_asset(ENV, "quiet")
     assert quiet is not None and quiet.ips == []
     # a later run that no longer sees the hosts keeps what was known
     await run_discovery(sessions, MemorySiemBackend({}), operation, actor=SYSTEM)
     await sync_assets_from_env(kb, operation, sessions=sessions)
     again = await kb.get_asset(ENV, "winterfell")
-    assert again is not None and again.ips == ["10.10.20.11"]
+    assert again is not None and again.ips == ["192.0.2.11"]
 
 
 # ------------------------------------------------------------------ domain-controller role
@@ -165,15 +165,15 @@ def _asset(
 def test_address_map_rendering() -> None:
     line = render_address_map(
         [
-            HostMention(name="castelblack", address="10.10.20.22"),
-            HostMention(name="winterfell", address="10.10.20.11", domain_controller=True),
+            HostMention(name="castelblack", address="192.0.2.22"),
+            HostMention(name="winterfell", address="192.0.2.11", domain_controller=True),
             HostMention(name="winterfell", domain_controller=True),  # already shown by address
             HostMention(name="meereen", domain_controller=True),
         ]
     )
     assert line == (
-        "ADDRESS MAP (from the asset inventory): 10.10.20.22 = castelblack; "
-        "10.10.20.11 = winterfell [domain controller]; meereen [domain controller]"
+        "ADDRESS MAP (from the asset inventory): 192.0.2.22 = castelblack; "
+        "192.0.2.11 = winterfell [domain controller]; meereen [domain controller]"
     )
     assert render_address_map([]) == ""
     many = [HostMention(name=f"h{i}", address=f"10.0.0.{i}") for i in range(30)]
@@ -197,18 +197,18 @@ async def _empty(_: str) -> list[HostMention]:
 
 async def test_address_map_goes_after_head_before_known_assets_and_survives_failure() -> None:
     async def lookup(_: str) -> list[HostMention]:
-        return [HostMention(name="castelblack", address="10.10.20.22")]
+        return [HostMention(name="castelblack", address="192.0.2.22")]
 
     async def facts(_: str) -> list[MatchedFact]:
         return [
             MatchedFact(
-                entity="10.10.20.22",
+                entity="192.0.2.22",
                 fact_id="1a2b3c4d",
                 role="file_server",
                 statement="files",
                 author="human:j",
                 created_at=datetime(2026, 11, 20, tzinfo=UTC),
-                subject="10.10.20.22",
+                subject="192.0.2.22",
                 subject_kind="ip",
             )
         ]
@@ -216,11 +216,11 @@ async def test_address_map_goes_after_head_before_known_assets_and_survives_fail
     async def boom(_: str) -> list[HostMention]:
         raise RuntimeError("down")
 
-    text = "ledger_id: 12345678 | rows: 900\n" + "row 10.10.20.22\n" * 50
+    text = "ledger_id: 12345678 | rows: 900\n" + "row 192.0.2.22\n" * 50
     out = await with_address_map(with_known_assets(_tool(text), facts), lookup).handler(_Args())
     head, _, rest = out.partition("\n\n")
     assert head == "ledger_id: 12345678 | rows: 900"
-    assert rest.startswith("ADDRESS MAP (from the asset inventory): 10.10.20.22 = castelblack")
+    assert rest.startswith("ADDRESS MAP (from the asset inventory): 192.0.2.22 = castelblack")
     assert out.index("ADDRESS MAP") < out.index("KNOWN ASSETS") < out.index("row 10")
     assert await with_address_map(_tool("result"), boom).handler(_Args()) == "result"
     assert await with_address_map(_tool("result"), _empty).handler(_Args()) == "result"
@@ -231,12 +231,12 @@ async def test_hosts_in_text_uses_only_addresses_and_dc_names_present(deps: Deps
     await kb.upsert_assets(
         ENV,
         [
-            AssetInput(kind=AssetKind.HOST, key="castelblack", ips=["10.10.20.22"]),
+            AssetInput(kind=AssetKind.HOST, key="castelblack", ips=["192.0.2.22"]),
             AssetInput(
                 kind=AssetKind.HOST,
                 key="winterfell",
                 names=["winterfell.north.local"],
-                ips=["10.10.20.11"],
+                ips=["192.0.2.11"],
                 roles=["domain_controller"],
             ),
             AssetInput(
@@ -248,10 +248,10 @@ async def test_hosts_in_text_uses_only_addresses_and_dc_names_present(deps: Deps
         ],
         actor=SYSTEM,
     )
-    text = "src 10.10.20.22 and 10.99.0.1 ; WINTERFELL.north.local logged; castelblack too"
+    text = "src 192.0.2.22 and 10.99.0.1 ; WINTERFELL.north.local logged; castelblack too"
     got = await kb.hosts_in_text(ENV, text)
     assert [(m.name, m.address, m.domain_controller) for m in got] == [
-        ("castelblack", "10.10.20.22", False),
+        ("castelblack", "192.0.2.22", False),
         ("winterfell", None, True),
     ]
     assert await kb.hosts_in_text(ENV, "nothing here") == []
@@ -286,16 +286,16 @@ async def _boom(*_: Any, **__: Any) -> Any:
 def test_host_table_small_environment() -> None:
     table = render_host_table(
         [
-            _asset("winterfell", ["10.10.20.11"], dc=True),
-            _asset("castelblack", ["10.10.20.22", "10.10.20.23"], os="Ubuntu 22.04"),
+            _asset("winterfell", ["192.0.2.11"], dc=True),
+            _asset("castelblack", ["192.0.2.22", "192.0.2.23"], os="Ubuntu 22.04"),
             _asset("noaddr", [], os=None),
         ]
     )
     assert table.splitlines() == [
         "HOSTS (from the asset inventory):",
-        "  castelblack | 10.10.20.22,10.10.20.23 | linux",
+        "  castelblack | 192.0.2.22,192.0.2.23 | linux",
         "  noaddr",
-        "  winterfell | 10.10.20.11 | windows [domain controller]",
+        "  winterfell | 192.0.2.11 | windows [domain controller]",
     ]
     assert render_host_table([]) == ""
 
@@ -325,7 +325,7 @@ async def test_intake_and_planner_context_carry_the_host_table(
             AssetInput(
                 kind=AssetKind.HOST,
                 key="winterfell",
-                ips=["10.10.20.11"],
+                ips=["192.0.2.11"],
                 os="Windows Server 2019",
                 roles=["domain_controller"],
             )
@@ -346,4 +346,4 @@ async def test_intake_and_planner_context_carry_the_host_table(
     finally:
         roles.run_agent = original  # type: ignore[assignment]
     assert len(users) == 2
-    assert all("winterfell | 10.10.20.11 | windows [domain controller]" in u for u in users)
+    assert all("winterfell | 192.0.2.11 | windows [domain controller]" in u for u in users)

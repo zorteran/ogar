@@ -43,7 +43,7 @@ błędne bywały wnioski, pokrycie i luki. Poprawione:
   bilet RC4 dla konta użytkownika wystarcza, semantyka pól 4769.
 
 **LAB (pilot GOAD, Qwen 27B), ten sam brief przed i po:** przed — 2 hipotezy po 3 techniki,
-kerberoasting pominięty mimo biletu w obserwacji, `10.10.20.22` trzykrotnie opisany jako
+kerberoasting pominięty mimo biletu w obserwacji, adres hosta castelblack trzykrotnie opisany jako
 winterfell, fałszywa luka „kontrolery to stacje", wniosek o kompromitacji konta bez dowodu.
 Po — 3 hipotezy, wszystkie `supported`, poprawne hosty, T1047 przy WMI, 0 zapytań po indeksie
 alertów, 2,5 min i 433 tys. tokenów. To jeden przebieg: przebieg pośredni (przed regułą o
