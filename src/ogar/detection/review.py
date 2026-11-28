@@ -64,8 +64,9 @@ async def _alert_counts(
     in scope there or the source cannot be asked. Counts of two sources are never added."""
     name = source or deps.query.primary_of(operation)
     try:
-        targets = ", ".join(deps.query.targets_for(operation, name))
-        known = await deps.query.fields_for(operation, name)
+        # alerts are what is counted here: the alert indices stay in, unlike event queries
+        targets = ", ".join(deps.query.targets_for(operation, name, include_alerts=True))
+        known = await deps.query.fields_for(operation, name, include_alerts=True)
     except (SourceError, BackendError):
         return None
     field = next((f for f in ALERT_RULE_FIELDS if f in known), None)

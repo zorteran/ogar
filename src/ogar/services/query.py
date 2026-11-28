@@ -214,14 +214,36 @@ class QueryService:
         env = self._environments.get(operation.environment)
         return env.primary if env is not None else next(iter(self._backends))
 
-    def targets_for(self, operation: Operation, source: str | None = None) -> list[str]:
-        """Scope index patterns of one source (what FROM may name there)."""
+    def targets_for(
+        self, operation: Operation, source: str | None = None, *, include_alerts: bool = False
+    ) -> list[str]:
+        """Scope index patterns of one source (what FROM may name there).
+
+        Event targets by default: SIEM alert indices hold copies of events, so reading them
+        next to the event indices would double-count. ``include_alerts=True`` returns the whole
+        scope of the source (the alert queue and discovery of alert fields need it)."""
         primary = self.primary_of(operation)
         name = source or primary
-        patterns = operation.scope.patterns_for(name, primary)
+        scope = operation.scope
+        patterns = (
+            scope.patterns_for(name, primary)
+            if include_alerts
+            else scope.event_patterns_for(name, primary)
+        )
         if not patterns:
+            if scope.patterns_for(name, primary):
+                raise SourceError(
+                    f"source {name!r} has only alert indices in the operation scope "
+                    f"({', '.join(scope.patterns_for(name, primary))}); there are no event "
+                    "indices to query"
+                )
             raise SourceError(f"the operation scope has no index patterns for source {name!r}")
         return patterns
+
+    def alert_targets_for(self, operation: Operation, source: str | None = None) -> list[str]:
+        """Alert-index patterns of the scope on one source (empty when it has none)."""
+        primary = self.primary_of(operation)
+        return operation.scope.alert_patterns_for(source or primary, primary)
 
     async def source_infos(self, operation: Operation) -> list[dict[str, Any]]:
         """Name, backend kind and primary flag of the operation's sources (never URLs or keys)."""
@@ -613,11 +635,13 @@ class QueryService:
         return await self._fields(targets, name)
 
     async def fields_for(
-        self, operation: Operation, source: str | None = None
+        self, operation: Operation, source: str | None = None, *, include_alerts: bool = False
     ) -> dict[str, FieldInfo]:
-        """Field caps of the operation's scope on one source (None = the primary source)."""
+        """Field caps of the operation's event targets on one source (None = the primary
+        source); ``include_alerts`` adds the alert indices (their ``kibana.alert.*`` fields)."""
         name = source or self.primary_of(operation)
-        return await self.known_fields(self.targets_for(operation, name), name)
+        targets = self.targets_for(operation, name, include_alerts=include_alerts)
+        return await self.known_fields(targets, name)
 
     def _default_primary(self) -> str:
         return next(iter(self._environments.values())).primary

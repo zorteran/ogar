@@ -63,6 +63,18 @@ def _clean_patterns(value: list[str]) -> list[str]:
     return cleaned
 
 
+#: Index-name prefixes of SIEM alert indices. Alert documents are copies of the events that fired
+#: a rule (same ``event.dataset``, ``host.name``, ``process.*``), so a query over event indices
+#: must not read them too: every such event would be counted twice.
+ALERT_INDEX_PREFIXES: tuple[str, ...] = (".alerts-", ".internal.alerts-", ".siem-signals-")
+
+
+def is_alert_index(pattern: str, prefixes: tuple[str, ...] = ALERT_INDEX_PREFIXES) -> bool:
+    """Is ``pattern`` (``index`` or ``cluster:index``) a SIEM alert index pattern?"""
+    index = pattern.strip().rpartition(":")[2].lstrip("-")
+    return index.startswith(prefixes)
+
+
 class Scope(BaseModel):
     """Operation scope / ROE as code. Everything outside is rejected by the guard."""
 
@@ -106,6 +118,14 @@ class Scope(BaseModel):
         if source is None or source == primary:
             return self.index_patterns
         return self.sources.get(source, [])
+
+    def event_patterns_for(self, source: str | None, primary: str | None = None) -> list[str]:
+        """``patterns_for`` without alert indices: where event queries default to reading."""
+        return [p for p in self.patterns_for(source, primary) if not is_alert_index(p)]
+
+    def alert_patterns_for(self, source: str | None, primary: str | None = None) -> list[str]:
+        """The alert-index patterns of ``patterns_for`` (usable only when named explicitly)."""
+        return [p for p in self.patterns_for(source, primary) if is_alert_index(p)]
 
     def source_names(self, primary: str) -> list[str]:
         """Sources the scope covers, primary first."""

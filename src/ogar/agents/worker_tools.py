@@ -200,7 +200,10 @@ class WorkerContext:
             self.sources = [self.primary]
         self.multi = len(self.sources) > 1
         #: FROM targets of the primary source (the whole scope of a single-source operation)
-        self.source = ", ".join(operation.scope.index_patterns)
+        try:
+            self.source = ", ".join(query.targets_for(operation, self.primary))
+        except SourceError:  # no event indices in scope: every query is rejected anyway
+            self.source = ", ".join(operation.scope.index_patterns)
         #: ledger id (8 hex) -> network session refs found by that call, attached to observations
         self.net_refs: dict[str, list[dict[str, Any]]] = {}
         #: dataset (lower case) -> populated field names from discovery; [] = not known
@@ -282,7 +285,7 @@ class WorkerContext:
         never writes the FROM clause of this tool. Empty list = every pattern of the scope.
         """
         name = source or self.primary
-        patterns = self.operation.scope.patterns_for(name, self.primary)
+        patterns = self.operation.scope.event_patterns_for(name, self.primary)
         if not clusters:
             return self.from_for(name)
         tag = None if name == self.primary else name
