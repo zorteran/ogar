@@ -342,6 +342,9 @@ class AlertGroup(Props):
     ledger_id: str | None = None
     #: error class and message of a failed triage
     error: str | None = None
+    #: the verdict was copied from another operation of the same environment at sync time
+    #: (``operation``, ``mission_id``, ``triaged_at``); cleared when this group is triaged itself
+    inherited_from: dict[str, str | None] | None = None
 
     def dedup_key(self) -> str:
         return alert_group_key(self.kind, self.signature, self.entity)
@@ -414,8 +417,25 @@ class CtiReport(Props):
         return self.sha256
 
 
+class IocEnvSightings(BaseModel):
+    """What the sweeps of one environment found for an indicator (a fact about that
+    environment's data only)."""
+
+    sightings: int = 0
+    sightings_by_instance: dict[str, int] = Field(default_factory=dict)
+    last_sighting: str | None = None
+    #: when the indicator was last swept in this environment
+    last_swept_at: str | None = None
+    #: the operation whose sweep wrote this
+    operation: str | None = None
+
+
 class Ioc(Props):
-    """Indicator with its own lifecycle, separate from hunts and detections."""
+    """Indicator with its own lifecycle, separate from hunts and detections.
+
+    The indicator is instance-wide; ``sightings`` / ``sightings_by_instance`` / ``last_sighting``
+    are those of the latest sweep in any environment and are not to be shown as hits of an
+    environment: ``by_environment`` holds them per environment (``ogar.cti.hits``)."""
 
     ioc_type: Literal["ipv4", "domain", "url", "sha256", "sha1", "md5", "email"]
     value: str
@@ -428,6 +448,8 @@ class Ioc(Props):
     #: the same, per connection (``siem``, ``siem[sonda]``, ``arkime@sonda01``...): the sum above
     #: is only meaningful together with this breakdown
     sightings_by_instance: dict[str, int] = Field(default_factory=dict)
+    #: environment -> what its sweeps found; empty on rows written before this existed
+    by_environment: dict[str, IocEnvSightings] = Field(default_factory=dict)
 
     def dedup_key(self) -> str:
         return f"{self.ioc_type}:{self.value.lower()}"

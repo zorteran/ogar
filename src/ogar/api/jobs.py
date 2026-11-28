@@ -26,6 +26,7 @@ from ogar.dco.baseline import compute_baseline
 from ogar.dco.directory_sync import sync_inventory_from_directory
 from ogar.dco.inventory import InventoryError
 from ogar.detection.engineer import DetectionError, engineer_detection
+from ogar.discovery.job import discover_operation
 from ogar.domain.models import Actor, Operation, TimeRange
 from ogar.hunt import alert_queue, events
 from ogar.hunt.alerts import AlertError
@@ -84,6 +85,13 @@ class DetectionJob(_Body):
     source: _Source | None = None
 
 
+class DiscoveryJob(_Body):
+    """Discovery of the operation's sources (what ``ogar discover -o`` does): data sources,
+    fields, sensors, rules; then the environment's assets are refreshed."""
+
+    kind: Literal["discovery"]
+
+
 class InventorySyncJob(_Body):
     """Host inventory from the configured directories (Active Directory / LDAP); lead role."""
 
@@ -107,7 +115,13 @@ class AlertTriageJob(_Body):
 
 
 JobRequest = Annotated[
-    IocSweepJob | BaselineJob | DetectionJob | InventorySyncJob | AlertSyncJob | AlertTriageJob,
+    IocSweepJob
+    | BaselineJob
+    | DetectionJob
+    | DiscoveryJob
+    | InventorySyncJob
+    | AlertSyncJob
+    | AlertTriageJob,
     Field(discriminator="kind"),
 ]
 
@@ -262,6 +276,23 @@ async def _run_detection(
     }
 
 
+async def _run_discovery(
+    deps: Deps, op: Operation, body: DiscoveryJob, actor: Actor
+) -> dict[str, Any]:
+    """``sources``: the discovery summary of every source of the scope (counts and warnings,
+    no per-dataset listing); ``assets``: what the refresh of the environment's assets did."""
+    backends = {name: deps.query.backend_of(name) for name in deps.query.sources_for(op)}
+    if not backends:
+        raise SourceError("no source of this operation is configured on this instance")
+    run = await discover_operation(
+        deps.sessions, backends, op, actor=actor, primary=deps.query.primary_of(op)
+    )
+    return {
+        "sources": {name: s.model_dump(mode="json") for name, s in run.summaries.items()},
+        "assets": {"created": run.assets_created, "updated": run.assets_updated},
+    }
+
+
 async def _run_inventory_sync(
     deps: Deps, op: Operation, body: InventorySyncJob, actor: Actor
 ) -> dict[str, Any]:
@@ -293,6 +324,7 @@ RUNNERS: dict[str, Callable[[Deps, Operation, Any, Actor], Awaitable[dict[str, A
     "ioc_sweep": _run_sweep,
     "baseline": _run_baseline,
     "detection": _run_detection,
+    "discovery": _run_discovery,
     "inventory_sync": _run_inventory_sync,
     "alert_sync": _run_alert_sync,
     "alert_triage": _run_alert_triage,

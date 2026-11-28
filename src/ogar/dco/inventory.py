@@ -9,13 +9,16 @@ from __future__ import annotations
 
 import csv
 import io
+import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ogar.audit import log as audit
+from ogar.db.models import GraphNodeRow, OperationRow
 from ogar.domain.models import Actor, Operation
 from ogar.graphs import store
 from ogar.graphs.kinds import Graph, HostInventory, normalise_host
@@ -46,17 +49,92 @@ def parse_hosts(text: str) -> list[str]:
     return sorted(hosts)
 
 
-async def import_inventory(
-    session: AsyncSession, operation: Operation, path: Path, *, actor: Actor
+@dataclass(frozen=True)
+class FoundInventory:
+    node: GraphNodeRow
+    #: None = the operation's own inventory; else ``{"operation": name, "imported_at": ...}`` of
+    #: the operation of the same environment the inventory was taken from
+    source: dict[str, str | None] | None
+
+
+def _imported_at(node: GraphNodeRow) -> datetime:
+    raw = node.props.get("imported_at")
+    try:
+        at = datetime.fromisoformat(str(raw))
+    except ValueError:
+        return datetime.min.replace(tzinfo=UTC)
+    return at if at.tzinfo else at.replace(tzinfo=UTC)
+
+
+async def find_inventory(session: AsyncSession, operation_scope: str) -> FoundInventory | None:
+    """The host inventory in force for the operation whose id is ``operation_scope``.
+
+    The operation's own inventory (import or directory sync) always wins. Without one, the most
+    recently imported inventory of another operation of the same environment is used, marked
+    through ``source``: the hosts that should report belong to the environment, not to the
+    operation that happened to import them."""
+    own = await store.find_node(
+        session,
+        graph=Graph.ENV,
+        scope=operation_scope,
+        kind="host_inventory",
+        dedup_key="inventory",
+    )
+    if own is not None:
+        return FoundInventory(own, None)
+    try:
+        op_id = uuid.UUID(operation_scope)
+    except ValueError:
+        return None
+    env = (
+        await session.execute(select(OperationRow.environment).where(OperationRow.id == op_id))
+    ).scalar_one_or_none()
+    if env is None:
+        return None
+    siblings = (
+        await session.execute(
+            select(OperationRow.id, OperationRow.name).where(
+                OperationRow.environment == env, OperationRow.id != op_id
+            )
+        )
+    ).all()
+    best: tuple[GraphNodeRow, str] | None = None
+    for sibling_id, name in siblings:
+        node = await store.find_node(
+            session,
+            graph=Graph.ENV,
+            scope=str(sibling_id),
+            kind="host_inventory",
+            dedup_key="inventory",
+        )
+        if node is not None and (best is None or _imported_at(node) > _imported_at(best[0])):
+            best = (node, name)
+    if best is None:
+        return None
+    return FoundInventory(
+        best[0], {"operation": best[1], "imported_at": best[0].props.get("imported_at")}
+    )
+
+
+async def find_inventory_node(session: AsyncSession, operation_scope: str) -> GraphNodeRow | None:
+    """:func:`find_inventory` for callers that only need the node."""
+    found = await find_inventory(session, operation_scope)
+    return None if found is None else found.node
+
+
+async def import_inventory_text(
+    session: AsyncSession, operation: Operation, text: str, *, source: str, actor: Actor
 ) -> int:
-    hosts = parse_hosts(path.read_text(encoding="utf-8"))
+    """Store the operation's own inventory from txt / CSV text (``ogar inventory import`` and
+    the upload endpoint share this). ``source`` is the file name shown as the inventory's origin."""
+    hosts = parse_hosts(text)
     await store.upsert_nodes(
         session,
         graph=Graph.ENV,
         scope=str(operation.id),
         kind="host_inventory",
         items=[
-            HostInventory(hosts=hosts, source=path.name, imported_at=datetime.now(UTC).isoformat())
+            HostInventory(hosts=hosts, source=source, imported_at=datetime.now(UTC).isoformat())
         ],
         classification=operation.classification,
         actor=actor,
@@ -66,11 +144,19 @@ async def import_inventory(
         actor=actor,
         action="inventory.import",
         outcome="ok",
-        object_ref=path.name,
+        object_ref=source,
         operation_id=operation.id,
         detail={"hosts": len(hosts)},
     )
     return len(hosts)
+
+
+async def import_inventory(
+    session: AsyncSession, operation: Operation, path: Path, *, actor: Actor
+) -> int:
+    return await import_inventory_text(
+        session, operation, path.read_text(encoding="utf-8"), source=path.name, actor=actor
+    )
 
 
 @dataclass
@@ -85,9 +171,7 @@ class SourceCoverage:
 async def coverage(session: AsyncSession, operation: Operation) -> list[SourceCoverage]:
     """Per endpoint data source: how much of the inventory reports."""
     scope = str(operation.id)
-    node = await store.find_node(
-        session, graph=Graph.ENV, scope=scope, kind="host_inventory", dedup_key="inventory"
-    )
+    node = await find_inventory_node(session, scope)
     inventory = None if node is None else set(HostInventory.model_validate(node.props).hosts)
     out = []
     for src in await store.nodes(session, graph=Graph.ENV, scope=scope, kind="data_source"):

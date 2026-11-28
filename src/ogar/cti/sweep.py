@@ -14,9 +14,10 @@ from pydantic import BaseModel, Field
 from ogar.agents.deps import Deps
 from ogar.analytics.query_builder import BuildError, EventQuery, Filter, esql_condition
 from ogar.backends.base import BackendError, FieldInfo
+from ogar.cti.hits import attribute_legacy, legacy_attribution
 from ogar.domain.models import Actor, Operation, QueryContext
 from ogar.graphs import store
-from ogar.graphs.kinds import GLOBAL_SCOPE, Graph, Ioc
+from ogar.graphs.kinds import GLOBAL_SCOPE, Graph, Ioc, IocEnvSightings
 from ogar.guard.scope import cluster_in_scope
 from ogar.hunt.service import short
 from ogar.services.events import BatchResult
@@ -334,6 +335,7 @@ async def sweep(
             )
         sweep_sources = [s for s in sweep_sources if s in sources]
     refused: set[str] = set()  # sources where ES|QL across clusters was refused in this sweep
+    checked: set[str] = set()  # indicators a query was really sent for
     for src in sweep_sources:  # every in-scope source is swept on its own connection
         tag = "" if src == primary else f"[{src}]"
         targets = ""
@@ -351,6 +353,7 @@ async def sweep(
                 "their packets were not searched"
             )
         for ioc_type, iocs in active.items():
+            asked = result.queries
             if known is not None:
                 fields = [f for f in FIELDS[ioc_type] if f in known]
                 if not fields:
@@ -374,14 +377,23 @@ async def sweep(
             await _sweep_arkime(
                 deps, ctx, operation, src=src, tag=tag, ioc_type=ioc_type, iocs=iocs, result=result
             )
+            if result.queries > asked:  # at least one query went out for this type
+                checked.update(f"{i.ioc_type}:{i.value.lower()}" for i in iocs)
 
-    await _write_back(deps, operation, result, create_leads)
+    await _write_back(deps, operation, result, create_leads, checked)
     return result
 
 
 async def _write_back(
-    deps: Deps, operation: Operation, result: SweepResult, create_leads: bool
+    deps: Deps,
+    operation: Operation,
+    result: SweepResult,
+    create_leads: bool,
+    checked: set[str],
 ) -> None:
+    """Sightings back onto the indicators: the global fields of the latest sweep (as before) and
+    this environment's own entry. ``checked`` are the keys of every indicator the sweep really
+    asked about: they get ``last_swept_at`` and a count even when it is zero."""
     totals: dict[str, dict[str, Any]] = {}
     for s in result.sightings:
         entry = totals.setdefault(
@@ -392,17 +404,36 @@ async def _write_back(
         by_instance[s.instance] = by_instance.get(s.instance, 0) + s.count
         if s.last_seen and (entry["last"] is None or s.last_seen > entry["last"]):
             entry["last"] = s.last_seen
+    now = datetime.now(UTC).isoformat()
+    environment = operation.environment
     async with deps.sessions() as session, session.begin():
-        for key, entry in totals.items():
-            node = await store.find_node(
-                session, graph=Graph.THREAT, scope=GLOBAL_SCOPE, kind="ioc", dedup_key=key
-            )
+        nodes = {
+            n.dedup_key: n
+            for n in await store.nodes(session, graph=Graph.THREAT, scope=GLOBAL_SCOPE, kind="ioc")
+        }
+        attribution = await legacy_attribution(session)
+        for key in sorted(checked | set(totals)):
+            node = nodes.get(key)
             if node is None:
                 continue
             ioc = Ioc.model_validate(node.props)
-            ioc.sightings = entry["count"]
-            ioc.sightings_by_instance = entry["by_instance"]
-            ioc.last_sighting = entry["last"] or datetime.now(UTC).isoformat()
+            # an old row holds one global count: keep it for the environment that produced it
+            ioc.by_environment = ioc.by_environment or attribute_legacy(ioc, key, attribution)
+            hit = totals.get(key)
+            before = ioc.by_environment.get(environment)
+            ioc.by_environment[environment] = IocEnvSightings(
+                sightings=hit["count"] if hit else 0,
+                sightings_by_instance=hit["by_instance"] if hit else {},
+                last_sighting=(hit["last"] or now)
+                if hit
+                else (before.last_sighting if before else None),
+                last_swept_at=now,
+                operation=operation.name,
+            )
+            if hit:
+                ioc.sightings = hit["count"]
+                ioc.sightings_by_instance = hit["by_instance"]
+                ioc.last_sighting = hit["last"] or now
             await store.set_props(session, node, ioc)
     if not create_leads or not totals:
         return

@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from ogar.db.session import SessionFactory
+from ogar.dco.inventory import find_inventory
 from ogar.domain.models import SYSTEM, Actor, Operation
 from ogar.graphs import store
 from ogar.graphs.kinds import Graph, normalise_host
@@ -33,10 +34,11 @@ async def collect_assets(sessions: SessionFactory, operation: Operation) -> list
                 "data_source",
                 "sensor",
                 "key_terrain",
-                "host_inventory",
                 "host_addresses",
             )
         }
+        found = await find_inventory(session, scope)
+        nodes["host_inventory"] = [] if found is None else [found.node]
     for node in nodes["data_source"]:
         seen = {"dataset": str(node.props.get("dataset", node.dedup_key))}
         out += [a for h in node.props.get("reporting_hosts", []) if (a := _host_or_ip(h, seen))]

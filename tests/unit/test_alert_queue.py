@@ -185,6 +185,170 @@ async def test_triaged_group_reopens_only_with_newer_alerts_after_the_cooldown(
     assert after[(LSASS, "winterfell")].props.state == "triaged"
 
 
+# ------------------------------------------------------------------ list order, inheritance, related
+
+
+async def _sibling_operation(
+    sessions: SessionFactory, operation: Operation, name: str = "op-sibling", env: str = "default"
+) -> Operation:
+    """A second operation on the same SIEM scope (and, by default, the same environment)."""
+    from ogar.db.models import OperationRow
+
+    op = operation.model_copy(update={"id": uuid.uuid4(), "name": name, "environment": env})
+    async with sessions() as session, session.begin():
+        session.add(
+            OperationRow(
+                id=op.id,
+                name=op.name,
+                phase=op.phase.value,
+                classification=op.classification,
+                scope=op.scope.model_dump(mode="json"),
+                environment=env,
+            )
+        )
+    return op
+
+
+async def test_list_order_open_states_then_severity_then_recency(
+    adeps: Deps, operation: Operation
+) -> None:
+    await alert_queue.sync(adeps, operation, ANALYST, now=NOW)
+    groups = await _groups(adeps, operation)
+    # the critical one is done: it drops below every group that still needs attention
+    await _mark_triaged(adeps, groups[(LSASS, "winterfell")], at=NOW)
+    ordered = [
+        (g.props.signature, g.props.entity)
+        for g in await alert_queue.list_groups(adeps.sessions, operation)
+    ]
+    assert ordered == [
+        (LSASS, "castelblack"),
+        (PS, "castelblack"),
+        ("ET TEST", "10.0.0.5"),
+        (LSASS, "winterfell"),
+    ]
+    # the limit is applied after ordering
+    top = await alert_queue.list_groups(adeps.sessions, operation, limit=1)
+    assert [g.props.signature for g in top] == [LSASS]
+    assert [g.props.state for g in top] == ["new"]
+
+
+async def test_related_groups_share_a_host_and_overlap_in_time(
+    adeps: Deps, operation: Operation
+) -> None:
+    await alert_queue.sync(adeps, operation, ANALYST, now=NOW)
+    everything = await alert_queue.list_groups(adeps.sessions, operation)
+    views = await alert_queue.group_views(adeps.sessions, everything[:1], universe=everything)
+    by = {(v["signature"], v["entity"]): v for v in views}
+    assert set(by) <= {(g.props.signature, g.props.entity) for g in everything}
+    full = {
+        (v["signature"], v["entity"]): v
+        for v in await alert_queue.group_views(adeps.sessions, everything)
+    }
+    # LSASS (min 10-11) and PS (min 13) on castelblack: within the 5-minute slack
+    assert [r["signature"] for r in full[(LSASS, "castelblack")]["related"]] == [PS]
+    assert set(full[(LSASS, "castelblack")]["related"][0]) == {
+        "id",
+        "ref",
+        "signature",
+        "severity",
+        "state",
+        "verdict",
+    }
+    assert full[(LSASS, "winterfell")]["related"] == []
+    assert full[("ET TEST", "10.0.0.5")]["related"] == []
+    # a group is never its own relative, and the slack is bounded
+    _docs(adeps).append(_alert(40, "Late Rule", "castelblack", "low"))
+    await alert_queue.sync(adeps, operation, ANALYST, now=NOW)
+    again = await alert_queue.list_groups(adeps.sessions, operation)
+    rel = alert_queue.related_groups(again)
+    late = next(g for g in again if g.props.signature == "Late Rule")
+    assert late.id not in rel
+
+
+async def test_triage_gets_the_related_true_positive_as_a_fact_not_a_verdict(
+    adeps: Deps, operation: Operation
+) -> None:
+    await alert_queue.sync(adeps, operation, ANALYST, now=NOW)
+    groups = await _groups(adeps, operation)
+    lsass, ps = groups[(LSASS, "castelblack")], groups[(PS, "castelblack")]
+    assert await alert_queue._related_note(adeps, operation, ps.id, NOW) == ""
+    await alert_queue._patch(
+        adeps,
+        lsass.id,
+        state="triaged",
+        verdict="true_positive",
+        verdict_reason="dump of lsass by rundll32 " + "x" * 400,
+        mission_id="m-1",
+        triaged_at=NOW.isoformat(),
+        triaged_last_seen=lsass.props.last_seen,
+    )
+    note = await alert_queue._related_note(adeps, operation, ps.id, NOW + timedelta(hours=1))
+    assert f"Related alert group {LSASS} on the same host and time window" in note
+    assert "triaged as true_positive in mission m-1: dump of lsass" in note
+    assert len(note.split(": ", 1)[1]) <= 300
+    # older than retriage_hours: no longer news
+    assert await alert_queue._related_note(adeps, operation, ps.id, NOW + timedelta(hours=30)) == ""
+    # the verdict itself is never copied
+    assert (await _groups(adeps, operation))[(PS, "castelblack")].props.verdict is None
+
+
+async def test_a_new_group_inherits_a_verdict_nobody_has_outdated(
+    adeps: Deps, operation: Operation, sessions: SessionFactory
+) -> None:
+    await alert_queue.sync(adeps, operation, ANALYST, now=NOW)
+    groups = await _groups(adeps, operation)
+    done = groups[(LSASS, "castelblack")]
+    await alert_queue._patch(
+        adeps,
+        done.id,
+        state="triaged",
+        verdict="true_positive",
+        verdict_reason="real dump",
+        mission_id="m-9",
+        triaged_at=NOW.isoformat(),
+        triaged_last_seen=done.props.last_seen,
+    )
+    other = await _sibling_operation(sessions, operation)
+    result = await alert_queue.sync(adeps, other, ANALYST, now=NOW + timedelta(hours=2))
+    assert (result.new, result.inherited) == (4, 1)
+    mine = (await _groups(adeps, other))[(LSASS, "castelblack")].props
+    assert (mine.state, mine.verdict, mine.verdict_reason) == (
+        "triaged",
+        "true_positive",
+        "real dump",
+    )
+    assert mine.mission_id is None
+    assert mine.inherited_from == {
+        "operation": operation.name,
+        "mission_id": "m-9",
+        "triaged_at": NOW.isoformat(),
+    }
+    others = await _groups(adeps, other)
+    assert others[(PS, "castelblack")].props.state == "new"
+    assert others[(PS, "castelblack")].props.inherited_from is None
+    # an inherited verdict costs no budget
+    assert await alert_queue._day_used(adeps, other, NOW + timedelta(hours=2)) == 0
+    # a different environment never inherits
+    foreign = await _sibling_operation(sessions, operation, name="op-foreign", env="other")
+    async with sessions() as session:
+        assert await alert_queue._inheritable(session, foreign) == {}
+        assert len(await alert_queue._inheritable(session, other)) == 1
+
+
+async def test_newer_alerts_since_the_verdict_keep_the_group_new(
+    adeps: Deps, operation: Operation, sessions: SessionFactory
+) -> None:
+    await alert_queue.sync(adeps, operation, ANALYST, now=NOW)
+    done = (await _groups(adeps, operation))[(LSASS, "castelblack")]
+    await _mark_triaged(adeps, done, at=NOW)
+    _docs(adeps).append(_alert(30, LSASS, "castelblack", "high"))  # after the verdict
+    other = await _sibling_operation(sessions, operation)
+    result = await alert_queue.sync(adeps, other, ANALYST, now=NOW + timedelta(hours=2))
+    assert result.inherited == 0
+    mine = (await _groups(adeps, other))[(LSASS, "castelblack")].props
+    assert (mine.state, mine.verdict, mine.inherited_from) == ("new", None, None)
+
+
 # ------------------------------------------------------------------ queue order and budgets
 
 
@@ -568,6 +732,7 @@ async def test_api_lists_groups_and_runs_both_job_kinds(
         "new": 4,
         "updated": 0,
         "reopened": 0,
+        "inherited": 0,
         "queries": done["result"]["queries"],
         "ledger_ids": [],
         "errors": [],
@@ -579,11 +744,11 @@ async def test_api_lists_groups_and_runs_both_job_kinds(
         "id", "ref", "classification", "created_at", "updated_at", "signature", "kind",
         "entity", "entity_kind", "count", "first_seen", "last_seen", "severity",
         "technique_ids", "state", "mission_id", "verdict", "verdict_reason", "triaged_at",
-        "triaged_last_seen", "ledger_id", "error", "mission",
+        "triaged_last_seen", "ledger_id", "error", "mission", "inherited_from", "related",
     }  # fmt: skip
     assert set(listed[0]) == keys and listed[0]["mission"] is None
-    seen = [g["last_seen"] for g in listed]
-    assert seen == sorted(seen, reverse=True)  # newest last_seen first
+    # severity first (critical, high, high, medium), the sensor alert without severity last
+    assert [g["severity"] for g in listed] == ["critical", "high", "medium", "unknown"]
 
     queue_job = (
         await client.post(f"{base}/jobs", json={"kind": "alert_triage", "limit": 2})

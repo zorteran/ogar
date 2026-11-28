@@ -20,7 +20,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ogar.audit import log as audit
-from ogar.backends.base import BackendError
+from ogar.backends.base import BackendError, SiemBackend
 from ogar.backends.registry import create_siem_backend
 from ogar.config import (
     ArkimeConfig,
@@ -32,7 +32,7 @@ from ogar.config import (
     SourceConfig,
 )
 from ogar.db.models import SourceRow
-from ogar.domain.models import Actor, TimeRange
+from ogar.domain.models import Actor, TimeRange, is_alert_index
 from ogar.services import secretbox
 
 NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
@@ -410,6 +410,19 @@ async def list_views(session: AsyncSession, settings: Settings) -> list[SourceVi
 # ------------------------------------------------------------------ checking a connection
 
 
+class ProbeWarning(BaseModel):
+    """A warning of the probe: ``code`` is stable (a UI translates it), ``text`` is English."""
+
+    code: str
+    text: str
+
+
+class AlertPattern(BaseModel):
+    pattern: str
+    #: documents in the last 30 days; null when they could not be counted
+    doc_count: int | None = None
+
+
 class ProbeResult(BaseModel):
     ok: bool
     error: str | None = None
@@ -420,7 +433,25 @@ class ProbeResult(BaseModel):
     datasets: dict[str, int] = Field(default_factory=dict)
     #: index / data-stream patterns worth offering as a scope, most data first
     patterns: list[str] = Field(default_factory=list)
+    #: SIEM alert indices the key can see (``.alerts-security.alerts-default`` ...), kept apart
+    #: from ``patterns`` because an operation's scope lists them separately; most documents
+    #: first. Empty with a warning (``alert_indices_not_found`` / ``alert_discovery_failed``)
+    #: when none can be found with this key.
+    alert_patterns: list[AlertPattern] = Field(default_factory=list)
+    #: the texts of ``warnings`` (kept for older clients)
     notes: list[str] = Field(default_factory=list)
+    warnings: list[ProbeWarning] = Field(default_factory=list)
+
+    def warn(self, code: str, text: str) -> None:
+        self.warnings.append(ProbeWarning(code=code, text=text))
+        self.notes.append(text)
+
+
+#: where SIEM alerts live (Kibana detection engine, legacy signals); dot-prefixed patterns match
+#: these hidden indices on the read-only ``_resolve/index`` path the transport already allows
+ALERT_PROBE_PATTERNS = [".alerts-*", ".siem-signals-*"]
+#: documents are counted for at most this many alert indices (one discovery each)
+MAX_ALERT_COUNTS = 5
 
 
 def _host_note(url: str) -> str | None:
@@ -451,15 +482,48 @@ def suggest_patterns(indices: list[str]) -> list[str]:
     return [p for p, _ in sorted(out.items(), key=lambda kv: (-kv[1], kv[0]))][:40]
 
 
+async def _probe_alerts(
+    backend: SiemBackend, result: ProbeResult, window: TimeRange
+) -> list[AlertPattern]:
+    """Alert indices the key can see. Never an error: what cannot be found is a warning."""
+    try:
+        report = await backend.discover(ALERT_PROBE_PATTERNS, window)
+    except BackendError as exc:
+        result.warn(
+            "alert_discovery_failed",
+            f"alert indices could not be listed with this key ({str(exc)[:160]})",
+        )
+        return []
+    names = sorted({st.name for st in report.streams if is_alert_index(st.name)})
+    if not names:
+        result.warn(
+            "alert_indices_not_found",
+            "no alert index is visible to this key (none exist, or it lacks the privilege)",
+        )
+        return []
+    counts: dict[str, int | None] = {n: None for n in names}
+    if len(names) == 1:
+        counts[names[0]] = sum(d.doc_count for d in report.datasets)
+    else:
+        for name in names[:MAX_ALERT_COUNTS]:
+            try:
+                one = await backend.discover([name], window)
+            except BackendError:
+                continue
+            counts[name] = sum(d.doc_count for d in one.datasets)
+    ranked = sorted(names, key=lambda n: (-(counts[n] or 0), n))
+    return [AlertPattern(pattern=n, doc_count=counts[n]) for n in ranked]
+
+
 async def probe(cfg: SourceConfig) -> ProbeResult:
     """Ask a source what it is and what the key can see. Read-only by construction: it goes
     through the same backend, with the same (method, path) allowlist, as every query."""
     conn = cfg.siem.opensearch if cfg.siem.backend == "opensearch" else cfg.siem.elastic
     result = ProbeResult(ok=False, backend=cfg.siem.backend)
     if (note := _host_note(conn.url)) is not None:
-        result.notes.append(note)
+        result.warn("public_address", note)
     if not conn.verify_tls:
-        result.notes.append("certificate verification is OFF for this source")
+        result.warn("tls_verification_off", "certificate verification is OFF for this source")
     backend = create_siem_backend(cfg)
     try:
         caps = await backend.capabilities()
@@ -469,13 +533,11 @@ async def probe(cfg: SourceConfig) -> ProbeResult:
             result.remote_clusters = [r.model_dump(mode="json") for r in remotes]
         except BackendError as exc:
             # a plain read key cannot list them on some versions: not an error of the source
-            result.notes.append(
+            needs_monitor = "unauthorized" in str(exc)
+            result.warn(
+                "remote_clusters_need_monitor" if needs_monitor else "remote_clusters_not_visible",
                 "remote clusters are not visible to this key"
-                + (
-                    " (it lacks the cluster privilege 'monitor')"
-                    if "unauthorized" in str(exc)
-                    else ""
-                )
+                + (" (it lacks the cluster privilege 'monitor')" if needs_monitor else ""),
             )
         now = datetime.now(UTC)
         patterns = ["*", *[f"{r['alias']}:*" for r in result.remote_clusters if r.get("alias")]]
@@ -486,7 +548,10 @@ async def probe(cfg: SourceConfig) -> ProbeResult:
         names = [st.name for st in report.streams]
         result.patterns = suggest_patterns(names)
         if not names:
-            result.notes.append("the key sees no indices: check its index privileges")
+            result.warn("no_indices_visible", "the key sees no indices: check its index privileges")
+        result.alert_patterns = await _probe_alerts(
+            backend, result, TimeRange(start=now - timedelta(days=30), end=now)
+        )
         result.ok = True
     except BackendError as exc:
         result.error = str(exc)
