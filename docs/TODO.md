@@ -27,5 +27,7 @@ przenosimy do `CHANGELOG.md` i usuwamy stąd.
 - Krok „Raport" i publikacja / weryfikacja emulacji w panelu „Co dalej" nie mają śladu w danych.
 - Niestabilny test integracyjny `tests/integration/test_ldap.py::test_outages_are_outages_not_refusals`.
 - Trwałe usuwanie operacji z danymi (retencja): osobna decyzja, dziś tylko archiwizacja.
+- Operacja po samym discovery ma już wpisy w ledgerze, więc nie da się jej usunąć, tylko
+  zarchiwizować: rozważyć, czy zapytania discovery mają blokować usuwanie.
 - Utrwalenie mostu `vmbr2` labu pilotażowego w konfiguracji Proxmoksa: czeka na decyzję
   właściciela.
