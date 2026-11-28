@@ -13,8 +13,20 @@ const TACTIC_ORDER = [
   "collection", "command-and-control", "exfiltration", "impact",
 ];
 const LAYERS = ["telemetry", "rules", "hunts", "gaps"];
-const RESULT_TONE = { supported: "red", inconclusive: "amber", refuted: "green", testing: "blue", none: "grey" };
-const RESULT_ICON = { supported: "diamond", inconclusive: "half", refuted: "circle", testing: "dots" };
+// A hunt only "confirms" a technique when an analyst rated one of its findings confirmed.
+const RESULT_TONE = {
+  confirmed: "red", supported_unreviewed: "amber", supported_dismissed: "grey",
+  inconclusive: "amber", refuted: "green", testing: "blue", none: "grey",
+};
+const RESULT_ICON = {
+  confirmed: "diamond", supported_unreviewed: "diamond", supported_dismissed: "blocked",
+  inconclusive: "half", refuted: "circle", testing: "dots",
+};
+const SUPPORTED = ["confirmed", "supported_unreviewed", "supported_dismissed"];
+
+/** Label of a hunt result: the three supported states have their own words, the rest is a verdict. */
+const resultLabel = (result) => (SUPPORTED.includes(result) ? tk("coverage.result", result) : tk("verdict", result));
+const resultBadge = (result) => ui.tag(resultLabel(result), RESULT_TONE[result] || "grey", RESULT_ICON[result] || "dots");
 
 // Remembered scroll of the matrix: the view is rebuilt on every address change.
 const scrollMemory = { op: null, left: 0, top: 0 };
@@ -58,7 +70,7 @@ function bucket(layer, row) {
 const LEGEND = {
   telemetry: [["tel-full", "check", "green"], ["tel-partial", "half", "amber"], ["tel-none", "eyeoff", "violet"], ["tel-na", null, "grey"]],
   rules: [["rule", "check", "green"], ["candidate", "detections", "blue"], ["norule", "circle", "grey"]],
-  hunts: [["h-supported", "diamond", "red"], ["h-inconclusive", "half", "amber"], ["h-refuted", "circle", "green"], ["h-testing", "dots", "blue"], ["h-none", null, "grey"]],
+  hunts: [["h-confirmed", "diamond", "red"], ["h-supported_unreviewed", "diamond", "amber"], ["h-supported_dismissed", "blocked", "grey"], ["h-refuted", "circle", "green"], ["h-inconclusive", "half", "amber"], ["h-testing", "dots", "blue"], ["h-none", null, "grey"]],
   gaps: [["g-many", null, "amber"], ["g-some", null, "amber"], ["g-0", "check", "green"], ["g-off", null, "grey"]],
 };
 
@@ -71,11 +83,9 @@ function legendLabel(id) {
     case "rule": return t("coverage.legend.rule");
     case "candidate": return t("coverage.legend.candidate");
     case "norule": return t("coverage.legend.norule");
-    case "h-supported": return tk("verdict", "supported");
-    case "h-inconclusive": return tk("verdict", "inconclusive");
-    case "h-refuted": return tk("verdict", "refuted");
-    case "h-testing": return tk("verdict", "testing");
-    case "h-none": return tk("verdict", "none");
+    case "h-confirmed": case "h-supported_unreviewed": case "h-supported_dismissed":
+    case "h-inconclusive": case "h-refuted": case "h-testing": case "h-none":
+      return resultLabel(id.slice(2));
     case "g-many": return t("coverage.legend.g_many");
     case "g-some": return t("coverage.legend.g_some");
     case "g-0": return t("coverage.legend.g_0");
@@ -169,8 +179,9 @@ function drawerFor(ctx, row, onClose) {
         [t("coverage.priority"), row.in_focus ? h("span", { class: "mono" }, fmt.num(Math.round(row.priority * 100) / 100)) : null],
         [t("coverage.actors"), row.actors.length ? h("span", { class: "row wrapping" }, row.actors.map((a) => h("span", { class: "chip" }, icon("user"), a))) : null],
         [t("coverage.reports"), row.in_reports ? tn("coverage.in_reports", row.in_reports) : null],
-        [t("coverage.result"), ui.badge("verdict", RESULT_TONE[row.result] ? row.result : "none")],
+        [t("coverage.result"), resultBadge(RESULT_TONE[row.result] ? row.result : "none")],
       ]),
+      SUPPORTED.includes(row.result) ? ui.note(tk("coverage.result_note", row.result), row.result === "supported_dismissed" ? "" : RESULT_TONE[row.result], RESULT_ICON[row.result]) : null,
       section(t("coverage.telemetry"), h("div", { class: "col" },
         familyBlock(t("coverage.host"), row.host), familyBlock(t("coverage.network"), row.network),
         row.unassessed_components.length ? ui.note([t("coverage.unassessed"), " ", row.unassessed_components.join(", ")], "violet", "eyeoff") : null)),
@@ -179,7 +190,7 @@ function drawerFor(ctx, row, onClose) {
         bullet(row.detection_candidates.map((c) => h("li", {}, h("span", { class: "grow wrap" }, c))), t("coverage.no_candidates")),
         row.detection_candidates.length ? h("div", { style: { "margin-top": "6px" } }, h("a", { href: ctx.href("detections") }, t("nav.detections"))) : null,
       ]),
-      section(t("coverage.hunts"), bullet(hunts.map((x) => h("li", {}, h("span", { class: "grow wrap" }, x.title), x.verdict ? ui.badge("verdict", x.verdict) : null)), t("coverage.no_hunts"))),
+      section(t("coverage.hunts"), bullet(hunts.map((x) => h("li", {}, h("span", { class: "grow wrap" }, x.title), x.verdict ? resultBadge(x.verdict) : null)), t("coverage.no_hunts"))),
       section(t("coverage.gaps"), bullet(row.gaps.map((g) => h("li", {}, h("span", { class: "grow wrap" }, gapText(g)))), t("coverage.no_gaps"))),
     ],
   });
@@ -194,7 +205,8 @@ function stats(rows) {
     ui.stat(t("coverage.stat.telemetry"), fmt.num(withTelemetry)),
     ui.stat(t("coverage.stat.rules"), fmt.num(rows.filter((r) => r.rules.length).length)),
     ui.stat(t("coverage.stat.hunted"), fmt.num(rows.filter((r) => r.hunts.length).length)),
-    ui.stat(t("coverage.stat.supported"), fmt.num(rows.filter((r) => r.result === "supported").length), { tone: rows.some((r) => r.result === "supported") ? "red" : null }));
+    ui.stat(t("coverage.stat.awaiting"), fmt.num(rows.filter((r) => r.result === "supported_unreviewed").length), { tone: rows.some((r) => r.result === "supported_unreviewed") ? "amber" : null }),
+    ui.stat(t("coverage.stat.confirmed"), fmt.num(rows.filter((r) => r.result === "confirmed").length), { tone: rows.some((r) => r.result === "confirmed") ? "red" : null }));
 }
 
 // ---------------------------------------------------------------- download of Navigator layers

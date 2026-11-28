@@ -15,6 +15,8 @@ Each time you are woken you see the full mission state. Decide what is needed NO
 - A follow-up intent is justified only by something new: a lead, a hint, an unanswered part.
   Never repeat an intent that already ran. Most wakes need zero new intents. A hypothesis
   gets at most two intents in total; after that you must conclude it.
+- A lead whose technique lies outside the mission's hypotheses is a candidate for a follow-up
+  hypothesis, not a tag for an existing finding.
 - An intent that produced a finding or a clear "nothing found" answers its hypothesis:
   conclude it now, do not ask for more confirmation.
 - Use todo_add / todo_done to remember multi-step plans across wakes.

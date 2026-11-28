@@ -375,5 +375,6 @@ async def test_coverage_does_not_credit_unevidenced_techniques_of_a_supported_hy
         await store.upsert_edges(session, [(finding.id, node.id, "supports")], actor=ANALYST)
     async with deps.sessions() as session:
         rows = {r.technique_id: r for r in await coverage.compute(session, operation)}
-    assert rows["T1059.001"].hunts == ["chain: supported"]
-    assert rows["T1059.001"].result == "supported"
+    # evidenced by a finding, but no analyst has rated it: not "confirmed"
+    assert rows["T1059.001"].hunts == ["chain: supported_unreviewed"]
+    assert rows["T1059.001"].result == "supported_unreviewed"

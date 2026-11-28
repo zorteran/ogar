@@ -44,7 +44,8 @@ from ogar.domain.models import Actor, Operation, QueryContext, TimeRange
 from ogar.graphs.kinds import AssetProfile, explaining_facts
 from ogar.guard import esql_inspect
 from ogar.guard.scope import cluster_in_scope
-from ogar.hunt.service import EvidenceChallenge, HuntError, short
+from ogar.hunt.service import EvidenceChallenge, HuntError, TechniqueNotAllowed, short
+from ogar.hunt.techniques import AllowedTechniques
 from ogar.knowledge.context import with_address_map, with_known_assets
 from ogar.knowledge.models import HostMention, MatchedFact
 from ogar.services.events import NO_ESQL_BACKEND
@@ -195,6 +196,12 @@ class WorkerContext:
         #: hosts the intent's hypothesis names (set by the worker role); fact matching falls
         #: back to them for a finding recorded without entities
         self.hypothesis_hosts: list[str] = []
+        #: the closed list of technique ids a finding of this intent may carry (set by the
+        #: worker role; ``None`` = no hypothesis known, no restriction)
+        self.allowed_techniques: AllowedTechniques | None = None
+        #: ids the worker tagged outside that list and was sent back for; attached to the next
+        #: finding as ``suggested_techniques`` when it no longer carries them
+        self.dropped_techniques: list[str] = []
         self.deps = deps
         self.operation = operation
         self.mission_id = mission_id
@@ -644,10 +651,44 @@ class FindingArgs(BaseModel):
     )
 
 
+def finding_args_for(allowed: AllowedTechniques | None) -> type[BaseModel]:
+    """``FindingArgs`` whose ``technique_ids`` is limited to the closed list of the intent's
+    hypothesis: an enum in the JSON schema while the list is short, the list in the description
+    otherwise. The service enforces the list either way."""
+    if allowed is None:
+        return FindingArgs
+    if not allowed.ids:
+        text = "Leave empty: this hypothesis names no technique."
+        return create_model(
+            "FindingArgs",
+            __base__=FindingArgs,
+            technique_ids=(list[str], Field(default_factory=list, description=text)),
+        )
+    enum = allowed.enum()
+    extra: dict[str, Any] | None = {"items": {"type": "string", "enum": enum}} if enum else None
+    return create_model(
+        "FindingArgs",
+        __base__=FindingArgs,
+        technique_ids=(
+            list[str],
+            Field(
+                default_factory=list,
+                description="ATT&CK IDs, only from the allowed list: " + allowed.describe(),
+                json_schema_extra=extra,
+            ),
+        ),
+    )
+
+
 class LeadArgs(BaseModel):
     text: str = Field(
         max_length=NOTE_CHARS,
         description="Something worth a separate look, outside this intent. 1-2 sentences.",
+    )
+    technique_id: str | None = Field(
+        default=None,
+        description="ATT&CK ID the lead is about, e.g. T1047 when you saw its evidence "
+        "outside this intent's techniques.",
     )
 
 
@@ -1584,18 +1625,30 @@ def build_worker_tools(ctx: WorkerContext, profile: str) -> list[Tool]:
                 explained_by=explaining_facts(techniques, matched),
                 link_observation=args.link_observation,
                 challenge=ctx.may_challenge("finding", said),
+                suggested_techniques=[t for t in ctx.dropped_techniques if t not in techniques],
             )
         except EvidenceChallenge as exc:
             ctx.mark_challenged("finding", said)
             raise ToolError(str(exc)) from exc
+        except TechniqueNotAllowed as exc:
+            ctx.dropped_techniques = list(dict.fromkeys([*ctx.dropped_techniques, *exc.outside]))
+            raise ToolError(str(exc)) from exc
         except HuntError as exc:
             raise ToolError(str(exc)) from exc
+        ctx.dropped_techniques = []
         return f"finding recorded, id: {short(node_id)}"
 
     async def record_lead(args: LeadArgs) -> str:
-        node_id = await hunt.record_lead(
-            ctx.mission_id, text=args.text, actor=ctx.actor, source=f"intent:{short(ctx.intent_id)}"
-        )
+        try:
+            node_id = await hunt.record_lead(
+                ctx.mission_id,
+                text=args.text,
+                actor=ctx.actor,
+                source=f"intent:{short(ctx.intent_id)}",
+                technique_id=args.technique_id,
+            )
+        except HuntError as exc:
+            raise ToolError(str(exc)) from exc
         return f"lead recorded, id: {short(node_id)}"
 
     async def record_gap(args: GapArgs) -> str:
@@ -1770,7 +1823,7 @@ def build_worker_tools(ctx: WorkerContext, profile: str) -> list[Tool]:
         Tool(
             "record_finding",
             "Record confirmed malicious/suspicious activity. Needs observation ids.",
-            FindingArgs,
+            finding_args_for(ctx.allowed_techniques),
             record_finding,
         ),
         Tool("record_lead", "Record something worth a separate hunt.", LeadArgs, record_lead),

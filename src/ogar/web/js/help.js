@@ -20,7 +20,7 @@ export const HELP = {
   ledger: { steps: 3, terms: 3 },
   actions: { steps: 3, terms: 3 },
   detections: { steps: 3, terms: 3 },
-  coverage: { steps: 3, terms: 4 },
+  coverage: { steps: 3, terms: 5 },
   environment: { steps: 3, terms: 4 },
   knowledge: { steps: 3, terms: 3 },
   intel: { steps: 3, terms: 3 },

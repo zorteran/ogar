@@ -34,6 +34,10 @@ NO_SUMMARY = {
 }
 STATUS_PL = {"supported": "potwierdzona", "refuted": "odrzucona", "inconclusive": "nierozstrzygnięta",
              "open": "otwarta", "testing": "w toku"}  # fmt: skip
+#: hunt result of a technique in the coverage table (an analyst-rated finding = "potwierdzona")
+RESULT_PL = {"confirmed": "potwierdzona (finding oceniony)", "supported_unreviewed": "do oceny",
+             "supported_dismissed": "odrzucone przez analityka", "refuted": "odrzucona",
+             "inconclusive": "nierozstrzygnięta", "testing": "w toku", "none": "brak"}  # fmt: skip
 
 
 class OperationFacts:
@@ -112,7 +116,9 @@ async def gather(deps: Deps, operation: Operation) -> OperationFacts:
             ).scalars()
         )
         facts.checklist = await phases.checklist(session, operation)
-        facts.coverage = await coverage.compute(session, operation, only_focus=True)
+        facts.coverage = await coverage.compute(
+            session, operation, only_focus=True, reviews=deps.reviews
+        )
         facts.sensors = [
             n.props
             for n in await store.nodes(
@@ -326,7 +332,7 @@ async def final_report(deps: Deps, operation: Operation) -> str:
         *[
             f"| {r.technique_id} {r.name} | {'tak' if r.host.available else ('NIE' if r.host.required else '—')} "
             f"| {'tak' if r.network.available else ('NIE' if r.network.required else '—')} "
-            f"| {len(r.rules) + len(r.detection_candidates)} | {r.result} | {'; '.join(r.gaps)} |"
+            f"| {len(r.rules) + len(r.detection_candidates)} | {RESULT_PL.get(r.result, r.result)} | {'; '.join(r.gaps)} |"
             for r in facts.coverage[:40]
         ],
         "",
@@ -388,7 +394,7 @@ async def handover_package(deps: Deps, operation: Operation) -> bytes:
     report = await final_report(deps, operation)
     async with deps.sessions() as session:
         layers = coverage.navigator_layers(
-            await coverage.compute(session, operation), operation.name
+            await coverage.compute(session, operation, reviews=deps.reviews), operation.name
         )
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:

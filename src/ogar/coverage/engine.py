@@ -14,7 +14,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ogar.db.models import GraphNodeRow, MissionRow
 from ogar.domain.models import Operation
 from ogar.graphs import store
-from ogar.graphs.kinds import GLOBAL_SCOPE, Graph, ThreatFocus, technique_covered
+from ogar.graphs.kinds import (
+    GLOBAL_SCOPE,
+    Graph,
+    ThreatFocus,
+    finding_match_key,
+    technique_covered,
+)
+from ogar.knowledge.reviews import ReviewService
 
 TelemetryClass = Literal["host", "network"]
 
@@ -50,7 +57,18 @@ COMPONENTS: dict[str, tuple[TelemetryClass, tuple[str, ...]]] = {
     "Network Share Access": ("network", ("smb",)),
 }
 NETWORK_FAMILIES = ("zeek", "suricata")
-VERDICT_ORDER = {"supported": 4, "refuted": 3, "inconclusive": 2, "testing": 1, "open": 1}
+#: best-result order of a technique across hunts (the hunt result is read-time, see
+#: ``hunt_result_for``): only an analyst-rated finding makes a technique "confirmed"
+VERDICT_ORDER = {
+    "confirmed": 6,
+    "supported_unreviewed": 5,
+    "supported_dismissed": 4,
+    "refuted": 3,
+    "inconclusive": 2,
+    "testing": 1,
+    "open": 1,
+}
+SUPPORTED_STATES = ("confirmed", "supported_unreviewed", "supported_dismissed")
 
 
 class Telemetry(BaseModel):
@@ -71,7 +89,9 @@ class CoverageRow(BaseModel):
     rules: list[str] = Field(default_factory=list)
     detection_candidates: list[str] = Field(default_factory=list)
     hunts: list[str] = Field(default_factory=list)  # "<mission title>: <verdict>"
-    result: str = "none"  # supported | refuted | inconclusive | testing | none
+    #: confirmed | supported_unreviewed | supported_dismissed | refuted | inconclusive |
+    #: testing | none
+    result: str = "none"
     actors: list[str] = Field(default_factory=list)
     in_reports: int = 0
     in_focus: bool = False
@@ -99,8 +119,14 @@ async def get_focus(session: AsyncSession, operation_id: uuid.UUID) -> ThreatFoc
 
 
 async def compute(
-    session: AsyncSession, operation: Operation, *, only_focus: bool = False
+    session: AsyncSession,
+    operation: Operation,
+    *,
+    only_focus: bool = False,
+    reviews: ReviewService | None = None,
 ) -> list[CoverageRow]:
+    """Coverage rows. ``reviews`` supplies the analyst ratings of findings (the same lookup the
+    API and reports use); without it nothing is rated, so no technique is ``confirmed``."""
     op_scope = str(operation.id)
     sources = [
         n.props
@@ -192,6 +218,7 @@ async def compute(
                 supporting.setdefault(dst, []).append(src)
         finding_ids = {f for fs in supporting.values() for f in fs}
         finding_techs: dict[uuid.UUID, list[str]] = {}
+        finding_keys: dict[uuid.UUID, str] = {}
         if finding_ids:
             for f in (
                 (
@@ -205,15 +232,24 @@ async def compute(
                 .all()
             ):
                 finding_techs[f.id] = [str(t) for t in f.props.get("technique_ids", [])]
+                finding_keys[f.id] = finding_match_key(f.props)
+        rated: dict[str, str] = {}
+        if reviews is not None and finding_keys:
+            rated = {
+                key: view.verdict
+                for key, view in (
+                    await reviews.reviews_for(operation.environment, set(finding_keys.values()))
+                ).items()
+            }
         for node in hunt_nodes:
             for tid in node.props.get("technique_ids", []):
                 if node.kind == "hypothesis" and node.mission_id in missions:
-                    status = hunt_status_for(
+                    status = hunt_result_for(
                         tid,
                         node.props.get("technique_ids", []),
                         node.props["status"],
                         [
-                            finding_techs[f]
+                            (finding_techs[f], rated.get(finding_keys[f]))
                             for f in supporting.get(node.id, [])
                             if f in finding_techs
                         ],
@@ -311,6 +347,38 @@ def hunt_status_for(
     return "inconclusive"
 
 
+def hunt_result_for(
+    tid: str,
+    technique_ids: list[str],
+    status: str,
+    findings: list[tuple[list[str], str | None]],
+) -> str:
+    """What a hunt contributes to ONE technique of its hypothesis, as the analyst sees it.
+
+    ``findings`` are the hypothesis' findings as (technique ids, analyst verdict or ``None``).
+    The multi-family rule of ``hunt_status_for`` decides whether a ``supported`` hypothesis
+    credits the technique at all; then the findings carrying it (equal, sub-technique or
+    parent; a finding without technique ids of a single-family hypothesis counts too) are read:
+    ``confirmed`` when an analyst rated one ``confirmed``; ``supported_unreviewed`` while one
+    is not rated yet (or none carries it); ``supported_dismissed`` when every one was rated
+    ``false_positive`` or ``benign``. Any other status is passed through unchanged."""
+    base = hunt_status_for(tid, technique_ids, status, [techs for techs, _ in findings])
+    if base != "supported":
+        return base
+    single = len({technique_family(t) for t in technique_ids}) <= 1
+    carrying = [
+        verdict
+        for techs, verdict in findings
+        if (single and not techs)
+        or any(technique_covered(tid, [f]) or technique_covered(f, [tid]) for f in techs)
+    ]
+    if "confirmed" in carrying:
+        return "confirmed"
+    if carrying and all(v in ("false_positive", "benign") for v in carrying):
+        return "supported_dismissed"
+    return "supported_unreviewed"
+
+
 def _priority(row: CoverageRow) -> float:
     """relevance x missing coverage x ability to hunt it now (key terrain joins in stage 5)."""
     relevance = len(row.actors) + 2 * row.in_reports + (1 if row.in_focus else 0)
@@ -345,7 +413,14 @@ def navigator_layers(rows: list[CoverageRow], operation_name: str) -> dict[str, 
     """Four layers: telemetry, rules, hunts, gaps (focus techniques that are not covered)."""
     tele_colors = {0: "#d9534f", 1: "#f0ad4e", 2: "#5cb85c"}
     hunt_colors = {
-        "supported": "#d9534f", "refuted": "#5cb85c", "inconclusive": "#f0ad4e", "testing": "#5bc0de",
+        "confirmed": "#d9534f", "supported_unreviewed": "#e8833a", "supported_dismissed": "#8e8e93",
+        "refuted": "#5cb85c", "inconclusive": "#f0ad4e", "testing": "#5bc0de",
+    }  # fmt: skip
+    hunt_labels = {
+        "confirmed": "confirmed (analyst-rated finding)",
+        "supported_unreviewed": "supported, awaiting review",
+        "supported_dismissed": "supported, findings dismissed",
+        "refuted": "refuted", "inconclusive": "inconclusive", "testing": "testing",
     }  # fmt: skip
     telemetry = [
         {
@@ -409,7 +484,7 @@ def navigator_layers(rows: list[CoverageRow], operation_name: str) -> dict[str, 
         "rules": _layer(f"{operation_name} - rules", "Enabled rules and OGAR candidates", rules,
                         [("enabled rule", "#5cb85c"), ("candidate only", "#5bc0de")]),
         "hunts": _layer(f"{operation_name} - hunts", "Hunt verdicts", hunts,
-                        [(k, v) for k, v in hunt_colors.items()]),
+                        [(hunt_labels[k], v) for k, v in hunt_colors.items()]),
         "gaps": _layer(f"{operation_name} - gaps", "Relevant techniques lacking telemetry, rule or hunt", gaps,
                        [("no telemetry", "#d9534f"), ("telemetry but no rule/hunt", "#f0ad4e")]),
     }  # fmt: skip
@@ -427,7 +502,7 @@ def propose_missions(rows: list[CoverageRow], limit: int = 10) -> list[ProposedM
     """Missions from coverage gaps, highest priority first. Deterministic."""
     out: list[ProposedMission] = []
     for row in rows:
-        if not row.in_focus or row.priority <= 0 or row.result in ("supported", "refuted"):
+        if not row.in_focus or row.priority <= 0 or row.result in (*SUPPORTED_STATES, "refuted"):
             continue
         datasets = row.host.datasets + row.network.datasets
         relevance = []

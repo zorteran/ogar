@@ -1280,7 +1280,9 @@ async def operation_coverage(
     deps = _deps(request)
     op = await _operation(deps, operation_id)
     async with deps.sessions() as session:
-        rows = await coverage_engine.compute(session, op, only_focus=not all_techniques)
+        rows = await coverage_engine.compute(
+            session, op, only_focus=not all_techniques, reviews=deps.reviews
+        )
     return [r.model_dump() for r in rows[:limit]]
 
 
@@ -2417,7 +2419,7 @@ async def operation_coverage_layers(request: Request, operation_id: uuid.UUID) -
     deps = _deps(request)
     op = await _operation(deps, operation_id)
     async with deps.sessions() as session:
-        rows = await coverage_engine.compute(session, op, only_focus=False)
+        rows = await coverage_engine.compute(session, op, only_focus=False, reviews=deps.reviews)
     return coverage_engine.navigator_layers(rows, op.name)
 
 
