@@ -105,9 +105,11 @@ async def run_intake(deps: Deps, operation: Operation, mission_id: uuid.UUID) ->
         nonlocal created
         claim = " ".join(args.technique_ids) or args.statement[:80]
         # hard rule: a hypothesis is about one technique family, so its verdict and the
-        # coverage credit are about that technique; a chain is several hypotheses
+        # coverage credit are about that technique; a chain is several hypotheses.
+        # Alert triage is exempt: its one hypothesis is "this alert is a true positive" and
+        # carries the rule's own techniques (coverage still credits only evidenced ones).
         families = {t.strip().upper().split(".", 1)[0] for t in args.technique_ids}
-        if len(families) > 1:
+        if len(families) > 1 and mission.input_kind != "alert":
             raise ToolError(
                 "one hypothesis per technique; propose a separate hypothesis for each of: "
                 f"{', '.join(args.technique_ids)}. Each statement must predict only what "

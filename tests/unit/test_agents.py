@@ -623,3 +623,43 @@ async def test_intake_rejects_a_multi_family_hypothesis_and_accepts_one_per_tech
         h.props["technique_ids"][0] for h in hyps
     } == set(chain)
     assert len(hyps) == 3 and result.terminal_tool == "done"
+
+
+async def test_intake_keeps_the_rule_techniques_of_an_alert_in_one_hypothesis(
+    deps: Deps, operation: Operation, tmp_path: Any
+) -> None:
+    """Alert triage: one hypothesis ("the alert is a true positive") with the rule's techniques."""
+    import json
+
+    from ogar.attack.stix_loader import load_bundle
+    from ogar.domain.models import SYSTEM
+
+    objs = [
+        {
+            "type": "attack-pattern", "id": f"attack-pattern--y{i}", "name": tid,
+            "external_references": [{"source_name": "mitre-attack", "external_id": tid}],
+        }
+        for i, tid in enumerate(["T1003", "T1218"])
+    ]  # fmt: skip
+    path = tmp_path / "extra.json"
+    path.write_text(json.dumps({"type": "bundle", "id": "bundle--2", "objects": objs}))
+    async with deps.sessions() as session, session.begin():
+        await load_bundle(session, path, classification="JAWNE", actor=SYSTEM)
+    deps.llm = ScriptedLLM(
+        [
+            call(
+                "propose_hypothesis",
+                statement="If the alert is a true positive, zeek.connection shows the flow",
+                technique_ids=["T1003", "T1218"],
+                data_sources=["zeek.connection"],
+                traffic={"direction": "east-west"},
+            ),
+            call("done"),
+        ]
+    )
+    mission = await deps.hunt.create_mission(
+        operation, title="Alert: x", input_text="alert x", input_kind="alert", actor=ANALYST
+    )
+    result = await roles.run_intake(deps, operation, mission.id)
+    assert all(s.ok for s in result.steps if s.kind == "tool")
+    assert len((await deps.hunt.snapshot(mission.id)).of("hypothesis")) == 1
