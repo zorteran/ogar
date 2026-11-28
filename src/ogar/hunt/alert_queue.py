@@ -254,9 +254,10 @@ async def list_groups(
 
 
 def related_groups(records: list[GroupRecord]) -> dict[uuid.UUID, list[GroupRecord]]:
-    """Deterministic relation (not a merge): groups with the same entity whose
-    ``[first_seen, last_seen]`` windows overlap within :data:`RELATED_SLACK`. Groups without an
-    entity (``-``) are never related."""
+    """Deterministic relation (not a merge): groups with the same entity that started or last
+    fired within :data:`RELATED_SLACK` of each other. Plain window overlap is not enough: a
+    rule that fires for days on a host overlaps everything there. Groups without an entity
+    (``-``) are never related."""
     by_entity: dict[str, list[GroupRecord]] = {}
     for g in records:
         if g.props.entity != "-" and parse_ts(g.props.first_seen) and parse_ts(g.props.last_seen):
@@ -269,8 +270,10 @@ def related_groups(records: list[GroupRecord]) -> dict[uuid.UUID, list[GroupReco
                 b
                 for b in members
                 if b.id != a.id
-                and _when(b.props.first_seen) - RELATED_SLACK <= a_last
-                and a_first - RELATED_SLACK <= _when(b.props.last_seen)
+                and (
+                    abs(_when(b.props.first_seen) - a_first) <= RELATED_SLACK
+                    or abs(_when(b.props.last_seen) - a_last) <= RELATED_SLACK
+                )
             ]
             if near:
                 out[a.id] = near
