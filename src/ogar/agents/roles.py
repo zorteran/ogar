@@ -19,6 +19,7 @@ from ogar.graphs.store import find_node
 from ogar.hunt.service import (
     CLOSED,
     ConclusionChallenge,
+    EvidenceChallenge,
     HuntError,
     Snapshot,
     mission_window,
@@ -253,6 +254,11 @@ class CloseArgs(BaseModel):
         max_length=SUMMARY_CHARS,
         description="2-3 sentences, about 500 characters, for the mission record.",
     )
+    link_observations: list[str] = Field(
+        default_factory=list,
+        description="Only when the summary says one event caused or enabled another, or that an "
+        "account or host was compromised: ids of the observations that show that link.",
+    )
 
 
 def _window_line(window: TimeRange) -> str:
@@ -296,6 +302,8 @@ def render_state(snapshot: Snapshot, *, limit_chars: int = 9000) -> str:
                 lines.append(
                     f"    OBSERVATION {short(obs.id)} ({op['stance']}): {op['text'][:300]}"
                 )
+                if op.get("data_line"):
+                    lines.append(f"      {op['data_line'][:400]}")
         for finding in (f for f in findings if f.props.get("hypothesis_id") == str(hyp.id)):
             fp = finding.props
             lines.append(f"  FINDING {short(finding.id)} [{fp['severity']}] {fp['title']}")
@@ -337,6 +345,8 @@ async def run_planner(
 
     #: (hypothesis, verdict) already sent back once in this planner run
     challenged_verdicts: set[tuple[str, str]] = set()
+    #: texts whose numbers / causal wording were already sent back once (a repeat is accepted)
+    challenged_texts: set[str] = set()
 
     async def conclude(args: ConcludeArgs) -> str:
         key = (args.hypothesis_id, args.verdict)
@@ -348,9 +358,13 @@ async def run_planner(
                 args.reason,
                 PLANNER,
                 challenge=key not in challenged_verdicts,
+                claims_challenge=f"conclude:{args.hypothesis_id}" not in challenged_texts,
             )
         except ConclusionChallenge as exc:
             challenged_verdicts.add(key)
+            raise ToolError(str(exc)) from exc
+        except EvidenceChallenge as exc:
+            challenged_texts.add(f"conclude:{args.hypothesis_id}")
             raise ToolError(str(exc)) from exc
         except HuntError as exc:
             raise ToolError(str(exc)) from exc
@@ -367,7 +381,16 @@ async def run_planner(
 
     async def close(args: CloseArgs) -> str:
         try:
-            await hunt.close_mission(mission_id, args.summary, PLANNER)
+            await hunt.close_mission(
+                mission_id,
+                args.summary,
+                PLANNER,
+                link_observations=args.link_observations,
+                challenge="close" not in challenged_texts,
+            )
+        except EvidenceChallenge as exc:
+            challenged_texts.add("close")
+            raise ToolError(str(exc)) from exc
         except HuntError as exc:
             raise ToolError(str(exc)) from exc
         return "mission closed"
@@ -537,6 +560,7 @@ async def run_worker(
         ]
         recorded = "\n".join(
             f"- observation {short(o.id)} ({o.props['stance']}): {o.props['text'][:400]}"
+            + (f"\n  {o.props['data_line'][:400]}" if o.props.get("data_line") else "")
             for o in mine
         )
         wrap = await run_agent(

@@ -106,6 +106,11 @@ L = {
         "proposals_hint": "Nie są kontekstem dla agentów, dopóki człowiek ich nie zaakceptuje "
         "(`ogar asset fact accept` albo `reject`).",
         "proposed_by": "zaproponował",
+        "warning": "UWAGA",
+        "unsupported": "liczby niepotwierdzone przez dowód",
+        "unlinked": "związek przyczynowy bez obserwacji łączącej",
+        "causal_link": "obserwacja łącząca",
+        "summary_claims": "podsumowanie zamknięcia misji",
         "status": {
             "supported": "POTWIERDZONA", "refuted": "ODRZUCONA", "inconclusive": "NIEROZSTRZYGNIĘTA",
             "open": "otwarta", "testing": "w toku",
@@ -191,6 +196,11 @@ L = {
         "proposals_hint": "They are not context for agents until a human accepts them "
         "(`ogar asset fact accept` or `reject`).",
         "proposed_by": "proposed by",
+        "warning": "WARNING",
+        "unsupported": "numbers not confirmed by the evidence",
+        "unlinked": "causal claim without a linking observation",
+        "causal_link": "linking observation",
+        "summary_claims": "mission closing summary",
         "status": {
             "supported": "SUPPORTED", "refuted": "REFUTED", "inconclusive": "INCONCLUSIVE",
             "open": "open", "testing": "testing",
@@ -232,6 +242,29 @@ async def mission_tokens(deps: Deps, mission_id: uuid.UUID) -> tuple[int, int]:
     return prompt, completion
 
 
+#: observations (with their DATA lines) given to the reporter model, those cited by findings first
+MAX_FACT_OBSERVATIONS = 30
+
+
+def _inline(text: str) -> str:
+    """Text for an inline code span: no backtick may end it early."""
+    return " ".join(text.replace("`", "'").split())
+
+
+def claim_notes(t: dict[str, Any], props: dict[str, Any], *, indent: str = "") -> list[str]:
+    """Visible notes for a node whose text the evidence check flagged: numbers or times that no
+    cited result contains, and a causal claim no observation links."""
+    notes = []
+    if props.get("unsupported_numbers"):
+        notes.append(
+            f"{indent}**{t['warning']}:** {t['unsupported']}: "
+            + ", ".join(f"`{n}`" for n in props["unsupported_numbers"][:12])
+        )
+    if props.get("unlinked_causal_claim"):
+        notes.append(f"{indent}**{t['warning']}:** {t['unlinked']}")
+    return notes
+
+
 def _facts(snapshot: Snapshot) -> str:
     lines = [f"Mission: {snapshot.mission.title}", f"Input: {snapshot.mission.input_text[:500]}"]
     for hyp in snapshot.of("hypothesis"):
@@ -240,6 +273,13 @@ def _facts(snapshot: Snapshot) -> str:
             f"Hypothesis [{p['status']}]: {p['statement']} "
             f"Reason: {clean_text(p.get('conclusion_reason') or '')}"
         )
+    cited = {oid for f in snapshot.of("finding") for oid in f.props.get("observation_ids", [])}
+    observations = sorted(snapshot.of("observation"), key=lambda o: str(o.id) not in cited)
+    for obs in observations[:MAX_FACT_OBSERVATIONS]:
+        p = obs.props
+        lines.append(f"OBSERVATION {p['stance']} {short(obs.id)}: {clean_text(p['text'])[:300]}")
+        if p.get("data_line"):
+            lines.append(f"  {p['data_line'][:400]}")
     for finding in snapshot.of("finding"):
         p = finding.props
         lines.append(
@@ -354,6 +394,10 @@ async def render_report(
     observations = {str(o.id): o for o in snapshot.of("observation")}
     intents = snapshot.of("intent")
 
+    closing_notes = [
+        f"{note} ({t['summary_claims']})"
+        for note in claim_notes(t, await deps.hunt.mission_claims(mission_id))
+    ]
     scope = operation.scope
     own = mission_window(snapshot.mission)
     window = own or TimeRange(start=scope.time_from, end=scope.time_to)
@@ -370,6 +414,8 @@ async def render_report(
         "",
         summary,
         "",
+        *closing_notes,
+        *([""] if closing_notes else []),
         f"## {t['prepare']}",
         "",
         f"**{t['input']}:** {snapshot.mission.input_text}",
@@ -410,6 +456,7 @@ async def render_report(
             "",
             f"**{t['reason']}:** {clean_text(p.get('conclusion_reason') or '') or t['none']}",
             "",
+            *[f"{note}\n" for note in claim_notes(t, p)],
         ]
         # a label next to the verdict, computed by the program: which analyst facts the
         # hypothesis' findings touch. It never changes the verdict (ADR-013, ADR-016).
@@ -445,6 +492,7 @@ async def render_report(
                 out.append(f"  - {t['playbooks']}: {', '.join(ip['playbooks'])}")
             if outcome := clean_text(ip.get("outcome") or ""):
                 out.append(f"  - {outcome}")
+                out += [f"    - {note}" for note in claim_notes(t, ip)]
             for obs in (o for o in observations.values() if o.props["intent_id"] == str(intent.id)):
                 op = obs.props
                 out.append(
@@ -452,6 +500,9 @@ async def render_report(
                     f"{clean_text(op['text'])} "
                     f"(ledger `{short(op['ledger_id'])}`, sha256 `{op['evidence_ref'][:16]}…`)"
                 )
+                if op.get("data_line"):
+                    out.append(f"    - `{_inline(op['data_line'])}`")
+                out += [f"    - {note}" for note in claim_notes(t, op)]
         out.append("")
     out += [f"## {t['act']}", "", f"### {t['findings']}", ""]
     if not findings:
@@ -469,6 +520,7 @@ async def render_report(
             "",
             clean_text(p["description"]),
             "",
+            *[f"{note}\n" for note in claim_notes(t, p)],
             f"- {t['technique']}: {', '.join(p['technique_ids']) or t['none']}",
             f"- {t['entities']}: "
             f"{', '.join(f'`{e}`' for e in clean_entities(p['entities'])) or t['none']}",
@@ -490,6 +542,8 @@ async def render_report(
                 f"- {t['review']}: **{t['verdicts'][review.verdict]}** "
                 f"({review.reviewer}, {review.created_at.date().isoformat()}) - {review.reason}"
             )
+        if p.get("causal_link"):
+            out.append(f"- {t['causal_link']}: `{short(p['causal_link'])}`")
         out.append(f"- {t['evidence']}:")
         for oid in p["observation_ids"]:
             cited_obs = observations.get(oid)
@@ -497,6 +551,8 @@ async def render_report(
                 continue
             row = by_id.get(cited_obs.props["ledger_id"])
             out.append(f"  - `{short(oid)}` {clean_text(cited_obs.props['text'])}")
+            if cited_obs.props.get("data_line"):
+                out.append(f"    - `{_inline(cited_obs.props['data_line'])}`")
             if row is not None:
                 out.append(f"    - sha256 `{row.evidence_ref}`")
                 if row.hit_count is not None:
