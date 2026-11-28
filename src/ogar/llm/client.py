@@ -29,6 +29,10 @@ class LLMError(Exception):
     pass
 
 
+#: a call that hit the total deadline is retried once, not twice: the wait is already long
+MAX_DEADLINE_ATTEMPTS = 2
+
+
 class ToolCall(BaseModel):
     id: str
     name: str
@@ -92,14 +96,24 @@ class OpenAIChatClient:
             body["tools"] = tools
             body["tool_choice"] = "auto"
         last: Exception | None = None
+        deadlines = 0
         for attempt in range(3):
             try:
-                response = await self._http.post("/chat/completions", json=body)
+                # A total deadline, on top of httpx's per-read timeout: a server that keeps the
+                # connection alive without ever answering never trips a read timeout, and one
+                # such call would hold its mission forever.
+                async with asyncio.timeout(self._cfg.timeout_s):
+                    response = await self._http.post("/chat/completions", json=body)
                 if response.status_code >= 500:
                     raise LLMError(f"HTTP {response.status_code}: {response.text[:200]}")
                 if response.status_code >= 400:
                     raise LLMError(f"HTTP {response.status_code}: {response.text[:500]}")
                 return self._parse(response.json())
+            except TimeoutError:
+                last = LLMError(f"no complete response within {self._cfg.timeout_s} s")
+                deadlines += 1
+                if deadlines >= MAX_DEADLINE_ATTEMPTS:
+                    break
             except (httpx.HTTPError, LLMError) as exc:
                 last = exc
                 if isinstance(exc, LLMError) and "HTTP 4" in str(exc):

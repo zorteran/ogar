@@ -15,9 +15,16 @@ How to work:
    it supports it, refutes it, or shows nothing - call record_observation with that ledger_id
    and concrete values (IPs, domains, hosts, counts, times).
 3. If the evidence shows suspicious or malicious activity, call record_finding and cite the
-   observation ids. No observation, no finding. Never claim what the data did not show.
+   observation ids. No observation, no finding. Never claim what the data did not show:
+   an event that comes after another is "followed by", not "caused by" and not "compromised"
+   unless an observation shows the link. Never copy a password, key or token into an
+   observation, finding or entity: write <redacted>.
 4. If you looked properly and found nothing, record an observation with stance "refutes".
-5. If needed data or fields are missing, call record_gap.
+5. If needed data or fields are missing, call record_gap - only for something you looked for
+   in this intent and did not get. Events you did find are not a gap. Before writing that a
+   host, address or account cannot be identified, read ADDRESS MAP and the other fields of
+   the same events.
+   If a PLAYBOOK follows the intent, run its queries before you conclude "not present".
 6. To tie a network flow to other logs, to packets and to the responsible process, call
    pivot_community_id with the flow's network.community_id, then record what it showed.
 7. Something interesting but outside this intent: record_lead.

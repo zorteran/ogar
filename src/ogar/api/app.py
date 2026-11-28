@@ -7,8 +7,10 @@ note, hint, lead triage) - all attributed and audited through the hunt service.
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import logging
+import signal
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
@@ -78,12 +80,32 @@ EVALS_BASELINE = Path("evals/baseline.json")
 ARTIFACT_MAX_BYTES = 512_000
 
 
+def _dump_tasks() -> None:
+    """Log where every asyncio task is waiting. Diagnosis of a mission that stopped moving:
+    `kill -USR1 <pid of ogar serve>` and read the server log."""
+    tasks = asyncio.all_tasks()
+    log.warning("task dump: %d task(s)", len(tasks))
+    for task in tasks:
+        buffer = io.StringIO()
+        task.print_stack(limit=12, file=buffer)
+        log.warning("task %s\n%s", task.get_name(), buffer.getvalue())
+
+
+def _install_task_dump() -> None:
+    signum = getattr(signal, "SIGUSR1", None)
+    if signum is None:  # not on Windows
+        return
+    with suppress(NotImplementedError, RuntimeError, ValueError):
+        asyncio.get_running_loop().add_signal_handler(signum, _dump_tasks)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     async with runtime(get_settings()) as deps:
         app.state.deps = deps
         app.state.tasks = set()
         app.state.jobs = jobs.JobRegistry()
+        _install_task_dump()
         yield
         for task in app.state.tasks:
             task.cancel()

@@ -133,7 +133,8 @@ class LlmConfig(BaseModel):
     context_budget: int = 32_000
     max_tokens: int = 8_000  # generous: thinking models spend output tokens on reasoning
     temperature: float = 0.2
-    timeout_s: int = 600
+    #: total deadline of one chat call (also the per-read timeout); a call is retried once
+    timeout_s: float = 300
     #: extra request-body fields per role, passed through verbatim, e.g.
     #: ``{"reporter": {"reasoning_effort": "none"}}`` for thinking models
     role_params: dict[str, dict[str, Any]] = Field(default_factory=dict)
