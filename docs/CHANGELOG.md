@@ -8,6 +8,23 @@ Testy: 277 jednostkowych/kontraktowych/architektury + 22 integracyjne; ruff i my
 Legenda weryfikacji: **LAB** = sprawdzone na labie z prawdziwym modelem i prawdziwymi usługami;
 **TEST** = tylko testy automatyczne (mock LLM / atrapa API).
 
+## Pętla detekcji zamknięta na pilocie; dwie poprawki z zatwierdzania — 2026-11-28
+
+- **Instancja a środowisko.** Dwie instancje OGAR-a z różną konfiguracją dzieliły jedną bazę;
+  zatwierdzenie akcji na tej, która nie obsługuje środowiska operacji, wykonało ją z jej listami
+  dozwolonych i oznaczyło jako nieudaną. Teraz taka instancja odmawia zgłoszeń i zatwierdzeń
+  (`environment_not_configured`), a akcja zostaje w kolejce.
+- **Weryfikacja emulacji dla reguł progowych.** Endpoint weryfikacji zwracał błąd 500 dla reguły
+  `threshold` w KQL. Reguła jest teraz odtwarzana w ES|QL z własnym progiem i licznością;
+  reguła, której nie da się odtworzyć, albo odrzucone zapytanie dają wynik „nie wykonano",
+  nie „pominięto".
+
+**LAB (pilot GOAD):** ustalenie o sprayu → reguła progowa (indeks `logs-*`, jedna taktyka na
+technikę) → commit do repozytorium reguł i wyłączona reguła w przestrzeni Kibany `ogar`
+(zatwierdzone przez właściciela w bramce) → emulacja sprayu po LDAP na `winterfell`
+(15 nieudanych logowań na 15 kont) → weryfikacja: **detected**, 1 trafienie.
+Odmowa instancji nieobsługującej środowiska: tylko test.
+
 ## Przewodnik w UI: „co dalej", pomoc ekranów, samouczek — 2026-11-28
 
 Uwaga właściciela: „nie wiadomo za bardzo, co tam klikać". Opis: `docs/UX.md` §5g.

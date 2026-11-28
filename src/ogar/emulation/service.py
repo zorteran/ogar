@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import re
 import shlex
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -29,6 +30,7 @@ from ogar.hunt.service import short
 from ogar.services.query import SourceError
 
 EMULATION_RUN = "emulation.run"
+_FIELD = re.compile(r"[A-Za-z_@][A-Za-z0-9_.@]*")
 VERIFIER = Actor(type="system", id="emulation-verify")
 _SHELLS = {
     "sh": ["sh", "-c"],
@@ -250,6 +252,40 @@ async def request_emulation(
     )
 
 
+def verification_query(rule: dict[str, Any], targets: list[str]) -> tuple[QueryLanguage, str]:
+    """The query that replays a stored Kibana rule over the test window.
+
+    ES|QL and EQL rules run as they are. A threshold rule (KQL written by the program) is
+    replayed in ES|QL: the rule's KQL as the filter, counted per threshold field, with the
+    rule's own threshold and cardinality applied - so "detected" means the rule's condition
+    was met, not merely that matching events exist. Raises :class:`EmulationError` for a rule
+    this instance cannot replay."""
+    language = str(rule.get("language", ""))
+    if language in (QueryLanguage.ESQL.value, QueryLanguage.EQL.value):
+        return QueryLanguage(language), str(rule["query"])
+    if rule.get("type") == "threshold" and language == "kuery":
+        threshold = rule.get("threshold") or {}
+        fields = [str(f) for f in threshold.get("field") or []]
+        cardinality = threshold.get("cardinality") or []
+        names = [*fields, *(str(c["field"]) for c in cardinality)]
+        if any(not _FIELD.fullmatch(n) for n in names):
+            raise EmulationError("the threshold rule names a field that cannot be replayed")
+        kql = str(rule["query"]).replace("\\", "\\\\").replace('"', '\\"')
+        stats = ["hits = COUNT(*)", "hosts = VALUES(host.name)"]
+        having = [f"hits >= {int(threshold.get('value', 1))}"]
+        for i, c in enumerate(cardinality):
+            stats.append(f"distinct_{i} = COUNT_DISTINCT({c['field']})")
+            having.append(f"distinct_{i} >= {int(c['value'])}")
+        by = f" BY {', '.join(fields)}" if fields else ""
+        return QueryLanguage.ESQL, (
+            f'FROM {", ".join(targets)} | WHERE KQL("{kql}") '
+            f"| STATS {', '.join(stats)}{by} | WHERE {' AND '.join(having)}"
+        )
+    raise EmulationError(
+        f"a {rule.get('type', '?')} rule in {language or '?'} cannot be replayed for verification"
+    )
+
+
 async def verify(
     deps: Deps,
     operation: Operation,
@@ -294,7 +330,6 @@ async def verify(
             note = "only Elastic rules can be verified against the SIEM (Suricata: check sensor alerts)"
         else:
             rule = json.loads(deps.query.load_blob(rule_blob))
-            language = QueryLanguage(rule["language"])
             # the rule is checked where it was written for: its source and that source's scope
             source = candidate.props.get("source") or deps.query.primary_of(operation)
             try:
@@ -303,14 +338,15 @@ async def verify(
                         f"source {source!r} of the detection is not in the operation scope"
                     )
                 targets = deps.query.targets_for(operation, source)
-            except SourceError as exc:
+                language, text = verification_query(rule, targets)
+            except (SourceError, EmulationError) as exc:
                 note = f"verification not run: {exc}"
                 not_run = True
             else:
                 outcome = await deps.query.run(
                     QueryContext(operation=operation, actor=VERIFIER, mission_id=mission_id),
                     language=language,
-                    text=rule["query"],
+                    text=text,
                     time_range=window,
                     target=",".join(targets) if language is QueryLanguage.EQL else None,
                     analytic=True,
@@ -318,7 +354,9 @@ async def verify(
                 )
                 ledger_id = short(outcome.ledger_id)
                 if not outcome.ok or outcome.evidence_ref is None:
-                    note = f"verification query rejected: {outcome.reason}"
+                    # a query that could not run says nothing about the detection
+                    note = f"verification not run: query rejected: {outcome.reason}"
+                    not_run = True
                 else:
                     _, rows = deps.query.load_rows(outcome.evidence_ref)
                     needles = [e.lower() for e in host.entities] or [host.name.lower()]

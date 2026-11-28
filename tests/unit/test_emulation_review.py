@@ -279,3 +279,36 @@ async def test_a_chain_step_can_keep_its_artifacts_and_the_request_says_so(
     assert kept.params["cleanup"] is None and "Delete" in kept.params["skipped_cleanup"]
     done = await deps.actuator.decide(allowed, kept.id, approve=True, actor=ANALYST)
     assert len(ran) == 3 and "cleanup" not in (done.result or {})
+
+
+def test_verification_query_replays_a_threshold_rule_with_its_own_threshold() -> None:
+    from ogar.backends.base import QueryLanguage
+    from ogar.emulation.service import EmulationError, verification_query
+
+    rule = {
+        "type": "threshold",
+        "language": "kuery",
+        "query": 'event.dataset: "system.security" and event.code: "4625"',
+        "threshold": {
+            "field": ["source.ip"],
+            "value": 10,
+            "cardinality": [{"field": "user.name", "value": 10}],
+        },
+    }
+    language, text = verification_query(rule, ["logs-*"])
+    assert language is QueryLanguage.ESQL
+    assert text.startswith('FROM logs-* | WHERE KQL("event.dataset: \\"system.security\\"')
+    assert "COUNT_DISTINCT(user.name) BY source.ip" in text
+    assert text.endswith("WHERE hits >= 10 AND distinct_0 >= 10")
+    # ES|QL and EQL rules run as written
+    assert verification_query({"language": "esql", "query": "FROM x"}, ["logs-*"]) == (
+        QueryLanguage.ESQL,
+        "FROM x",
+    )
+    # anything else is "not run", never an exception out of the API and never "missed"
+    with pytest.raises(EmulationError, match="cannot be replayed"):
+        verification_query({"type": "query", "language": "kuery", "query": "a: b"}, ["logs-*"])
+    with pytest.raises(EmulationError, match="field"):
+        verification_query(
+            {**rule, "threshold": {"field": ["source.ip | DROP x"], "value": 1}}, ["logs-*"]
+        )
