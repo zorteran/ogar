@@ -629,3 +629,20 @@ async def test_chat_endpoint_returns_structured_follow_up(
         {"kind": "follow_up", "title": "Re-check", "input_text": "Re-run the lateral movement hunt"}
     ]
     assert "failed" in body["reply"] and "follow-up mission is needed" in body["reply"]
+
+
+def test_last_hours_fits_a_rolling_operation_window() -> None:
+    """The scope of a rolling window was resolved an instant before "now": not out of scope."""
+    from datetime import UTC, datetime, timedelta
+
+    from ogar.domain.models import Scope
+    from ogar.hunt.window import resolve_window
+
+    now = datetime(2026, 11, 28, 8, 0, 0, 500, tzinfo=UTC)
+    scope_end = now - timedelta(microseconds=400)
+    scope = Scope(
+        index_patterns=["logs-*"], time_from=scope_end - timedelta(days=7), time_to=scope_end
+    )
+    window = resolve_window(scope, last_hours=14, now=now)
+    assert window is not None and window.end == scope_end
+    assert window.start == scope_end - timedelta(hours=14)

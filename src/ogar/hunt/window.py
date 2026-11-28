@@ -12,6 +12,9 @@ from datetime import UTC, datetime, timedelta
 from ogar.domain.models import Scope, TimeRange
 from ogar.hunt.service import HuntError
 
+#: how far behind "now" a rolling scope window's end may be and still count as "now"
+ROLLING_TOLERANCE = timedelta(seconds=60)
+
 
 def _aware(value: datetime) -> datetime:
     return value if value.tzinfo else value.replace(tzinfo=UTC)
@@ -39,6 +42,10 @@ def resolve_window(
         if last_hours < 1:
             raise HuntError("last_hours must be at least 1")
         end = _aware(now) if now else datetime.now(UTC)
+        # A rolling operation window ends at the "now" of the moment the scope was resolved,
+        # a few microseconds before this "now": the same instant, not a request outside scope.
+        if timedelta(0) < end - scope.time_to <= ROLLING_TOLERANCE:
+            end = scope.time_to
         start = end - timedelta(hours=last_hours)
     else:
         start = _aware(window_from) if window_from else scope.time_from
