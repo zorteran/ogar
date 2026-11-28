@@ -18,19 +18,14 @@ przenosimy do `CHANGELOG.md` i usuwamy stąd.
 
 **Przed pilotem w prawdziwym SOC-u**
 
-1. Ciche zera w ES|QL: ostrzeżenia Elasticsearch w `ResultSummary` i ledgerze; guard odrzuca
-   porównania `==` / `IN` na polach wielowartościowych; wynik z pominiętymi wierszami nie może
-   być podstawą „odrzucono". (S–M)
-2. Blokada misji i kolejki na dedykowanym połączeniu trzymanym przez cały czas pracy; test
-   z pulą; komunikat „kolejka zajęta" w UI. (S)
 3. Liczby, czasy i pary adres–host w obserwacji wypełnia program ze struktury wyniku, model pisze
    tylko interpretację; zdanie przyczynowe w podsumowaniu wymaga obserwacji łączącej. (L)
 4. Technikę ustalenia wybiera kod z zamkniętej listy (playbook, technika hipotezy, reguła alertu);
    pokrycie zalicza tylko ustalenia ocenione przez analityka. (M)
 5. Deduplikacja ustaleń między misjami (technika + host + artefakt + przedział czasu) i znacznik
    znanych śladów emulacji. (M)
-6. Pilot z prawdziwym uwierzytelnianiem (`api.auth: token` albo LDAP), rozdzielenie zgłaszającego
-   i zatwierdzającego, limit równoległych misji z kolejką. Role per operacja: osobno. (M)
+6. Przełączyć pilota na logowanie (`api.auth: token`, konto zakłada właściciel; opis w
+   `docs/DEPLOYMENT.md`); role per operacja. Reszta punktu zrobiona 2026-11-28.
 
 **Następny kwartał**
 

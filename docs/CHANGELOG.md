@@ -8,6 +8,34 @@ Testy: 277 jednostkowych/kontraktowych/architektury + 22 integracyjne; ruff i my
 Legenda weryfikacji: **LAB** = sprawdzone na labie z prawdziwym modelem i prawdziwymi usługami;
 **TEST** = tylko testy automatyczne (mock LLM / atrapa API).
 
+## Po recenzji platformy, tura 1: ciche zera, blokady, model wieloosobowy — 2026-11-28
+
+Recenzja: `docs/reviews/2026-11-28-recenzja-platformy.md`; kolejność prac w `docs/TODO.md`.
+
+- **Ciche zera w ES|QL (pkt 1).** Porównanie `==` na polu wielowartościowym (np.
+  `event.action: ["end","start"]` z Elastic Defend) gubi wiersz, a wynik miał status „ok".
+  Ostrzeżenia Elasticsearch (nagłówki `Warning`) są teraz częścią wyniku: trafiają do ledgera
+  (migracja `0015`), do tekstu dla modelu („wynik NIEPEŁNY") i do UI. Guard odrzuca takie
+  porównania z podpowiedzią (`MV_CONTAINS` / `MATCH` / `find_events`) dla listy znanych pól
+  i dla pól, których nauczył się z ostrzeżeń. Obserwacja „odrzuca" oparta na wyniku
+  z pominiętymi wierszami jest odrzucana.
+- **Blokady doradcze (pkt 2).** Blokada misji i kolejki była zwalniana na innym połączeniu niż
+  to, które ją wzięło, i zostawała w puli. Teraz siedzi na własnym połączeniu bez puli,
+  zamykanym po zakończeniu, także przy błędzie i anulowaniu. Zajęta kolejka alertów zwraca
+  `queue_busy` z informacją, kto ją trzyma, a UI to pokazuje.
+- **Model wieloosobowy (pkt 6, część w kodzie).** Zatwierdzić akcję musi ktoś inny niż
+  zgłaszający (`api.require_second_approver`, domyślnie włączone; przy `api.auth: none`
+  nieegzekwowalne — serwer ostrzega, UI pokazuje stały znacznik). Limit równoległych misji
+  (`engine.max_concurrent_missions`, domyślnie 2) z kolejką FIFO i stanem „w kolejce".
+  `docs/DEPLOYMENT.md`: sekcja „Przed pilotem w SOC-u".
+
+**LAB (pilot):** zapytanie z recenzji (`event.action == "start"`) jest odrzucane z podpowiedzią,
+wersja z `MV_CONTAINS` wykonuje się; po restarcie w `pg_locks` nie ma blokad doradczych.
+**TEST:** test integracyjny blokad na prawdziwym Postgresie z pulą 2 połączeń nie przechodził
+na starym kodzie (3 z 5 przypadków); test integracyjny ostrzeżeń na Elasticsearch 9.3.
+Zatwierdzanie przez drugą osobę i kolejka misji: tylko testy, UI nieoglądane.
+**Zostaje z pkt 6:** przełączenie pilota na logowanie (konto zakłada właściciel), role per operacja.
+
 ## Archiwum i usuwanie operacji, lista operacji jako tabela — 2026-11-28
 
 Pytanie właściciela: „co jeśli chcę usunąć albo zarchiwizować operację? i jest dużo kwadratów”.
