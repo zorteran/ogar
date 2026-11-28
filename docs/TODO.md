@@ -23,8 +23,6 @@ przenosimy do `CHANGELOG.md` i usuwamy stąd.
 
 **Następny kwartał**
 
-7. Triage alertów: deterministyczny wstępny odsiew i łączenie grup w incydent, model tylko dla
-   czołówki; etykieta „zdarzenie potwierdzone" zamiast „prawdziwy". (M)
 8. Bramki jakości detekcji: nakładanie z włączonymi regułami i alertami, zgodność opisu
    z zapytaniem, lista wariantów omijania, deduplikacja alertów. (M)
 9. Pomiar powtarzalności: każdy hunt wzorcowy 5 razy, raport rozrzutu werdyktów; zestaw wzorcowy
@@ -39,6 +37,10 @@ przenosimy do `CHANGELOG.md` i usuwamy stąd.
 12. Procedura aktualizacji i rotacji kluczy, trwały rejestr zadań i historia czatu. (S–M)
 
 **Mniejsze z recenzji**
+
+- Odsiew alertów: werdykt incydentu trafia do wszystkich członków, także gdy część sygnatur
+  opisuje coś innego; sprawdzić trafność na większej próbie. Reguły z logów (`log_rule`) nadal
+  czekają na człowieka.
 
 - Intake zawęża hipotezę do części hostów (np. tylko kontrolery domeny), przez co werdykt
   dotyczy węższego pytania niż zlecenie; ustalenie bywa błędne mimo poprawnej etykiety
@@ -56,7 +58,7 @@ przenosimy do `CHANGELOG.md` i usuwamy stąd.
 
 **Wstrzymane do czasu punktów 1–5 (rada recenzenta, przyjęta):** nowe ekrany i udogodnienia
 (w tym zatwierdzanie wsadowe poniżej), kolejne rodzaje raportów, nowe playbooki pod techniki
-odtwarzane w labie, poluzowanie reguły „wyjaśniony", triage alertów w cronie.
+odtwarzane w labie, poluzowanie reguły „wyjaśniony" jako werdyktu (jako dyspozycja odsiewu weszło w ADR-026), triage alertów w cronie.
 
 ## Z przebiegu end-to-end (2026-11-28), jeszcze otwarte
 

@@ -8,6 +8,34 @@ Testy: 277 jednostkowych/kontraktowych/architektury + 22 integracyjne; ruff i my
 Legenda weryfikacji: **LAB** = sprawdzone na labie z prawdziwym modelem i prawdziwymi usługami;
 **TEST** = tylko testy automatyczne (mock LLM / atrapa API).
 
+## Po recenzji platformy, pkt 7: odsiew alertów i incydenty alertów — 2026-11-28
+
+Decyzja: [ADR-026](adr/ADR-026-odsiew-alertow.md). Rozszerza ADR-022.
+
+- **Odsiew bez modelu.** Przy każdej synchronizacji grupa dostaje dyspozycję wyliczoną przez
+  program, z powodem: `emulation` (zatwierdzona emulacja OGAR-a na hoście w oknie alertu),
+  `known_incident` (zdarzenie ma już werdykt albo ocenę), `expected` (aktywny fakt na hoście
+  obejmuje wszystkie techniki reguły z SIEM-a), `recurring` (co najmniej 20 alertów w co
+  najmniej 12 różnych godzinach), `to_triage` (reszta, uporządkowana punktacją: waga, taktyka,
+  nowość). To nie werdykt: nic nie jest ukrywane ani zamykane, odsianą grupę można ocenić ręcznie.
+- **Incydent alertów.** Grupy jednego hosta, które zaczęły się w odstępie do 10 minut (łańcuch
+  do 60 minut i 12 grup), to jeden incydent i jedna misja modelu; werdykt i wpis audytu dostaje
+  każdy członek. Budżet liczy incydenty. Grupa „tła" nigdy nie skleja incydentu.
+- **Etykiety.** Werdykt jest pokazywany jako „zdarzenie potwierdzone / niepotwierdzone /
+  wyjaśnione / nierozstrzygnięte", a obok druga oś (ocena analityka albo złośliwe / wyjaśnione /
+  nieocenione). Wartości zapisane w bazie bez zmian.
+- UI: widok incydentów z rozwijanymi wierszami, zakładki Do oceny / Odsiane / Ocenione,
+  powód przy odsianej grupie, przycisk „oceń mimo to". CLI: `alerts list --disposition`,
+  `alerts triage-incident`. Nowe ustawienia w sekcji `alerts`.
+
+**LAB (pilot GOAD, Qwen 27B), te same 102 grupy co w recenzji:** 22 incydenty; dyspozycje grup:
+94 do oceny (w tym 77 reguł z logów, których kolejka sama nie bierze), 6 znany incydent, 2 tło.
+Jeden przebieg kolejki: 3 misje, 14 grup z werdyktem (11 potwierdzonych, 3 niepotwierdzone),
+6 minut, ok. 1,17 mln tokenów wejściowych; po nim kolejka reguł detekcji jest pusta. Recenzent
+w 21 minut ocenił 3 grupy. Trafności tych 14 werdyktów nie sprawdzałem ręcznie.
+**Nie wystąpiły na pilocie:** dyspozycje `emulation` (pusta baza akcji) i `expected` (brak
+faktu z technikami) — tylko testy. Zapytanie o godziny przeszło też test na Elasticsearch 9.3.
+
 ## Po recenzji platformy, tura 2: dane obserwacji, techniki, incydenty — 2026-11-28
 
 Punkty 3–5 z `docs/TODO.md`. ADR-024 (technika ustalenia z zamkniętej listy), ADR-025
