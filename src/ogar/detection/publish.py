@@ -14,7 +14,11 @@ from ogar.hunt.service import short
 
 
 class PublishError(Exception):
-    pass
+    """``code`` is machine-readable (the API returns it next to the text)."""
+
+    def __init__(self, message: str, code: str = "publish_invalid") -> None:
+        super().__init__(message)
+        self.code = code
 
 
 async def find_candidate(deps: Deps, mission_id: uuid.UUID, ref: str) -> GraphNodeRow:
@@ -23,7 +27,9 @@ async def find_candidate(deps: Deps, mission_id: uuid.UUID, ref: str) -> GraphNo
     matches = [c for c in snapshot.of("detection_candidate") if c.id.hex.startswith(ref)]
     if len(matches) != 1:
         known = ", ".join(short(c.id) for c in snapshot.of("detection_candidate")) or "(none)"
-        raise PublishError(f"detection candidate {ref!r} not found; known: {known}")
+        raise PublishError(
+            f"detection candidate {ref!r} not found; known: {known}", "candidate_not_found"
+        )
     return matches[0]
 
 
@@ -88,11 +94,12 @@ async def request_publication(
     where = ""
     if kibana_space is not None:
         if p["kind"] != "elastic" or "kibana_rule.json" not in p["artifact_refs"]:
-            raise PublishError("only Elastic rules can be created in Kibana")
+            raise PublishError("only Elastic rules can be created in Kibana", "kibana_not_elastic")
         if kibana_space not in deps.settings.detection.kibana_spaces_allowlist:
             raise PublishError(
                 f"Kibana space {kibana_space!r} is not on the allowlist "
-                f"({deps.settings.detection.kibana_spaces_allowlist or 'empty'})"
+                f"({deps.settings.detection.kibana_spaces_allowlist or 'empty'})",
+                "kibana_space_not_allowed",
             )
         # the rule goes to the Kibana of the source it was written for, never to another one
         primary = deps.query.primary_of(operation)
@@ -104,7 +111,8 @@ async def request_publication(
         if not kibana_url:
             raise PublishError(
                 f"source {source!r} has no Kibana configured (kibana_url): the rule cannot be "
-                "created there, and it is not created in another source's Kibana"
+                "created there, and it is not created in another source's Kibana",
+                "kibana_not_configured",
             )
         where = f" (source {source})" if source != primary else ""
     kind = actions.GITLAB_MR if deps.settings.detection.gitlab.url else actions.REPO_COMMIT

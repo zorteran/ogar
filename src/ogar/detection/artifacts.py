@@ -35,35 +35,62 @@ def slugify(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "_", text).strip("_")[:60] or "rule"
 
 
+#: Enterprise tactics in kill-chain order (``stealth`` is the newer name of defense evasion)
+KILL_CHAIN = (
+    "reconnaissance", "resource-development", "initial-access", "execution", "persistence",
+    "privilege-escalation", "stealth", "defense-evasion", "credential-access", "discovery",
+    "lateral-movement", "collection", "command-and-control", "exfiltration", "impact",
+)  # fmt: skip
+
+
+def primary_tactic(
+    tactics: list[str], known: dict[str, Any], preferred: str | None = None
+) -> str | None:
+    """The one tactic a technique is listed under in a rule: ``preferred`` (a tactic the
+    candidate or finding names) when the technique has it, else the earliest in kill-chain
+    order. Only tactics present in ``known`` count; None when there is none."""
+    usable = [t for t in tactics if t in known]
+    if preferred and preferred in usable:
+        return preferred
+    rank = {name: i for i, name in enumerate(KILL_CHAIN)}
+    return min(usable, key=lambda t: (rank.get(t, len(KILL_CHAIN)), t), default=None)
+
+
 def threat_block(
-    techniques: list[dict[str, Any]], tactics: dict[str, dict[str, str]]
+    techniques: list[dict[str, Any]],
+    tactics: dict[str, dict[str, str]],
+    preferred_tactic: str | None = None,
 ) -> list[dict[str, Any]]:
     """ATT&CK mapping in the detection-rules / Kibana shape, from validated technique nodes.
 
     ``techniques`` are props of threat-graph technique nodes; ``tactics`` maps tactic shortname
-    to ``{"id", "name"}``. Sub-techniques are nested under their parent technique.
+    to ``{"id", "name"}``. Sub-techniques are nested under their parent technique. Every
+    technique appears under ONE tactic (see :func:`primary_tactic`): listing T1078 under four
+    tactics would inflate the rule's coverage.
     """
     by_tactic: dict[str, dict[str, dict[str, Any]]] = {}
     for tech in techniques:
         tid = tech["technique_id"]
         parent_id = tid.split(".")[0]
-        for shortname in tech.get("tactics") or ["unknown"]:
-            entry = by_tactic.setdefault(shortname, {}).setdefault(
-                parent_id,
+        shortname = primary_tactic(list(tech.get("tactics") or []), tactics, preferred_tactic)
+        if shortname is None:
+            continue
+        entry = by_tactic.setdefault(shortname, {}).setdefault(
+            parent_id,
+            {
+                "id": parent_id,
+                "name": tech["name"] if "." not in tid else tech.get("parent_name", parent_id),
+                "reference": f"{ATTACK_URL}/techniques/{parent_id}/",
+            },
+        )
+        if "." in tid:
+            entry.setdefault("subtechnique", []).append(
                 {
-                    "id": parent_id,
-                    "name": tech["name"] if "." not in tid else tech.get("parent_name", parent_id),
-                    "reference": f"{ATTACK_URL}/techniques/{parent_id}/",
-                },
+                    "id": tid,
+                    "name": tech["name"],
+                    "reference": f"{ATTACK_URL}/techniques/{tid.replace('.', '/')}/",
+                }
             )
-            if "." in tid:
-                entry.setdefault("subtechnique", []).append(
-                    {
-                        "id": tid,
-                        "name": tech["name"],
-                        "reference": f"{ATTACK_URL}/techniques/{tid.replace('.', '/')}/",
-                    }
-                )
     out = []
     for shortname, techs in sorted(by_tactic.items()):
         tactic = tactics.get(shortname)

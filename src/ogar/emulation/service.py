@@ -16,6 +16,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from ogar.agents.deps import Deps
+from ogar.audit import log as audit
 from ogar.backends.base import QueryLanguage
 from ogar.config import EmulationHost, Settings
 from ogar.db.models import ActionRequestRow
@@ -38,7 +39,13 @@ _SHELLS = {
 
 
 class EmulationError(Exception):
-    pass
+    """``code`` is machine-readable (the API returns it next to the text): ``host_not_allowed``,
+    ``platform_mismatch``, ``elevation_required``, ``candidate_not_found``, ``test_not_found``,
+    ``argument_invalid`` or the default ``emulation_invalid``."""
+
+    def __init__(self, message: str, code: str = "emulation_invalid") -> None:
+        super().__init__(message)
+        self.code = code
 
 
 def allowed_host(settings: Settings, name: str) -> EmulationHost:
@@ -46,7 +53,8 @@ def allowed_host(settings: Settings, name: str) -> EmulationHost:
     if host is None:
         allowed = ", ".join(h.name for h in settings.emulation.hosts) or "none"
         raise EmulationError(
-            f"host {name!r} is not on the emulation allowlist (allowed: {allowed})"
+            f"host {name!r} is not on the emulation allowlist (allowed: {allowed})",
+            "host_not_allowed",
         )
     return host
 
@@ -118,8 +126,19 @@ def _check_elevation(settings: Settings, test: AtomicTest) -> None:
     if test.elevation_required and not settings.emulation.allow_elevation:
         raise EmulationError(
             "the test needs elevation; OGAR runs such tests only where emulation.allow_elevation "
-            "is set (a lab whose emulation account is an administrator on purpose)"
+            "is set (a lab whose emulation account is an administrator on purpose)",
+            "elevation_required",
         )
+
+
+PREREQ_FLAG = " - HAS PREREQUISITES NOT RUN BY OGAR"
+
+
+def _prerequisites(test: AtomicTest, arguments: dict[str, str] | None) -> dict[str, Any]:
+    """Params entry listing the test's prerequisites (empty dict when it has none)."""
+    if not test.has_prerequisites:
+        return {}
+    return {"prerequisites": test.render_prerequisites(arguments)}
 
 
 async def request_scenario(
@@ -145,16 +164,22 @@ async def request_scenario(
     try:
         test = find_test(load_tests(deps.settings.emulation.atomics_path), test_ref)
         command, cleanup = test.render(arguments)
-    except (LookupError, ValueError) as exc:
-        raise EmulationError(str(exc)) from exc
+    except LookupError as exc:
+        raise EmulationError(str(exc), "test_not_found") from exc
+    except ValueError as exc:
+        raise EmulationError(str(exc), "argument_invalid") from exc
     if host.platform not in test.platforms:
-        raise EmulationError(f"test supports {test.platforms}, host {host.name} is {host.platform}")
+        raise EmulationError(
+            f"test supports {test.platforms}, host {host.name} is {host.platform}",
+            "platform_mismatch",
+        )
     _check_elevation(deps.settings, test)
     return await deps.actuator.request(
         operation,
         kind=EMULATION_RUN,
         summary=f"Scenario: {test.technique_id} '{test.name}' on lab host {host.name}"
         + (" - NO CLEANUP, artifacts stay on the host" if keep_artifacts and cleanup else "")
+        + (PREREQ_FLAG if test.has_prerequisites else "")
         + (f" ({note.strip()[:120]})" if note.strip() else ""),
         params={
             "host": host.name,
@@ -166,6 +191,7 @@ async def request_scenario(
             "test_guid": test.guid,
             "technique_id": test.technique_id,
             "scenario": True,
+            **_prerequisites(test, arguments),
         },
         actor=actor,
     )
@@ -189,16 +215,24 @@ async def request_emulation(
         candidate = await find_candidate(deps, mission_id, candidate_ref)
         test = find_test(load_tests(deps.settings.emulation.atomics_path), test_ref)
         command, cleanup = test.render(arguments)
-    except (PublishError, LookupError, ValueError) as exc:
-        raise EmulationError(str(exc)) from exc
+    except PublishError as exc:
+        raise EmulationError(str(exc), exc.code) from exc
+    except LookupError as exc:
+        raise EmulationError(str(exc), "test_not_found") from exc
+    except ValueError as exc:
+        raise EmulationError(str(exc), "argument_invalid") from exc
     if host.platform not in test.platforms:
-        raise EmulationError(f"test supports {test.platforms}, host {host.name} is {host.platform}")
+        raise EmulationError(
+            f"test supports {test.platforms}, host {host.name} is {host.platform}",
+            "platform_mismatch",
+        )
     _check_elevation(deps.settings, test)
     return await deps.actuator.request(
         operation,
         kind=EMULATION_RUN,
         summary=f"Emulate {test.technique_id} '{test.name}' on lab host {host.name} "
-        f"to validate detection '{candidate.props['title']}'",
+        f"to validate detection '{candidate.props['title']}'"
+        + (PREREQ_FLAG if test.has_prerequisites else ""),
         params={
             "host": host.name,
             "executor": test.executor,
@@ -209,6 +243,7 @@ async def request_emulation(
             "technique_id": test.technique_id,
             "candidate": str(candidate.id),
             "mission": str(mission_id),
+            **_prerequisites(test, arguments),
         },
         actor=actor,
         mission_id=mission_id,
@@ -216,7 +251,12 @@ async def request_emulation(
 
 
 async def verify(
-    deps: Deps, operation: Operation, action: ActionRequestRow, *, grace_s: int = 60
+    deps: Deps,
+    operation: Operation,
+    action: ActionRequestRow,
+    *,
+    grace_s: int = 60,
+    actor: Actor | None = None,
 ) -> EmulationResult:
     """Did the detection see the emulated behaviour? Runs the rule query through the guard over
     the test window and counts hits that involve the test host. Deterministic."""
@@ -308,4 +348,14 @@ async def verify(
             mission_id=mission_id,
         )
         await store.upsert_edges(session, [(node_id, candidate.id, "tests")], actor=VERIFIER)
+        if actor is not None:  # a person asked for the check: it is an action of theirs
+            audit.record(
+                session,
+                actor=actor,
+                action="emulation.verified",
+                outcome=result.verdict,
+                object_ref=f"action_request:{action.id}",
+                operation_id=operation.id,
+                detail={"candidate": str(candidate.id), "hits": result.hits},
+            )
     return result

@@ -18,6 +18,7 @@ from ogar.agents.loop import run_agent
 from ogar.backends.base import QueryLanguage, QueryRequest
 from ogar.db.models import AgentStepRow, QueryLedgerRow, as_utc
 from ogar.domain.models import Operation, TimeRange
+from ogar.emulation.context import mission_report_lines
 from ogar.graphs.kinds import finding_match_key, hypothesis_fact_context
 from ogar.hunt.service import Snapshot, short
 from ogar.knowledge.assessment import assess
@@ -346,6 +347,7 @@ async def build_report(deps: Deps, operation: Operation, mission_id: uuid.UUID) 
     reviews = await deps.reviews.reviews_for(
         operation.environment, [finding_match_key(f.props) for f in findings]
     )
+    emulation_lines = await mission_report_lines(deps, operation, snapshot.mission, findings)
     for finding in findings:
         p = finding.props
         out += [
@@ -366,6 +368,7 @@ async def build_report(deps: Deps, operation: Operation, mission_id: uuid.UUID) 
                     f'"{fact.statement}" ({fact.author}, {fact.created_at.date().isoformat()}, '
                     f"fact {fact.ref}{revoked})"
                 )
+        out += emulation_lines.get(str(finding.id), [])  # OGAR's own emulation: context only
         review = reviews.get(finding_match_key(p))
         if review is not None:
             out.append(
