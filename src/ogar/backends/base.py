@@ -236,6 +236,8 @@ class DiscoveryReport(BaseModel):
     datasets: list[DatasetInfo] = Field(default_factory=list)
     #: how each cluster answered the discovery aggregation (empty = local only / not reported)
     cluster_results: list[ClusterResult] = Field(default_factory=list)
+    #: raw ``host.name`` -> ``host.ip`` values seen in scope (a few per host; unfiltered)
+    host_ips: dict[str, list[str]] = Field(default_factory=dict)
 
 
 @runtime_checkable

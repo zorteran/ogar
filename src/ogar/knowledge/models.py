@@ -87,6 +87,15 @@ class MatchedFact(BaseModel):
     explains_techniques: list[str] = Field(default_factory=list)
 
 
+class HostMention(BaseModel):
+    """A host asset that a text refers to, found by code: by one of its addresses (``address``
+    set, ``name`` is the host owning it) or by its name (``address`` is None)."""
+
+    name: str
+    address: str | None = None
+    domain_controller: bool = False
+
+
 class FactView(BaseModel):
     id: str
     ref: str
@@ -140,6 +149,13 @@ class AssetView(BaseModel):
     seen_in: list[dict[str, Any]]
     origin: str
     classification: str
+    #: machine-derived roles (``Role`` values, e.g. ``domain_controller`` from the directory
+    #: inventory); analyst statements stay facts
+    roles: list[str] = Field(default_factory=list)
+
+    @property
+    def domain_controller(self) -> bool:
+        return Role.DOMAIN_CONTROLLER.value in self.roles
 
 
 class AssetInput(BaseModel):
@@ -151,3 +167,5 @@ class AssetInput(BaseModel):
     ips: list[str] = Field(default_factory=list)
     os: str | None = None
     seen_in: list[dict[str, Any]] = Field(default_factory=list)
+    #: machine-derived roles (``Role`` values); merged as a union on upsert
+    roles: list[str] = Field(default_factory=list)

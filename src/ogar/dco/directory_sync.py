@@ -318,6 +318,7 @@ async def _upsert_assets(
             names=[host] + ([slot.fqdn] if slot.fqdn else []),
             os=slot.os,
             seen_in=[{"dataset": f"directory:{slot.origins[0]}"}],
+            roles=[Role.DOMAIN_CONTROLLER.value] if slot.dc else [],
         )
         for host, slot in sorted(fresh.items())
     ]

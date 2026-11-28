@@ -401,6 +401,8 @@ class AssetRow(Base):
     last_seen: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     #: small free-form dicts, e.g. {"dataset": "zeek.connection", "cluster": "dmz"}; capped
     seen_in: Mapped[list[Any]] = mapped_column(JsonType, default=list)
+    #: machine-derived roles (Role values, e.g. domain_controller from the directory inventory)
+    roles: Mapped[list[Any] | None] = mapped_column(JsonType, default=list)
     origin: Mapped[str] = mapped_column(String(16))  # discovery | import | manual
     classification: Mapped[str] = mapped_column(String(64))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

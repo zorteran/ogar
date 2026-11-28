@@ -7,8 +7,8 @@ from typing import Any
 from ogar.db.session import SessionFactory
 from ogar.domain.models import SYSTEM, Actor, Operation
 from ogar.graphs import store
-from ogar.graphs.kinds import Graph
-from ogar.knowledge.models import AssetInput, AssetKind, Origin
+from ogar.graphs.kinds import Graph, normalise_host
+from ogar.knowledge.models import AssetInput, AssetKind, Origin, Role
 from ogar.knowledge.service import KnowledgeService
 from ogar.knowledge.subjects import parse_ip
 
@@ -29,7 +29,13 @@ async def collect_assets(sessions: SessionFactory, operation: Operation) -> list
     async with sessions() as session:
         nodes = {
             kind: await store.nodes(session, graph=Graph.ENV, scope=scope, kind=kind)
-            for kind in ("data_source", "sensor", "key_terrain", "host_inventory")
+            for kind in (
+                "data_source",
+                "sensor",
+                "key_terrain",
+                "host_inventory",
+                "host_addresses",
+            )
         }
     for node in nodes["data_source"]:
         seen = {"dataset": str(node.props.get("dataset", node.dedup_key))}
@@ -58,7 +64,29 @@ async def collect_assets(sessions: SessionFactory, operation: Operation) -> list
     for node in nodes["host_inventory"]:
         seen = {"dataset": "host_inventory"}
         out += [a for h in node.props.get("hosts", []) if (a := _host_or_ip(h, seen))]
+    _enrich_hosts(out, nodes["host_addresses"], nodes["host_inventory"])
     return out
+
+
+def _enrich_hosts(assets: list[AssetInput], address_nodes: list[Any], inventory: list[Any]) -> None:
+    """Own addresses (from the events' ``host.ip``) and the domain-controller role (from the
+    directory inventory) onto the host assets. Machine-derived: no analyst fact is created."""
+    addresses: dict[str, list[str]] = {}
+    for node in address_nodes:
+        for host, ips in node.props.get("hosts", {}).items():
+            addresses.setdefault(normalise_host(host), []).extend(str(i) for i in ips)
+    controllers = {
+        normalise_host(str(h))
+        for node in inventory
+        for h in node.props.get("domain_controllers", [])
+    }
+    for asset in assets:
+        if asset.kind is not AssetKind.HOST:
+            continue
+        key = normalise_host(asset.key)
+        asset.ips = [*asset.ips, *(i for i in addresses.get(key, []) if i not in asset.ips)]
+        if key in controllers:
+            asset.roles = [*asset.roles, Role.DOMAIN_CONTROLLER.value]
 
 
 async def sync_assets_from_env(

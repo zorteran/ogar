@@ -7,16 +7,18 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from collections.abc import Awaitable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Literal, TypeVar
 
 from pydantic import BaseModel
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ogar.audit import log as audit
 from ogar.backends.base import (
     LOCAL_CLUSTER,
     BackendError,
     DatasetInfo,
+    DiscoveryReport,
     QueryLanguage,
     QueryRequest,
     RemoteClusterInfo,
@@ -30,15 +32,18 @@ from ogar.domain.models import Actor, Operation, TimeRange
 from ogar.graphs import store
 from ogar.graphs.kinds import (
     GLOBAL_SCOPE,
+    MAX_HOST_IPS,
     MAX_REPORTING_HOSTS,
     DataSource,
     DataStream,
     EcsField,
     ExistingRule,
     Graph,
+    HostAddresses,
     Props,
     RemoteCluster,
     Sensor,
+    clean_host_ips,
     normalise_host,
     source_key,
 )
@@ -173,6 +178,36 @@ def _merge_data_source(
         merged.community_id = merged.community_id_ratio >= COMMUNITY_ID_MIN_RATIO
         merged.module = new.module or prior.module
     return merged
+
+
+def host_addresses(report: DiscoveryReport) -> dict[str, list[str]]:
+    """Normalised host name -> own addresses from the report's ``host.ip`` values (loopback,
+    link-local and unspecified dropped, at most MAX_HOST_IPS per host)."""
+    merged: dict[str, list[str]] = {}
+    for name, raw in report.host_ips.items():
+        host = normalise_host(name)
+        if host:
+            merged[host] = clean_host_ips([*merged.get(host, []), *raw])
+    return {h: ips for h, ips in sorted(merged.items()) if ips}
+
+
+async def _put_host_addresses(
+    session: AsyncSession,
+    put: Callable[[str, Sequence[Props]], Awaitable[dict[str, uuid.UUID]]],
+    report: DiscoveryReport,
+    op_scope: str,
+) -> None:
+    """Refresh the operation's ``host_addresses`` node: hosts reported now are replaced, hosts
+    not reported this time (another source, quiet window) keep their earlier addresses."""
+    fresh = host_addresses(report)
+    if not fresh:
+        return
+    node = await store.find_node(
+        session, graph=Graph.ENV, scope=op_scope, kind="host_addresses", dedup_key="addresses"
+    )
+    hosts = {} if node is None else dict(HostAddresses.model_validate(node.props).hosts)
+    hosts.update({h: ips[:MAX_HOST_IPS] for h, ips in fresh.items()})
+    await put("host_addresses", [HostAddresses(hosts=hosts)])
 
 
 async def run_discovery_sources(
@@ -437,6 +472,7 @@ async def run_discovery(
                         provides.append((stream_key, ds.dedup_key()))
 
         source_ids = await put("data_source", sources)
+        await _put_host_addresses(session, put, report, op_scope)
         existing_sensors = {
             n.dedup_key: n.props
             for n in await store.nodes(session, graph=Graph.ENV, scope=op_scope, kind="sensor")
