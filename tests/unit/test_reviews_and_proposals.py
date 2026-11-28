@@ -76,7 +76,7 @@ class Hunt:
         self.deps, self.operation = deps, operation
         self.ledger_id: str | None = None
 
-    async def start(self, title: str = "m") -> Hunt:
+    async def start(self, title: str = "m", hyp_techniques: list[str] | None = None) -> Hunt:
         deps = self.deps
         self.mission = await deps.hunt.create_mission(
             self.operation, title=title, input_text="x", actor=ANALYST
@@ -84,7 +84,8 @@ class Hunt:
         self.hyp_id, _ = await deps.hunt.add_hypothesis(
             self.mission.id,
             statement="s",
-            technique_ids=[],
+            # findings of the hunt may carry T1059 and its sub-techniques (the closed list)
+            technique_ids=["T1059"] if hyp_techniques is None else hyp_techniques,
             data_sources=["zeek.connection"],
             traffic=Traffic(direction="north-south"),
             actor=ANALYST,
@@ -158,8 +159,10 @@ class Hunt:
         await deps.hunt.close_mission(self.mission.id, "closed", ANALYST)
 
 
-async def _hunt(deps: Deps, operation: Operation, title: str = "m") -> Hunt:
-    return await Hunt(deps, operation).start(title)
+async def _hunt(
+    deps: Deps, operation: Operation, title: str = "m", hyp_techniques: list[str] | None = None
+) -> Hunt:
+    return await Hunt(deps, operation).start(title, hyp_techniques)
 
 
 async def _audit(deps: Deps, prefix: str) -> list[AuditLogRow]:

@@ -34,8 +34,9 @@ How to work:
    take every number and time from DATA (a number you computed yourself is sent back).
    One Windows event can be stored in two datasets (for example system.security and
    endpoint.events.security): count it in ONE dataset, do not add the two together.
-   Technique ids of a finding: only what its observations show (WMI execution is T1047, a
-   service ticket request is T1558.003); do not add techniques for what might have happened.
+   Technique ids of a finding: only from the TECHNIQUES list in the intent, and only what its
+   observations show. Evidence of a technique that is not in the list is no tag: record_lead
+   it (with its technique_id) and a new hypothesis can test it.
    You may call several tools in one turn (for example two record_observation calls, or
    record_gap together with finish). Stay within about 8 tool calls: every tool result tells
    you how many steps are left. A typical good run is: one analytic tool -> record_observation

@@ -113,7 +113,9 @@ async def tool_coverage(
 ) -> list[dict[str, Any]]:
     async with deps.sessions() as session:
         op = await operations.get_operation(session, operation)
-        rows = await coverage_engine.compute(session, op, only_focus=only_focus)
+        rows = await coverage_engine.compute(
+            session, op, only_focus=only_focus, reviews=deps.reviews
+        )
     return [
         {
             "technique": f"{r.technique_id} {r.name}",

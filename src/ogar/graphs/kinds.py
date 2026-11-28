@@ -519,6 +519,8 @@ class Intent(Props):
     outcome: str | None = None
     #: names of the hunt playbooks the worker was given (set by the program)
     playbooks: list[str] = Field(default_factory=list)
+    #: ATT&CK ids of those playbooks (set by the program; part of the closed list of finding tags)
+    playbook_techniques: list[str] = Field(default_factory=list)
     #: numbers / times of the outcome that the intent's results do not contain (set by the program)
     unsupported_numbers: list[str] = Field(default_factory=list)
 
@@ -564,6 +566,9 @@ class Finding(Props):
     causal_link: str | None = None
     #: the text claims a causal link / successful compromise and no observation links it
     unlinked_causal_claim: bool = False
+    #: ids the worker tried to tag the finding with that are outside its closed list (STIX-valid
+    #: only). A pointer for the analyst; never used for coverage, assessment, facts or rules.
+    suggested_techniques: list[str] = Field(default_factory=list)
 
     def dedup_key(self) -> str:
         return _digest(self.title)
@@ -592,6 +597,9 @@ class Lead(Props):
     status: Literal["open", "accepted", "rejected"] = "open"
     assignee: str | None = None
     source: str | None = None
+    #: ATT&CK id the lead is about (checked against the local bundle); a candidate for a
+    #: follow-up hypothesis, never a tag on a finding
+    technique_id: str | None = None
 
     def dedup_key(self) -> str:
         return _digest(self.text)

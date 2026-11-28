@@ -1394,7 +1394,13 @@ def coverage_show(
     async def go() -> None:
         async with _db(settings) as sessions, sessions() as session:
             op = await operations.get_operation(session, operation)
-            rows = await coverage.compute(session, op)
+            rows = await coverage.compute(
+                session,
+                op,
+                reviews=ReviewService(
+                    sessions, KnowledgeService(sessions, settings.classification.default)
+                ),
+            )
         shown = rows if all_techniques else [r for r in rows if r.in_focus]
         typer.echo(f"{'technique':11} {'prio':>5} {'host':5} {'net':5} {'rule':4} {'hunt':13} gaps")
         for r in shown[:60]:
@@ -1432,7 +1438,7 @@ def coverage_missions(
         async with runtime(settings) as deps:
             async with deps.sessions() as session:
                 op = await operations.get_operation(session, operation)
-                rows = await coverage.compute(session, op)
+                rows = await coverage.compute(session, op, reviews=deps.reviews)
             proposals = coverage.propose_missions(rows)
             for i, m in enumerate(proposals, 1):
                 typer.echo(f"{i:>2}. [{m.priority:>5}] {m.title}\n      {m.rationale}")

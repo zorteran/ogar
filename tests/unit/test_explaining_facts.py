@@ -211,7 +211,8 @@ async def _supported_hunt(
     techniques: list[str] | None = None,
     conclude: str = "supported",
 ) -> tuple[Hunt, uuid.UUID]:
-    hunt = await _hunt(deps, operation, title)
+    # a technique-less finding needs a technique-less hypothesis (else code assigns its own)
+    hunt = await _hunt(deps, operation, title, [] if techniques == [] else None)
     fid = await hunt.finding(
         f"finding {title}",
         entities or [HOST],

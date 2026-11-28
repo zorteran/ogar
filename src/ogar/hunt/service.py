@@ -62,6 +62,7 @@ from ogar.graphs.kinds import (
 )
 from ogar.hunt.events import EventBus, emit
 from ogar.hunt.evidence_check import ClaimChecker, ClaimReport, HostsLookup
+from ogar.hunt.techniques import AllowedTechniques, allowed_techniques
 
 Verdict = Literal["supported", "refuted", "inconclusive"]
 CLOSED = ("supported", "refuted", "inconclusive")
@@ -94,6 +95,14 @@ def _names(items: list[str] | tuple[str, ...] | set[str], cap: int = _NAME_LIST_
 
 class HuntError(Exception):
     """A rule was violated. The message is written for the agent that caused it."""
+
+
+class TechniqueNotAllowed(HuntError):
+    """A finding tagged with techniques outside the closed list of its hypothesis."""
+
+    def __init__(self, message: str, outside: list[str]) -> None:
+        super().__init__(message)
+        self.outside = outside
 
 
 class ConclusionChallenge(HuntError):
@@ -420,6 +429,54 @@ class HuntService:
                 )
             out.append(tid.strip().upper())
         return out
+
+    async def _allowed_for_hypothesis(
+        self, session: AsyncSession, hypothesis_id: str | None, playbook_techniques: list[str]
+    ) -> AllowedTechniques | None:
+        """The closed list of finding techniques of a hypothesis; ``None`` without one."""
+        if not hypothesis_id:
+            return None
+        node = await store.get_node(session, uuid.UUID(hypothesis_id))
+        if node is None:
+            return None
+        return await allowed_techniques(session, node.props, playbook_techniques)
+
+    async def allowed_techniques_for(
+        self, mission_id: uuid.UUID, intent_id: uuid.UUID
+    ) -> AllowedTechniques | None:
+        """What a worker of this intent may tag a finding with (for its prompt and tool schema)."""
+        async with self._sessions() as session:
+            node = await store.get_node(session, intent_id)
+            if node is None or node.mission_id != mission_id:
+                return None
+            return await self._allowed_for_hypothesis(
+                session,
+                node.props.get("hypothesis_id"),
+                list(node.props.get("playbook_techniques") or []),
+            )
+
+    @staticmethod
+    def _finding_techniques(techniques: list[str], allowed: AllowedTechniques | None) -> list[str]:
+        """Techniques of a finding: inside the hypothesis' closed list, or - when none are given
+        and the hypothesis has one family - the hypothesis' own."""
+        if allowed is None:
+            return techniques
+        outside = [t for t in techniques if t not in allowed.ids]
+        if outside:
+            listing = (
+                f"Allowed: {allowed.describe()}. Choose from these"
+                if allowed.ids
+                else "This hypothesis names no technique: leave technique_ids empty"
+            )
+            raise TechniqueNotAllowed(
+                f"technique(s) {', '.join(outside)} may not tag a finding of this hypothesis. "
+                f"{listing}; if the evidence shows a different technique, record_lead it "
+                "(a new hypothesis will test it) - do not tag it here.",
+                outside,
+            )
+        if not techniques and allowed.single_family():
+            return list(allowed.hypothesis_ids)
+        return techniques
 
     def _event(
         self,
@@ -1230,7 +1287,12 @@ class HuntService:
         self._notify(mission_id, kind)
 
     async def record_playbooks(
-        self, mission_id: uuid.UUID, intent_id: uuid.UUID, names: list[str], actor: Actor
+        self,
+        mission_id: uuid.UUID,
+        intent_id: uuid.UUID,
+        names: list[str],
+        actor: Actor,
+        techniques: list[str] | None = None,
     ) -> None:
         """Remember which playbooks a worker was given (intent props + ``playbook.applied``)."""
         async with self._sessions() as session, session.begin():
@@ -1239,6 +1301,7 @@ class HuntService:
             assert node is not None
             intent = Intent.model_validate(node.props)
             intent.playbooks = list(names)
+            intent.playbook_techniques = sorted({t.strip().upper() for t in techniques or []})
             await store.set_props(session, node, intent)
             self._event(
                 session,
@@ -1444,6 +1507,7 @@ class HuntService:
         explained_by: list[str] | None = None,
         link_observation: str | None = None,
         challenge: bool = False,
+        suggested_techniques: list[str] | None = None,
     ) -> uuid.UUID:
         """Record a finding on observations of this mission. Its title and description are
         compared with the union of what those observations cite (numbers, times) and with a
@@ -1463,9 +1527,18 @@ class HuntService:
             ]
             techniques = await self._check_techniques(session, technique_ids)
             hypothesis_id: str | None = None
+            allowed: AllowedTechniques | None = None
             if intent_id is not None:
                 intent_node = await store.get_node(session, intent_id)
                 hypothesis_id = intent_node.props["hypothesis_id"] if intent_node else None
+                if intent_node is not None:
+                    allowed = await self._allowed_for_hypothesis(
+                        session,
+                        hypothesis_id,
+                        list(intent_node.props.get("playbook_techniques") or []),
+                    )
+            techniques = self._finding_techniques(techniques, allowed)
+            suggested = await self._suggested(session, suggested_techniques, techniques)
             links = await self._valid_links(session, mission_id, [link_observation or ""])
             claimed = f"{clean_text(title)}\n{clean_text(description)}"
             report = await self._claims(session, mission, claimed, observations, causal=True)
@@ -1487,6 +1560,7 @@ class HuntService:
                 entities=clean_entities(entities)[:20],
                 context_facts=list(dict.fromkeys(context_facts or []))[:20],
                 explained_by=list(dict.fromkeys(explained_by or []))[:20],
+                suggested_techniques=suggested,
             )
             # Several workers reach the same conclusion in different words. Findings about
             # (mostly) the same entities are one finding: merge instead of duplicating.
@@ -1506,7 +1580,20 @@ class HuntService:
                 merged.explained_by = sorted(set(merged.explained_by) | set(finding.explained_by))[
                     :20
                 ]
-                merged.technique_ids = sorted(set(merged.technique_ids) | set(techniques))
+                # the union stays inside the closed list of the finding merged into
+                twin_allowed = (
+                    allowed
+                    if merged.hypothesis_id == hypothesis_id
+                    else await self._allowed_for_hypothesis(session, merged.hypothesis_id, [])
+                )
+                joined = set(merged.technique_ids) | set(techniques)
+                if twin_allowed is not None:
+                    joined &= set(twin_allowed.ids) | set(merged.technique_ids)
+                merged.technique_ids = sorted(joined)
+                merged.suggested_techniques = sorted(
+                    (set(merged.suggested_techniques) | (set(techniques) - joined) | set(suggested))
+                    - joined
+                )
                 merged.unsupported_numbers = sorted(
                     set(merged.unsupported_numbers) | set(finding.unsupported_numbers)
                 )
@@ -1551,6 +1638,21 @@ class HuntService:
             )
         self._notify(mission_id, "finding.recorded")
         return node_id
+
+    async def _suggested(
+        self, session: AsyncSession, wanted: list[str] | None, techniques: list[str]
+    ) -> list[str]:
+        """Dropped ids kept as a pointer: STIX-valid ones only, never the finding's own."""
+        out: list[str] = []
+        for tid in wanted or []:
+            tid = tid.strip().upper()
+            if (
+                tid not in techniques
+                and tid not in out
+                and await validate_technique_id(session, tid) is TechniqueStatus.VALID
+            ):
+                out.append(tid)
+        return out[:10]
 
     @staticmethod
     def _same_finding(new: Finding, existing: list[GraphNodeRow]) -> GraphNodeRow | None:
@@ -1615,13 +1717,28 @@ class HuntService:
         return node_id
 
     async def record_lead(
-        self, mission_id: uuid.UUID, *, text: str, actor: Actor, source: str | None = None
+        self,
+        mission_id: uuid.UUID,
+        *,
+        text: str,
+        actor: Actor,
+        source: str | None = None,
+        technique_id: str | None = None,
     ) -> uuid.UUID:
         async with self._sessions() as session, session.begin():
             mission = await self._mission(session, mission_id)
             text = clean_text(text)
+            technique = (
+                (await self._check_techniques(session, [technique_id]))[0]
+                if technique_id and technique_id.strip()
+                else None
+            )
             node_id = await self._put(
-                session, mission, "lead", Lead(text=text, source=source), actor
+                session,
+                mission,
+                "lead",
+                Lead(text=text, source=source, technique_id=technique),
+                actor,
             )
             self._event(
                 session, mission, "lead.recorded", actor, lead=short(node_id), text=text[:300]

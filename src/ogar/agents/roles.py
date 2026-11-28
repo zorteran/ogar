@@ -311,7 +311,8 @@ def render_state(snapshot: Snapshot, *, limit_chars: int = 9000) -> str:
         for node in snapshot.of(kind):
             text = node.props.get("text") or node.props.get("description", "")
             status = f" [{node.props['status']}]" if "status" in node.props else ""
-            lines.append(f"{label} {short(node.id)}{status}: {text[:300]}")
+            tech = f" ({node.props['technique_id']})" if node.props.get("technique_id") else ""
+            lines.append(f"{label} {short(node.id)}{status}{tech}: {text[:300]}")
     todos = [t for t in snapshot.todos if t.status == "pending"]
     if todos:
         lines.append("TODO:")
@@ -443,12 +444,13 @@ async def run_planner(
 
 async def _playbook_block(
     deps: Deps, operation: Operation, ctx: WorkerContext, hyp_props: dict[str, Any], intent: Intent
-) -> tuple[str, list[str]]:
-    """Playbooks for this worker, chosen and rendered by code: (prompt block, names)."""
+) -> tuple[str, list[str], list[str]]:
+    """Playbooks for this worker, chosen and rendered by code: (prompt block, names, their
+    ATT&CK ids)."""
     cfg = deps.settings.playbooks
     technique_ids = list(hyp_props.get("technique_ids") or [])
     if not cfg.enabled or cfg.max_per_intent < 1 or not technique_ids:
-        return "", []
+        return "", [], []
     loaded = load_playbooks(cfg.path)
     # datasets that exist for this worker: the hypothesis' own list, else what discovery found
     datasets = list(hyp_props.get("data_sources") or []) or [
@@ -459,7 +461,7 @@ async def _playbook_block(
         cfg.max_per_intent,
     )  # fmt: skip
     if not chosen:
-        return "", []
+        return "", [], []
     fields_by_dataset: dict[str, set[str]] = {}
     for dataset in {q.args.dataset for pb in chosen for q in pb.queries}:
         if dataset.lower() not in {d.lower() for d in datasets}:
@@ -473,7 +475,7 @@ async def _playbook_block(
         except ToolError:
             fields_by_dataset[dataset.lower()] = set()
     text, used = render_playbooks(chosen, datasets, fields_by_dataset)
-    return text, [pb.name for pb in used]
+    return text, [pb.name for pb in used], sorted({t for pb in used for t in pb.techniques})
 
 
 def _alert_index_note(deps: Deps, operation: Operation, ctx: WorkerContext) -> str:
@@ -533,9 +535,22 @@ async def run_worker(
         "\n\n".join([prompts.load("worker"), await _backend_fragment(deps, operation)])
         + deps.language_directive()
     )
-    playbook_text, playbook_names = await _playbook_block(deps, operation, ctx, hyp.props, intent)
+    playbook_text, playbook_names, playbook_techniques = await _playbook_block(
+        deps, operation, ctx, hyp.props, intent
+    )
     if playbook_names:
-        await deps.hunt.record_playbooks(mission_id, intent_id, playbook_names, ctx.actor)
+        await deps.hunt.record_playbooks(
+            mission_id, intent_id, playbook_names, ctx.actor, playbook_techniques
+        )
+    # the closed list of technique ids a finding may carry: computed by code (tool schema + prompt)
+    allowed = await deps.hunt.allowed_techniques_for(mission_id, intent_id)
+    ctx.allowed_techniques = allowed
+    if allowed is not None:
+        user += "\n" + (
+            f"TECHNIQUES you may tag a finding with: {allowed.describe()}\n"
+            if allowed.ids
+            else "TECHNIQUES you may tag a finding with: none (leave technique_ids empty)\n"
+        )
     result = await run_agent(
         deps.llm,
         model=deps.settings.llm.model_for("worker"),

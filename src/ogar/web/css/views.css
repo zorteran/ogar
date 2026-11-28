@@ -871,8 +871,12 @@ details.summary .prose {
 .cov-swatch[data-b="norule"] { background: var(--surface-2); }
 
 /* hunts: verdict semantics */
-.cov-cell[data-b="h-supported"],
-.cov-swatch[data-b="h-supported"] { background: var(--red-soft); }
+.cov-cell[data-b="h-confirmed"],
+.cov-swatch[data-b="h-confirmed"] { background: var(--red-soft); }
+.cov-cell[data-b="h-supported_unreviewed"],
+.cov-swatch[data-b="h-supported_unreviewed"] { background: var(--amber-soft); border-color: var(--amber); }
+.cov-cell[data-b="h-supported_dismissed"],
+.cov-swatch[data-b="h-supported_dismissed"] { background: var(--grey-soft); }
 .cov-cell[data-b="h-inconclusive"],
 .cov-swatch[data-b="h-inconclusive"] { background: var(--amber-soft); }
 .cov-cell[data-b="h-refuted"],
