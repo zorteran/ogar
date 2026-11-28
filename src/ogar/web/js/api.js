@@ -8,10 +8,12 @@ let askToken = null; // set by the shell: () => Promise<string|null>
 let offline = false;
 
 export class ApiError extends Error {
-  constructor(status, detail, path) {
+  constructor(status, problem, path) {
+    const detail = typeof problem === "object" && problem !== null ? problem.detail : problem;
     super(detail || `HTTP ${status}`);
     this.status = status;
     this.detail = detail;
+    this.code = typeof problem === "object" && problem !== null ? problem.code || null : null; // machine-readable: the UI translates it
     this.path = path;
   }
 }
@@ -84,16 +86,18 @@ function setOffline(value) {
 
 export const isOffline = () => offline;
 
+/** {detail, code} of an error response; ``code`` is set when the API names the failure. */
 async function detailOf(response) {
   const text = await response.text();
   try {
     const body = JSON.parse(text);
-    if (typeof body.detail === "string") return body.detail;
-    if (Array.isArray(body.detail)) return body.detail.map((d) => `${(d.loc || []).slice(1).join(".")}: ${d.msg}`).join("; ");
+    const code = typeof body.code === "string" ? body.code : null;
+    if (typeof body.detail === "string") return { detail: body.detail, code };
+    if (Array.isArray(body.detail)) return { detail: body.detail.map((d) => `${(d.loc || []).slice(1).join(".")}: ${d.msg}`).join("; "), code };
   } catch {
     /* not JSON */
   }
-  return text.slice(0, 500);
+  return { detail: text.slice(0, 500), code: null };
 }
 
 async function request(path, options = {}, retried = false) {
@@ -155,6 +159,12 @@ export async function put(path, payload) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload ?? {}),
   });
+  return body(response);
+}
+
+/** POST a plain-text body (the text of an uploaded file). */
+export async function postText(path, text) {
+  const response = await request(path, { method: "POST", headers: { "Content-Type": "text/plain" }, body: text });
   return body(response);
 }
 

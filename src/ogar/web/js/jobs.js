@@ -118,6 +118,29 @@ export async function startJob(ctx, body) {
   }
 }
 
+/** Button that runs discovery of the operation's sources (what ``ogar discover -o`` does); the
+ *  jobs chip follows it and the screen reloads when it finishes. Analyst role. */
+export function discoveryButton(ctx, attrs = {}) {
+  const button = ui.gated(ctx, "analyst", ui.button(t("jobs.discovery_run"), { glyph: "refresh", title: t("jobs.discovery_help"), ...attrs }));
+  button.addEventListener("click", () => {
+    if (button.disabled) return;
+    button.disabled = true;
+    startJob(ctx, { kind: "discovery" }).catch(() => {}).finally(() => { if (ctx.can("analyst")) button.disabled = false; });
+  });
+  return button;
+}
+
+/** Button that reads the host inventory from the configured directories (lead role). */
+export function inventorySyncButton(ctx, attrs = {}) {
+  const button = ui.gated(ctx, "lead", ui.button(t("jobs.inventory_sync_run"), { glyph: "refresh", title: t("jobs.inventory_sync_help"), ...attrs }));
+  button.addEventListener("click", () => {
+    if (button.disabled) return;
+    button.disabled = true;
+    startJob(ctx, { kind: "inventory_sync" }).catch(() => {}).finally(() => { if (ctx.can("lead")) button.disabled = false; });
+  });
+  return button;
+}
+
 /** Sources of the operation's environment (names), [] when unknown. */
 async function sourceNames(ctx) {
   try {
@@ -146,15 +169,15 @@ function sourcePicker(ctx, mode) {
       clear(box, ui.field(t("jobs.source"), select, t("jobs.source_help_one")));
       return;
     }
-    const inputs = names.map((name) => ({ name, input: h("input", { type: "checkbox", checked: true }) }));
+    const inputs = names.map((name) => ({ name, label: ui.check(h("span", { class: "mono" }, name), { ariaLabel: name, checked: true }) }));
     read = () => {
-      const picked = inputs.filter((x) => x.input.checked).map((x) => x.name);
+      const picked = inputs.filter((x) => x.label.querySelector("input").checked).map((x) => x.name);
       if (!picked.length) throw new Error(t("jobs.err_no_source"));
       return picked.length === names.length ? undefined : picked;
     };
     clear(box, h("div", { class: "field" }, h("label", {}, t("jobs.sources")),
       h("div", { class: "col", style: { gap: "6px" }, role: "group", "aria-label": t("jobs.sources") },
-        inputs.map((x) => h("label", { class: "check" }, x.input, h("span", { class: "mono" }, x.name)))),
+        inputs.map((x) => x.label)),
       h("span", { class: "help" }, t("jobs.sources_help"))));
   });
   return { node: box, value: () => read() };
@@ -248,9 +271,10 @@ export function detectionDialog(ctx, finding, missionId) {
   const hint = h("textarea", { class: "textarea", rows: "4", maxlength: "2000", placeholder: t("jobs.detection_hint_placeholder"), style: { width: "100%" } });
   const picker = sourcePicker(ctx, "one");
   const choices = h("div", { class: "col", style: { gap: "6px" }, role: "radiogroup", "aria-label": t("jobs.detection_kind") },
-    RULE_KINDS.map((value) => h("label", { class: "check", style: { "align-items": "flex-start" } },
-      h("input", { type: "radio", name: "job-rule-kind", value, checked: value === kind, onchange: () => { kind = value; } }),
-      h("span", { class: "col", style: { gap: "2px" } }, h("span", {}, tk("jobs.rule", value)), h("span", { class: "muted" }, tk("jobs.rule_desc", value))))));
+    RULE_KINDS.map((value) => ui.check(h("span", { class: "col", style: { gap: "2px" } }, h("span", {}, tk("jobs.rule", value)), h("span", { class: "muted" }, tk("jobs.rule_desc", value))), {
+      type: "radio", name: "job-rule-kind", value, style: { "align-items": "flex-start" }, ariaLabel: `${tk("jobs.rule", value)}: ${tk("jobs.rule_desc", value)}`,
+      checked: value === kind, onchange: () => { kind = value; },
+    })));
   return jobDialog(ctx, {
     title: t("jobs.detection_title"),
     note: t("jobs.detection_note", { actor: ctx.session.actor }),
@@ -308,7 +332,7 @@ function paramLine(job) {
   const p = job.params || {};
   if (job.kind === "baseline") return p.label || "";
   if (job.kind === "alert_triage") return p.group ? String(p.group).slice(0, 8) : p.limit ? t("jobs.alerts.limit", { n: p.limit }) : "";
-  if (job.kind === "alert_sync") return "";
+  if (job.kind === "alert_sync" || job.kind === "discovery" || job.kind === "inventory_sync") return "";
   if (job.kind === "detection") return [p.finding, p.rule_kind && tk("jobs.rule", p.rule_kind), p.source].filter(Boolean).join(" · ");
   return (p.sources || []).join(", ");
 }
@@ -442,6 +466,43 @@ function alertTriageResult(job) {
   ];
 }
 
+function discoveryResult(job) {
+  const r = job.result;
+  const rows = Object.entries(r.sources || {}).map(([name, s]) => ({ name, ...s }));
+  const num = (value) => h("span", { class: "mono" }, fmt.num(value || 0));
+  return [
+    ui.kv([[t("jobs.discovery.assets_created"), num(r.assets && r.assets.created)], [t("jobs.discovery.assets_updated"), num(r.assets && r.assets.updated)]]),
+    rows.length ? ui.table([
+      { label: t("scope.source"), cls: "fit", render: (s) => h("span", { class: "chip mono" }, icon("database"), s.name) },
+      { label: t("jobs.discovery.streams"), cls: "fit num", render: (s) => num(s.streams) },
+      { label: t("jobs.discovery.data_sources"), cls: "fit num", render: (s) => num(s.data_sources) },
+      { label: t("jobs.discovery.fields"), cls: "fit num", render: (s) => num(s.fields) },
+      { label: t("jobs.discovery.sensors"), cls: "fit num", render: (s) => num(s.sensors) },
+      { label: t("jobs.discovery.clusters"), cls: "fit num", render: (s) => (s.disconnected_clusters || []).length ? h("span", { class: "fg-violet", title: s.disconnected_clusters.join(", ") }, `${fmt.num(s.remote_clusters)} (${t("jobs.discovery.disconnected", { n: s.disconnected_clusters.length })})`) : num(s.remote_clusters) },
+      { label: t("jobs.discovery.rules"), cls: "fit num", render: (s) => num(s.rules) },
+    ], rows, { key: (s) => s.name, label: t("jobs.kind.discovery") }) : ui.note(t("jobs.discovery.none"), "violet", "eyeoff"),
+    rows.flatMap((s) => (s.warnings || []).map((text) => ui.note(`${s.name}: ${text}`, "amber", "warning"))),
+  ];
+}
+
+function inventorySyncResult(job) {
+  const r = job.result;
+  return [
+    ui.kv([
+      [t("jobs.inventory.expected"), h("span", { class: "mono" }, fmt.num(r.total_expected))],
+      [t("jobs.inventory.computers"), h("span", { class: "mono" }, fmt.num(r.computers))],
+      [t("jobs.inventory.new"), r.new_hosts && r.new_hosts.length ? h("span", { class: "mono" }, fmt.num(r.new_hosts.length)) : null],
+      [t("jobs.inventory.disappeared"), r.disappeared_hosts && r.disappeared_hosts.length ? h("span", { class: "mono" }, fmt.num(r.disappeared_hosts.length)) : null],
+      [t("jobs.inventory.excluded"), r.excluded && r.excluded.length ? h("span", { class: "mono" }, fmt.num(r.excluded.length)) : null],
+    ]),
+    (r.directories || []).map((d) => (d.ok
+      ? h("div", { class: "row wrapping" }, ui.tag(t("jobs.inventory.dir_ok"), "green", "check"), h("span", { class: "mono" }, d.name), h("span", { class: "faint" }, t("jobs.inventory.dir_counts", { computers: fmt.num(d.computers), stale: fmt.num(d.stale) })), d.truncated ? ui.tag(t("jobs.inventory.truncated"), "amber", "warning") : null)
+      : ui.note([h("strong", {}, d.name), ": ", h("span", { class: "mono wrap" }, d.error || "?")], "red", "cross"))),
+    (r.notes || []).map((text) => ui.note(text, "amber", "warning")),
+    h("div", {}, ui.linkButton(t("nav.environment"), opHref("environment"), { glyph: "environment", class: "small", onclick: () => ui.closeDialog() })),
+  ];
+}
+
 function resultBody(job) {
   if (job.status === "running") return ui.note(t("jobs.running_note"), "blue", "dots");
   if (job.status === "failed") return ui.note([h("strong", {}, t("jobs.failed")), h("div", { class: "prose mono wrap", style: { "margin-top": "4px" } }, job.error || "–")], "red", "cross");
@@ -450,6 +511,8 @@ function resultBody(job) {
   if (job.kind === "detection") return detectionResult(job);
   if (job.kind === "alert_sync") return alertSyncResult(job);
   if (job.kind === "alert_triage") return alertTriageResult(job);
+  if (job.kind === "discovery") return discoveryResult(job);
+  if (job.kind === "inventory_sync") return inventorySyncResult(job);
   return sweepResult(job);
 }
 

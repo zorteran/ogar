@@ -5,6 +5,7 @@ import * as api from "../api.js";
 import { emit } from "../bus.js";
 import { h, icon } from "../dom.js";
 import { fmt, t, tk, tn } from "../i18n.js";
+import { discoveryButton } from "../jobs.js";
 import { reviewBadge } from "../review.js";
 import * as ui from "../ui.js";
 
@@ -391,7 +392,7 @@ function assetsTab(ctx, env, facts, assets) {
     ui.select([{ value: "", label: t("knowledge.any_origin") }, ...ORIGINS.map((o) => ({ value: o, label: tk("knowledge.origin", o) }))], origin, (value) => ctx.setQuery({ origin: value }), { "aria-label": t("knowledge.col.origin") }));
 
   if (!assets.length) {
-    return [toolbar, ui.empty(t("knowledge.no_assets"), t("knowledge.no_assets_detail"), { icon: "host", command: `ogar discover -o ${ctx.op.name}` })];
+    return [toolbar, ui.empty(t("knowledge.no_assets"), t("knowledge.no_assets_detail"), { icon: "host", action: discoveryButton(ctx, { kind: "primary" }) })];
   }
   const shown = rows.slice(0, ASSETS_SHOWN);
   const chipsOf = (items, limit) => (items.length

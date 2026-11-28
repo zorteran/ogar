@@ -3,6 +3,7 @@
 
 import * as api from "../api.js";
 import { h, icon } from "../dom.js";
+import { focusButton } from "../focus.js";
 import { fmt, t, tk, tn } from "../i18n.js";
 import * as ui from "../ui.js";
 
@@ -240,8 +241,9 @@ export function view(ctx) {
   const body = ui.loader(loadRows, ({ rows: all, auto }) => {
     if (!all.length) {
       return ui.empty(t("coverage.empty"), t("coverage.empty_detail"), {
-        icon: "coverage", command: `ogar cti focus -o ${ctx.op.name}`,
-        action: allRequested ? null : ui.button(t("coverage.show_all"), { glyph: "coverage", onclick: () => ctx.setQuery({ scope: "all" }) }),
+        icon: "coverage",
+        action: h("div", { class: "row wrapping" }, focusButton(ctx, undefined, { kind: "primary" }),
+          allRequested ? null : ui.button(t("coverage.show_all"), { glyph: "coverage", onclick: () => ctx.setQuery({ scope: "all" }) })),
       });
     }
     const needle = (q.q || "").toLowerCase();

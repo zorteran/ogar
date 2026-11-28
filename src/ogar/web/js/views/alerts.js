@@ -35,6 +35,37 @@ async function triage(ctx, { group = null, name = null, button = null } = {}) {
 
 // ---------------------------------------------------------------- drawer
 
+/** "Verdict from operation X": the verdict was triaged in another operation of the environment. */
+function inheritedChip(g) {
+  const from = g.inherited_from;
+  if (!from) return null;
+  const node = ui.tag(t("alerts.inherited_chip", { op: from.operation }), "blue", "arrowright");
+  node.title = t("alerts.inherited_title", { op: from.operation, mission: short(from.mission_id), when: fmt.dt(from.triaged_at) });
+  node.style.setProperty("max-width", "26ch");
+  node.style.setProperty("overflow", "hidden");
+  node.style.setProperty("text-overflow", "ellipsis");
+  node.style.setProperty("flex-shrink", "1");
+  return node;
+}
+
+function relatedMarker(g) {
+  const related = g.related || [];
+  if (!related.length) return null;
+  const node = h("span", { class: "chip", title: related.map((r) => `${r.signature} (${tk("severity", r.severity)})`).join("\n") }, t("alerts.related_n", { n: related.length }));
+  return node;
+}
+
+function relatedPanel(ctx, g) {
+  const related = g.related || [];
+  if (!related.length) return null;
+  return ui.panel(t("alerts.related_title", { n: related.length }), [
+    h("p", { class: "faint", style: { margin: "0 0 6px" } }, t("alerts.related_help")),
+    h("ul", { class: "list" }, related.map((r) => h("li", {}, ui.severity(r.severity),
+      h("div", { class: "grow wrap" }, h("a", { href: ctx.hrefWith({ g: r.ref }) }, r.signature), h("span", { class: "faint mono" }, ` ${r.ref}`)),
+      stateTag(r.state), verdictBadge(r.verdict)))),
+  ]);
+}
+
 function drawerFor(ctx, g, close) {
   const missionLink = g.mission ? ui.linkButton(t("alerts.open_mission"), ctx.hrefMission(g.mission.id), { glyph: "missions" }) : null;
   const body = [
@@ -42,6 +73,8 @@ function drawerFor(ctx, g, close) {
     g.kind === "log_rule" ? ui.note(t("alerts.log_rule_hint"), "violet", "eyeoff") : null,
     g.state === "failed" ? ui.note([h("strong", {}, t("alerts.failed")), h("div", { class: "prose mono wrap", style: { "margin-top": "4px" } }, g.error || "–")], "red", "cross") : null,
     g.verdict === "explained" ? ui.note(t("alerts.explained_note"), "blue", "check") : null,
+    g.inherited_from ? ui.note(t("alerts.inherited_note", { op: g.inherited_from.operation, mission: short(g.inherited_from.mission_id), when: fmt.dt(g.inherited_from.triaged_at) }), "blue", "arrowright") : null,
+    relatedPanel(ctx, g),
     g.verdict_reason ? ui.panel(t("alerts.reason"), h("div", { class: "prose wrap" }, g.verdict_reason)) : null,
     ui.kv([
       [t("alerts.col.signature"), h("span", { class: "wrap" }, g.signature)],
@@ -78,7 +111,7 @@ function header(ctx) {
 function table(ctx, rows, selected) {
   const columns = [
     { label: t("alerts.col.severity"), cls: "fit", sort: (g) => severityRank(g.severity), render: (g) => ui.severity(g.severity) },
-    { label: t("alerts.col.signature"), sort: (g) => g.signature.toLowerCase(), render: (g) => h("span", { class: "clip", title: g.signature }, g.signature) },
+    { label: t("alerts.col.signature"), sort: (g) => g.signature.toLowerCase(), render: (g) => h("span", { class: "row", style: { "flex-wrap": "nowrap", gap: "6px" } }, h("span", { class: "clip", style: { "min-width": "16ch" }, title: g.signature }, g.signature), inheritedChip(g), relatedMarker(g)) },
     { label: t("alerts.col.entity"), cls: "fit", sort: (g) => g.entity.toLowerCase(), render: (g) => (g.entity ? h("span", { class: "chip mono", title: tk("alerts.entity", g.entity_kind) }, icon(g.entity_kind === "ip" ? "sensor" : "host"), g.entity) : h("span", { class: "faint" }, "–")) },
     { label: t("alerts.col.count"), cls: "fit num", sort: (g) => g.count, render: (g) => fmt.num(g.count) },
     { label: t("alerts.col.last_seen"), cls: "fit", sort: (g) => g.last_seen, render: (g) => ui.time(g.last_seen, "rel") },

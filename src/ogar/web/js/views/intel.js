@@ -3,6 +3,7 @@
 
 import * as api from "../api.js";
 import { h, icon } from "../dom.js";
+import { focusButton } from "../focus.js";
 import { fmt, t, tk, tn } from "../i18n.js";
 import { sweepDialog } from "../jobs.js";
 import * as ui from "../ui.js";
@@ -14,7 +15,7 @@ const sightings = (node) => node.props.sightings || 0;
 
 function focusPanel(ctx, focus, reports) {
   if (!focus) {
-    return ui.panel(t("intel.focus"), ui.empty(t("intel.focus_empty"), t("intel.focus_empty_detail"), { icon: "intel", compact: true, command: `ogar cti focus -o ${ctx.op.name}` }));
+    return ui.panel(t("intel.focus"), ui.empty(t("intel.focus_empty"), t("intel.focus_empty_detail"), { icon: "intel", compact: true, action: focusButton(ctx, reports, { kind: "primary" }) }));
   }
   const p = focus.props;
   const titles = Object.fromEntries(reports.map((r) => [r.props.sha256, r.props.title]));
@@ -25,7 +26,7 @@ function focusPanel(ctx, focus, reports) {
     group(t("intel.techniques"), (p.technique_ids || []).map((id) => ui.technique(id, ctx.op.name)), t("intel.no_techniques")),
     group(t("intel.focus_reports"), (p.report_ids || []).map((sha) => h("span", { class: "chip", title: sha }, icon("reports"), titles[sha] || sha.slice(0, 12))), t("intel.no_reports_in_focus")),
     h("div", { class: "row wrapping faint" }, ui.actor(focus.created_by), ui.time(focus.created_at), t("intel.focus_set"))),
-  h("a", { href: ctx.href("coverage") }, t("nav.coverage")), { class: "intel-focus" });
+  h("span", { class: "row" }, focusButton(ctx, reports, { class: "small" }), h("a", { href: ctx.href("coverage") }, t("nav.coverage"))), { class: "intel-focus" });
 }
 
 function reportsPanel(ctx, focus, reports) {
@@ -67,7 +68,9 @@ function iocPanel(ctx, iocs, total) {
     { label: t("intel.col.status"), cls: "fit", sort: (n) => n.props.status, render: (n) => ui.badge("ioc", n.props.status) },
     { label: t("intel.col.sightings"), cls: "fit num", title: t("intel.sightings_help"), sort: sightings, render: (n) => (sightings(n) > 0
       ? h("span", { class: "row fg-red", style: { "justify-content": "flex-end", "font-weight": "700" }, title: t("intel.sightings_help") }, icon("diamond"), fmt.num(sightings(n)))
-      : h("span", { class: "faint" }, "0")) },
+      // null = never swept in this environment: that is not "0 hits"
+      : n.props.last_swept_at === null ? h("span", { class: "fg-violet", title: t("intel.not_swept_help") }, t("intel.not_swept"))
+        : h("span", { class: "faint", title: n.props.last_swept_at ? t("intel.swept_at", { when: fmt.dt(n.props.last_swept_at) }) : null }, "0")) },
     { label: t("intel.col.last_sighting"), cls: "fit", sort: (n) => n.props.last_sighting || "", render: (n) => none(n.props.last_sighting) },
     { label: t("intel.col.first_reported"), cls: "fit", sort: (n) => n.props.first_reported || "", render: (n) => none(n.props.first_reported) },
     { label: t("intel.col.expires"), cls: "fit", sort: (n) => n.props.expires || "", render: (n) => none(n.props.expires) },

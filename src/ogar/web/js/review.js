@@ -36,7 +36,7 @@ const draftKey = (d) => `${d.subject_kind}\u0000${d.subject}`;
 export function reviewDialog(ctx, finding) {
   const op = ctx.op;
   const base = `/api/operations/${op.id}/findings/${encodeURIComponent(finding.id)}`;
-  let verdict = finding.review ? finding.review.verdict : "false_positive";
+  let verdict = finding.review ? finding.review.verdict : null; // no default: a verdict is chosen, never assumed
   const reason = h("textarea", { class: "textarea", rows: "3", maxlength: "500", required: true, placeholder: t("review.reason_placeholder"), autofocus: true });
   const slot = h("div");
   const draftsBox = h("div", { class: "col", style: { gap: "6px" }, "aria-live": "polite" });
@@ -50,25 +50,30 @@ export function reviewDialog(ctx, finding) {
 
   const fetchDrafts = (text) => api.get(`${base}/fact-drafts?reason=${encodeURIComponent(text)}`, 0);
 
+  const wantsDrafts = () => verdict !== null && verdict !== "confirmed";
+  // saving needs a verdict and a justification
+  const ready = () => { if (submit) submit.disabled = !verdict || !reason.value.trim(); };
+
   const paintDrafts = (state) => {
-    draftsSection.hidden = verdict === "confirmed";
-    if (verdict === "confirmed") return;
+    draftsSection.hidden = !wantsDrafts();
+    if (!wantsDrafts()) return;
     if (state === "loading") return draftsBox.replaceChildren(h("div", { class: "muted" }, t("review.drafts_loading")));
     if (state === "error") return draftsBox.replaceChildren(h("div", { class: "muted" }, t("review.drafts_none")));
     if (!reason.value.trim()) return draftsBox.replaceChildren(h("div", { class: "muted" }, t("review.drafts_need_reason")));
     if (!offered.length) return draftsBox.replaceChildren(h("div", { class: "muted" }, t("review.drafts_none")));
     draftsBox.replaceChildren(h("ul", { class: "list" }, offered.map((d) => h("li", {},
-      h("label", { class: "check", style: { "align-items": "flex-start" } },
-        h("input", { type: "checkbox", checked: checked.has(draftKey(d)), onchange: (event) => { if (event.target.checked) checked.add(draftKey(d)); else checked.delete(draftKey(d)); } }),
-        h("span", { class: "col", style: { gap: "2px" } },
-          h("span", { class: "row wrapping" }, h("span", { class: "chip" }, tk("knowledge.kind", d.subject_kind)), h("span", { class: "mono wrap" }, d.subject)),
-          h("span", { class: "muted wrap" }, d.statement)))))));
+      ui.check(h("span", { class: "col", style: { gap: "2px" } },
+        h("span", { class: "row wrapping" }, h("span", { class: "chip" }, tk("knowledge.kind", d.subject_kind)), h("span", { class: "mono wrap" }, d.subject)),
+        h("span", { class: "muted wrap" }, d.statement)), {
+        class: "top", style: { "align-items": "flex-start" }, ariaLabel: `${d.subject}: ${d.statement}`, checked: checked.has(draftKey(d)),
+        onchange: (event) => { if (event.target.checked) checked.add(draftKey(d)); else checked.delete(draftKey(d)); },
+      })))));
   };
 
   const loadDrafts = async () => {
     const text = reason.value.trim();
-    draftsSection.hidden = verdict === "confirmed";
-    if (verdict === "confirmed" || !text) return paintDrafts();
+    draftsSection.hidden = !wantsDrafts();
+    if (!wantsDrafts() || !text) return paintDrafts();
     // unchanged text: leave the ticked list alone (a repaint on blur would swallow the click that caused it)
     if (text === loadedFor) return;
     paintDrafts("loading");
@@ -86,21 +91,23 @@ export function reviewDialog(ctx, finding) {
   };
 
   const choices = h("div", { class: "col", style: { gap: "6px" }, role: "radiogroup", "aria-label": t("review.verdict") },
-    VERDICTS.map((value) => h("label", { class: "check", style: { "align-items": "flex-start" } },
-      h("input", { type: "radio", name: "review-verdict", value, checked: value === verdict, onchange: () => { verdict = value; loadDrafts(); } }),
-      h("span", { class: "col", style: { gap: "2px" } }, h("span", {}, ui.badge("review", value)), h("span", { class: "muted" }, t(`review.desc.${value}`))))));
+    VERDICTS.map((value) => ui.check(h("span", { class: "col", style: { gap: "2px" } }, h("span", {}, ui.badge("review", value)), h("span", { class: "muted" }, t(`review.desc.${value}`))), {
+      type: "radio", name: "review-verdict", value, class: "top", style: { "align-items": "flex-start" }, ariaLabel: `${tk("review", value)}: ${t(`review.desc.${value}`)}`,
+      checked: value === verdict, onchange: () => { verdict = value; ready(); loadDrafts(); },
+    })));
 
-  reason.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(loadDrafts, 400); });
+  reason.addEventListener("input", () => { ready(); clearTimeout(timer); timer = setTimeout(loadDrafts, 400); });
   reason.addEventListener("blur", () => { clearTimeout(timer); loadDrafts(); });
 
   const send = async () => {
     slot.replaceChildren();
     const text = reason.value.trim();
     if (!text) return slot.replaceChildren(ui.errorBox(new Error(t("review.err_reason"))));
+    if (!verdict) return slot.replaceChildren(ui.errorBox(new Error(t("review.err_verdict"))));
     submit.disabled = true;
     try {
       const body = { verdict, reason: text, facts: [] };
-      if (verdict !== "confirmed" && checked.size) {
+      if (wantsDrafts() && checked.size) {
         // indexes refer to the drafts the API offers for exactly this reason: ask again for the final text
         const fresh = await fetchDrafts(text);
         body.facts = fresh.map((d, index) => (checked.has(draftKey(d)) ? index : -1)).filter((index) => index >= 0);
@@ -111,11 +118,11 @@ export function reviewDialog(ctx, finding) {
       ctx.toast(proposed ? t("review.saved_facts", { n: proposed }) : t("review.saved"));
       emit("refresh", "/api/");
     } catch (error) {
-      submit.disabled = false;
+      ready();
       slot.replaceChildren(ui.errorBox(error));
     }
   };
-  submit = ui.button(t("review.submit"), { kind: "primary", onclick: send });
+  submit = ui.button(t("review.submit"), { kind: "primary", onclick: send, disabled: true });
 
   draftsSection = h("div", { class: "col", style: { gap: "6px" } },
     h("h3", { class: "title" }, t("review.drafts")),
@@ -133,6 +140,7 @@ export function reviewDialog(ctx, finding) {
       slot),
     actions: [ui.button(t("action.cancel"), { onclick: () => dialog.close() }), submit],
   });
+  ready();
   paintDrafts();
   loadDrafts();
   return dialog;

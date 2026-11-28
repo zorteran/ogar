@@ -216,10 +216,14 @@ pusta (ślad zostaje w audycie, skutki w ledgerze i grafie).
   Wybór źródeł jest widoczny tylko, gdy środowisko operacji ma więcej niż jedno źródło; dla
   detekcji domyślnie „z dowodów ustalenia” (pole `source` nie jest wysyłane).
 - Odmowy serwera (409 — już działają dwa zadania, 422, 403) są czytelnie w oknie i w toaście.
-- **Publikacja detekcji.** „Publikuj…” przy kandydacie (kolumna tabeli i stopka szuflady) otwiera
-  okno, które mówi wprost, że powstają tylko żądania czekające na zatwierdzenie na ekranie Akcje;
-  pole „Przestrzeń Kibany” jest tekstem (allowlistę egzekwuje serwer). Po sukcesie okno zamienia
-  się w listę utworzonych żądań z linkami do Akcji; błąd pokazuje `detail` z serwera.
+- **Publikacja detekcji.** „Publikuj…” przy kandydacie (kolumna tabeli, zawsze widoczna z prawej
+  krawędzi, i stopka szuflady) najpierw pyta `GET /detections/publish-options`. Jeśli zakresowi
+  operacji brakuje akcji (`missing_actions`), okno wymienia je i prowadzi na pulpit („Zmień
+  zakres”) zamiast formularza, który by się nie udał. Inaczej mówi wprost, że powstają tylko
+  żądania czekające na zatwierdzenie na ekranie Akcje; „Przestrzeń Kibany” to lista z allowlisty
+  serwera (plus „brak”), wyłączona z wyjaśnieniem, gdy zakres nie dopuszcza `kibana.rule_create`
+  albo instancja nie ma zapisu do Kibany. Po sukcesie okno zamienia się w listę utworzonych żądań
+  z linkami do Akcji; błąd z kodem jest tłumaczony, inny pokazuje `detail` z serwera.
 - **Ustalenia do oceny** (zakładka na ekranie Misje, `js/findings.js`): ustalenia wszystkich misji
   operacji, domyślnie „nieocenione”, chipy: nieocenione / potwierdzone / fałszywy alarm /
   oczekiwane / wszystkie (z licznikami). Wiersz: waga, tytuł, misja, kiedy, ocena. Klik otwiera
@@ -357,6 +361,42 @@ przez kod (nie model) z ocen analityków i zatwierdzonych faktów; API daje ją 
   odpowiedzią `fetch` (brak grup alertów w tych danych): szuflada „wyjaśnionego”, chipy filtra.
   Tylko statycznie: panel zadań z `proposed_facts`, motyw jasny, język polski w tych widokach
   (parytet kluczy sprawdza test).
+
+### 5f. Poprawki po przebiegu end-to-end
+
+- **Czas.** Wszystkie znaczniki czasu są domyślnie w UTC z przyrostkiem „UTC”; przycisk w pasku
+  górnym (obok języka i motywu) przełącza na czas lokalny przeglądarki z pokazanym przesunięciem
+  (np. „+01:00”). Wybór jest w `localStorage` (`ogar-tz`); jedyne miejsce formatowania to `fmt`
+  w `i18n.js`. Pola daty (zakres operacji, okno misji) mówią, w jakiej strefie je czytają, i
+  zamieniają wartość na ISO przez tę samą strefę; przełączenie strefy zamyka otwarte okna.
+- **Okna.** Zmiana adresu zamyka każde otwarte okno; Esc zamyka je niezależnie od fokusu; klik w
+  tło okna, w którym coś wpisano lub zaznaczono (kreator operacji), jest ignorowany.
+- **Dostępność.** Pola wyboru i przełączniki mają etykiety powiązane przez `id`/`for`
+  (`ui.check`); karty hipotez, intencji i ustaleń mają `aria-label`.
+- **Akcje.** Szuflada pokazuje nad surowymi parametrami podgląd z serwera (`preview`): reguła
+  Kibany (zapytanie, indeksy, próg, waga, techniki, harmonogram; stan „wyłączona” wyraźnie), zmiana
+  w repozytorium (pliki z rozmiarem i sha256, TOML reguły), emulacja (polecenie, sprzątanie,
+  wymagania wstępne z ostrzeżeniem, że OGAR ich nie uruchamia). Wykonaną emulację powiązaną z
+  kandydatem można sprawdzić przyciskiem „Sprawdź detekcję”. Każdy rodzaj akcji ma przetłumaczony
+  tytuł nad angielskim opisem generowanym przez system.
+- **Detekcje.** Klik w wiersz otwiera szufladę z `GET /detections/{kandydat}`: etap (zmieniany
+  przez analityka), reguła TOML i reguła Kibany, instrukcja triage, uwagi z walidacji. „Zgłoś
+  emulację” wybiera test (technika kandydata, filtr tekstowy), host z allowlisty i argumenty;
+  powstaje oczekująca akcja.
+- **Misje.** Okno czasu nowej misji: całe okno operacji / ostatnie N godzin / od–do; zawężone okno
+  widać w nagłówku misji. Ustalenia z uruchomieniami emulacji OGAR w oknie mają znacznik
+  (kontekst, nie werdykt). Czat zakończonej misji może zaproponować kartę „Uruchom misję
+  kontynuującą”. Okno oceny nie ma domyślnego werdyktu; zapis wymaga werdyktu i uzasadnienia.
+  Misja przerwana restartem (`failed` z opisem „Interrupted…”) ma własną etykietę „przerwana”.
+- **Alerty.** Domyślna kolejność to kolejność serwera (nowe/błędne, waga, świeżość); chip „werdykt z
+  operacji X” i znacznik „powiązane: N” (lista w szufladzie).
+- **Środowisko i wywiad.** Przyciski zamiast poleceń CLI: discovery (zadanie `discovery`),
+  synchronizacja inwentarza z katalogu i import pliku (rola lead; inwentarz odziedziczony jest
+  opisany), edytor fokusu zagrożeń (aktorzy z `/api/attack/actors`, techniki, raporty). Wskaźnik
+  bez `last_swept_at` ma „nie sprawdzano w tym środowisku” zamiast „0”.
+- **Kreator.** Alerty SIEM są osobną, domyślnie niezaznaczoną grupą wzorców; ostrzeżenia sondy są
+  tłumaczone po kodzie; lista zbiorów danych rozwija się („+N więcej”); każda akcja ma opis, a
+  notatka mówi, że publikacja detekcji wymaga `repo.commit` (i `kibana.rule_create`).
 
 ## 6. Dostępność
 

@@ -5,6 +5,7 @@
 import * as api from "../api.js";
 import { h, icon } from "../dom.js";
 import { fmt, t, tk, tn } from "../i18n.js";
+import { discoveryButton, inventorySyncButton } from "../jobs.js";
 import * as ui from "../ui.js";
 
 const FIELDS_SHOWN = 60;
@@ -169,7 +170,7 @@ function sensorsPanel(ctx, nodes) {
       ? h("div", { style: { "margin-top": "8px" } }, ui.table(columns, sensors, {
         key: (n) => n.ref, selected: ctx.q.s, onOpen: (n) => ctx.setQuery({ s: n.ref, d: null }), label: t("environment.sensors"),
       }))
-      : ui.empty(t("environment.no_sensors"), t("environment.no_sensors_detail"), { compact: true, icon: "sensor", command: `ogar discover -o ${ctx.op.name}` }),
+      : ui.empty(t("environment.no_sensors"), t("environment.no_sensors_detail"), { compact: true, icon: "sensor", action: discoveryButton(ctx, { kind: "primary" }) }),
   ], sensors.length ? h("span", { class: "faint" }, t("environment.sensor_hint")) : null);
 }
 
@@ -211,16 +212,46 @@ function sensorDrawer(ctx, nodes, edges, node, close) {
 
 // ---------------------------------------------------------------- 4. host coverage
 
+const MAX_INVENTORY_BYTES = 1_000_000; // the API refuses more (413)
+
+/** Host inventory: read it from the configured directories, or import a file (one host per line,
+ *  or CSV with a host / name column). Both replace the operation's own inventory; lead role. */
+function inventoryControls(ctx) {
+  const base = `/api/operations/${ctx.op.id}`;
+  const slot = h("div", { "aria-live": "polite" });
+  const picker = h("input", { type: "file", accept: ".txt,.csv,text/plain,text/csv", hidden: true, tabindex: "-1", "aria-label": t("environment.inventory_import") });
+  const importButton = ui.gated(ctx, "lead", ui.button(t("environment.inventory_import"), { glyph: "download", title: t("environment.inventory_import_help"), onclick: () => picker.click() }));
+  picker.addEventListener("change", async () => {
+    const file = picker.files && picker.files[0];
+    picker.value = "";
+    if (!file) return;
+    slot.replaceChildren();
+    if (file.size > MAX_INVENTORY_BYTES) return slot.append(ui.note(t("environment.inventory_too_big"), "red", "cross"));
+    importButton.disabled = true;
+    try {
+      const done = await api.postText(`${base}/inventory?name=${encodeURIComponent(file.name)}`, await file.text());
+      ctx.toast(t("environment.inventory_imported", { n: fmt.num(done.hosts), source: done.source }));
+      ctx.refresh(base);
+    } catch (error) {
+      slot.replaceChildren(ui.errorBox(error)); // 413 and 422 say why in their detail
+    } finally {
+      if (ctx.can("lead")) importButton.disabled = false;
+    }
+  });
+  return h("div", { class: "col", style: { gap: "8px", "margin-top": "8px" } },
+    h("div", { class: "row wrapping" }, inventorySyncButton(ctx), importButton, picker), slot);
+}
+
 function coveragePanel(ctx, inventory) {
   const inv = inventory.inventory;
-  const importCmd = `ogar inventory import -o ${ctx.op.name} <file>`;
   const sources = inventory.sources;
+  const inherited = inventory.inventory_source;
   const head = inv
-    ? h("div", { class: "row wrapping" }, icon("host"), h("strong", {}, tn("environment.inventory_hosts", inv.hosts)), h("span", { class: "muted" }, t("environment.inventory_from", { source: inv.source || "–" })), ui.time(inv.imported_at, "dt"), ui.classification(inventory.classification))
-    : [
-      ui.note([h("strong", {}, t("environment.no_inventory")), " ", t("environment.no_inventory_text")], "violet", "eyeoff"),
-      h("div", { style: { "margin-top": "8px" } }, ui.code(importCmd, { label: t("environment.import_cmd") })),
-    ];
+    ? h("div", { class: "row wrapping" }, icon("host"), h("strong", {}, tn("environment.inventory_hosts", inv.hosts)), h("span", { class: "muted" }, t("environment.inventory_from", { source: inv.source || "–" })), ui.time(inv.imported_at, "dt"), ui.classification(inventory.classification),
+      inherited ? ui.tag(t("environment.inventory_inherited", { op: inherited.operation }), "blue", "arrowright") : null)
+    : ui.note([h("strong", {}, t("environment.no_inventory")), " ", t("environment.no_inventory_text")], "violet", "eyeoff");
+  const inheritedNote = inv && inherited
+    ? ui.note(t("environment.inventory_inherited_note", { op: inherited.operation, when: fmt.dt(inherited.imported_at) }), "blue", "info") : null;
   const rows = sources.map((src) => {
     const missing = src.missing || [];
     const unknownInv = src.inventoried === null || src.inventoried === undefined;
@@ -244,6 +275,8 @@ function coveragePanel(ctx, inventory) {
   });
   return ui.panel(t("env.host_coverage"), [
     head,
+    inheritedNote ? h("div", { style: { "margin-top": "8px" } }, inheritedNote) : null,
+    inventoryControls(ctx),
     h("div", { class: "faint", style: { margin: "8px 0" } }, t("environment.coverage_note")),
     sources.length ? h("div", { class: "env-cov-list" }, rows) : h("div", { class: "muted" }, t("environment.no_endpoint")),
   ]);
@@ -293,7 +326,7 @@ function dataSourcesPanel(ctx, nodes) {
         key: (n) => n.ref, selected: ctx.q.d, onOpen: (n) => ctx.setQuery({ d: n.ref, s: null }), label: t("environment.data_sources"),
         empty: ui.empty(t("state.no_match"), null, { compact: true, icon: "filter" }),
       })
-      : ui.empty(t("environment.no_datasets"), t("environment.no_datasets_detail"), { compact: true, icon: "database", command: `ogar discover -o ${ctx.op.name}` }),
+      : ui.empty(t("environment.no_datasets"), t("environment.no_datasets_detail"), { compact: true, icon: "database", action: discoveryButton(ctx, { kind: "primary" }) }),
   ]);
 }
 
@@ -414,7 +447,8 @@ export function view(ctx) {
       if (!discovered) {
         return [
           sourcesPanel(ctx, envs),
-          ui.empty(t("env.no_discovery"), t("environment.no_discovery_detail"), { icon: "environment", command: `ogar discover -o ${ctx.op.name}` }),
+          ui.empty(t("env.no_discovery"), t("environment.no_discovery_detail"), { icon: "environment", action: discoveryButton(ctx, { kind: "primary" }) }),
+          h("div", { style: { "margin-top": "16px" } }, coveragePanel(ctx, inventory)),
         ];
       }
       return [
@@ -436,6 +470,7 @@ export function view(ctx) {
     ui.viewHead({
       title: t("nav.environment"), sub: t("environment.sub"), classification: ctx.op.classification,
       kicker: [h("span", { class: "chip" }, icon("environment"), ctx.op.environment)],
+      actions: discoveryButton(ctx),
     }),
     body,
   ];

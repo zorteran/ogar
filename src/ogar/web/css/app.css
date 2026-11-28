@@ -1138,6 +1138,20 @@ table.data th.fit {
   white-space: nowrap;
 }
 
+/* the action column stays visible while a wide table scrolls sideways */
+table.data td.sticky-end,
+table.data th.sticky-end {
+  position: sticky;
+  right: 0;
+  background: var(--surface-1);
+  border-left: 1px solid var(--border);
+}
+
+table.data th.sticky-end {
+  z-index: 2;
+  background: var(--surface-2);
+}
+
 table.data td.cell-mission {
   max-width: 220px;
   overflow: hidden;
