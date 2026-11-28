@@ -305,7 +305,11 @@ async def run_discovery(
     is_primary = source_name == primary_name
     #: value stored in ``source`` props: None for the primary source (stable dedup keys)
     tag = None if is_primary else source_name
-    patterns = scope.patterns_for(source_name, primary_name)
+    # SIEM alert indices hold copies of events: reading them as a data source would inflate the
+    # per-dataset document counts and host lists (a source with only alert indices keeps them)
+    patterns = scope.event_patterns_for(source_name, primary_name) or scope.patterns_for(
+        source_name, primary_name
+    )
     window = TimeRange(start=scope.time_from, end=scope.time_to)
     caps = await backend.capabilities()
     summary = DiscoverySummary(source=source_name)

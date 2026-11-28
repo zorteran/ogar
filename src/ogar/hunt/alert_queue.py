@@ -289,8 +289,10 @@ def _entity(host: Any, address: Any) -> tuple[str, str]:
     return "-", "none"
 
 
-def _sync_query(operation: Operation, field: str, known: dict[str, Any]) -> str:
-    """The grouped query of one signature field and its BY columns."""
+def _sync_query(targets: list[str], field: str, known: dict[str, Any]) -> str:
+    """The grouped query of one signature field and its BY columns over ``targets`` (the whole
+    scope: detection-engine alerts live in the alert index, sensor and log-rule alerts in the
+    event indices)."""
     kind = KIND_OF[field]
     by = [field]
     by += [f for f in ("host.name",) if f in known]
@@ -306,7 +308,7 @@ def _sync_query(operation: Operation, field: str, known: dict[str, Any]) -> str:
             if other in known
         )
     return (
-        f"FROM {', '.join(operation.scope.index_patterns)} | WHERE {where} "
+        f"FROM {', '.join(targets)} | WHERE {where} "
         "| STATS count = COUNT(*), first_seen = MIN(@timestamp), last_seen = MAX(@timestamp) "
         f"BY {', '.join(by)} | SORT count DESC | LIMIT {SYNC_ROW_LIMIT}"
     )
@@ -318,11 +320,12 @@ async def _read_groups(
     fields = await alert_fields(deps.query, operation)
     if not fields:
         raise AlertError("no alert signature field found in scope (looked for rule.name etc.)")
-    known = await deps.query.fields_for(operation)
+    known = await deps.query.fields_for(operation, include_alerts=True)
+    targets = deps.query.targets_for(operation, include_alerts=True)
     ctx = QueryContext(operation=operation, actor=actor)
     seen: dict[str, _Seen] = {}
     for field in fields:
-        text = _sync_query(operation, field, known)
+        text = _sync_query(targets, field, known)
         outcome = await deps.query.run(ctx, language=QueryLanguage.ESQL, text=text, analytic=True)
         result.queries += 1
         result.ledger_ids.append(str(outcome.ledger_id)[:8])

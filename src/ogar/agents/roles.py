@@ -423,6 +423,19 @@ async def _playbook_block(
     return text, [pb.name for pb in used]
 
 
+def _alert_index_note(deps: Deps, operation: Operation, ctx: WorkerContext) -> str:
+    """One line when the scope holds SIEM alert indices: they are kept out of the FROM targets
+    above because alert documents are copies of events (counting both double-counts)."""
+    alerts = [a for src in ctx.sources for a in deps.query.alert_targets_for(operation, src)]
+    if not alerts:
+        return ""
+    return (
+        f"ALERT INDEX in scope: {', '.join(alerts)} holds copies of events that fired a rule, "
+        "so it is NOT in the FROM targets above; name it explicitly only when the question "
+        "is about the alerts themselves.\n"
+    )
+
+
 async def run_worker(
     deps: Deps, operation: Operation, mission_id: uuid.UUID, intent_id: uuid.UUID, intent: Intent
 ) -> AgentResult:
@@ -438,7 +451,7 @@ async def run_worker(
     ctx.hypothesis_hosts = [str(h) for h in hyp.props.get("hosts") or []]
     scope = operation.scope
     cards = await ctx.field_cards(list(hyp.props["data_sources"]))
-    query_from = ", ".join(scope.index_patterns)
+    query_from = ctx.source
     tail = '| WHERE event.dataset == "<dataset>" AND <condition> | ... | LIMIT 20\n'
     if ctx.multi:  # one FROM line per source: a query goes to exactly one of them
         template = (
@@ -460,7 +473,8 @@ async def run_worker(
         + "(FROM takes the index patterns above, never a dataset name"
         + ("; alias:index entries are remote clusters/sensors" if ":" in query_from else "")
         + ")\n"
-        f"TIME WINDOW (applied automatically): {(window.start if window else scope.time_from).isoformat()} .. "
+        + _alert_index_note(deps, operation, ctx)
+        + f"TIME WINDOW (applied automatically): {(window.start if window else scope.time_from).isoformat()} .. "
         f"{(window.end if window else scope.time_to).isoformat()}\n"
         + (f"FIELDS WITH DATA (exact names; name(type) when not text):\n{cards}\n" if cards else "")
         + "\n"

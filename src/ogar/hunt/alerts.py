@@ -28,7 +28,7 @@ HOST_FIELDS = ("host.name", "user.name", "process.name", "process.parent.name")
 async def _signature_fields(query: QueryService, operation: Operation) -> list[str]:
     """Every alert-signature field present in scope. An operation may hold sensor alerts
     (Suricata), log rules (Sysmon rule names) and detection-engine alerts side by side."""
-    known = await query.fields_for(operation)
+    known = await query.fields_for(operation, include_alerts=True)
     found = [f for f in SIGNATURE_FIELDS if f in known]
     if not found:
         raise AlertError("no alert signature field found in scope (looked for rule.name etc.)")
@@ -49,11 +49,12 @@ async def list_signatures(query: QueryService, operation: Operation) -> list[tup
     out: list[tuple[str, int]] = []
     seen: set[str] = set()
     errors: list[str] = []
+    from_ = ", ".join(query.targets_for(operation, include_alerts=True))
     for field in await _signature_fields(query, operation):
         outcome = await query.run(
             ctx,
             language=QueryLanguage.ESQL,
-            text=f"FROM {', '.join(operation.scope.index_patterns)} | WHERE {field} IS NOT NULL "
+            text=f"FROM {from_} | WHERE {field} IS NOT NULL "
             f"| STATS count = COUNT(*) BY {field} | SORT count DESC | LIMIT 50",
         )
         if not outcome.ok or outcome.evidence_ref is None:
@@ -126,7 +127,7 @@ async def alert_mission_input(
 
     ``entity`` restricts the facts to the alerts of one host / address (an alert group of the
     standing queue); ``signature_field`` to one signature field."""
-    known = await query.fields_for(operation)
+    known = await query.fields_for(operation, include_alerts=True)
     entity_where = ""
     entity_text = ""
     if entity is not None:
@@ -154,6 +155,7 @@ async def alert_mission_input(
     docs: list[dict[str, object]] = []
     ledger = ""
     reason = ""
+    from_ = ", ".join(query.targets_for(operation, include_alerts=True))
     fields = await _signature_fields(query, operation)
     if signature_field is not None:
         if signature_field not in fields:
@@ -163,7 +165,7 @@ async def alert_mission_input(
         outcome = await query.run(
             ctx,
             language=QueryLanguage.ESQL,
-            text=f"FROM {', '.join(operation.scope.index_patterns)} "
+            text=f"FROM {from_} "
             f"| WHERE {field} == {_q(signature)}{entity_where} "
             f"| KEEP {', '.join(keep)} | SORT @timestamp ASC",
             analytic=True,
