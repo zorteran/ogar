@@ -508,5 +508,6 @@ async def test_an_instance_not_serving_the_environment_leaves_the_action_pending
     async with sessions() as session:
         again = await session.get(type(row), row.id)
         assert again is not None and again.status == "pending"
-    done = await here.decide(allowed, row.id, approve=True, actor=ANALYST)
+    lead = Actor(type="human", id="lead")  # four-eyes: not the person who requested it
+    done = await here.decide(allowed, row.id, approve=True, actor=lead)
     assert done.status == "executed" and ran == ["x"]

@@ -554,7 +554,7 @@ function header(ctx, m, tab) {
   const counts = {};
   for (const hyp of hyps) counts[hyp.props.status] = (counts[hyp.props.status] || 0) + 1;
   const tokens = m.snapshot.tokens;
-  const live = mission.status === "open" || mission.status === "running";
+  const live = mission.status === "open" || mission.status === "queued" || mission.status === "running";
   return [
     ui.viewHead({
       title: mission.title, classification: mission.classification,
@@ -608,7 +608,7 @@ export function view(ctx) {
       if (snapshot.mission.operation_id !== ctx.op.id) return ui.empty(t("state.not_found"), t("mission.other_operation"), { icon: "warning", action: ui.linkButton(t("nav.missions"), ctx.href("missions")) });
       const m = model(snapshot, ledger);
       ctx.crumb(m.mission.title);
-      if (m.mission.status === "open" || m.mission.status === "running") { liveMissions.add(id); subscribe(ctx, id); }
+      if (m.mission.status === "open" || m.mission.status === "queued" || m.mission.status === "running") { liveMissions.add(id); subscribe(ctx, id); }
       else liveMissions.delete(id);
       const selected = ctx.q.n ? m.byRef.get(ctx.q.n) : null;
       if (selected) ctx.drawer(nodeDrawer(ctx, m, selected));

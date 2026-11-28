@@ -36,7 +36,7 @@ from ogar.db.models import (
 )
 from ogar.db.session import SessionFactory
 from ogar.dco.inventory import find_inventory_node
-from ogar.domain.models import Actor, Operation, OperationArchivedError, TimeRange
+from ogar.domain.models import SYSTEM, Actor, Operation, OperationArchivedError, TimeRange
 from ogar.evidence.redact import clean_entities, clean_text
 from ogar.graphs import store
 from ogar.graphs.kinds import (
@@ -557,9 +557,16 @@ class HuntService:
         async with self._sessions() as session:
             return await self._mission(session, mission_id)
 
-    async def set_status(self, mission_id: uuid.UUID, status: str) -> None:
+    async def set_status(
+        self, mission_id: uuid.UUID, status: str, *, event: str | None = None
+    ) -> None:
+        """Set the mission status. ``event`` also records a mission event (the live feed of the
+        UI refreshes on it): used for the ``queued`` <-> ``open`` moves of the mission gate."""
         async with self._sessions() as session, session.begin():
-            (await self._mission(session, mission_id)).status = status
+            mission = await self._mission(session, mission_id)
+            mission.status = status
+            if event is not None:
+                self._event(session, mission, event, SYSTEM, status=status)
 
     async def close_mission(self, mission_id: uuid.UUID, summary: str, actor: Actor) -> None:
         async with self._sessions() as session, session.begin():

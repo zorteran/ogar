@@ -14,6 +14,7 @@ from ogar.db.models import AgentStepRow
 from ogar.db.session import SessionFactory
 from ogar.domain.models import Operation
 from ogar.guard.scope import cluster_in_scope
+from ogar.hunt.gate import MissionGate
 from ogar.hunt.service import EnvOverview, HuntService
 from ogar.knowledge.reviews import ReviewService
 from ogar.knowledge.service import KnowledgeService
@@ -41,8 +42,13 @@ class Deps:
     reviews: ReviewService = field(default=None)  # type: ignore[assignment]
     #: test hook for the embeddings endpoint
     embedding_transport: Any = None
+    #: how many missions this process drives at once (``engine.max_concurrent_missions``); one
+    #: per Deps, never shared between Deps. Chat is not gated by it.
+    mission_gate: MissionGate = field(default=None)  # type: ignore[assignment]
 
     def __post_init__(self) -> None:
+        if self.mission_gate is None:
+            self.mission_gate = MissionGate(self.settings.engine.max_concurrent_missions)
         if self.knowledge is None:
             self.knowledge = KnowledgeService(self.sessions, self.settings.classification.default)
         if self.reviews is None:

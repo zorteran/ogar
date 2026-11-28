@@ -117,7 +117,7 @@ export function view(ctx) {
       const per = (m) => summary.per_mission[m.id] || {};
       const toolbar = h("div", { class: "toolbar" },
         ui.search(ctx.q.q, (q) => ctx.setQuery({ q }), t("missions.filter")),
-        ui.segmented([{ value: "", label: t("filter.all"), count: missions.length }, ...["open", "running", "closed", "failed", "interrupted"].filter((s) => byStatus[s]).map((s) => ({ value: s, label: tk("mission", s), count: byStatus[s] }))], status, (value) => ctx.setQuery({ status: value }), t("missions.status")));
+        ui.segmented([{ value: "", label: t("filter.all"), count: missions.length }, ...["open", "queued", "running", "closed", "failed", "interrupted"].filter((s) => byStatus[s]).map((s) => ({ value: s, label: tk("mission", s), count: byStatus[s] }))], status, (value) => ctx.setQuery({ status: value }), t("missions.status")));
       if (!missions.length) {
         return ui.empty(t("missions.empty"), t("missions.empty_detail"), { icon: "missions", command: `ogar mission run -o ${ctx.op.name} "…"`, action: ui.gated(ctx, "analyst", ui.button(t("missions.new"), { kind: "primary", glyph: "plus", onclick: () => newMission(ctx) })) });
       }

@@ -302,6 +302,7 @@ function paintTopbar(route) {
     opSelect,
     h("nav", { class: "crumbs grow", id: "crumbs", "aria-label": t("nav.breadcrumb") }),
     route.op ? jobs.chip() : null,
+    app.session.auth_mode === "none" ? h("span", { class: "chip warn", title: t("session.no_auth_title") }, icon("warning"), h("span", {}, t("session.no_auth"))) : null,
     h("span", { class: "live", id: "live", role: "status" }),
     h("a", { class: "btn", href: router.href(["sources"]), title: `${t("nav.sources")} (g s)`, "aria-current": route.screen === "sources" ? "page" : null }, icon("database"), h("span", { class: "topbar-optional" }, t("nav.sources"))),
     h("button", { class: "btn", type: "button", onclick: openPalette, title: t("palette.title") }, icon("search"), h("span", { class: "topbar-optional" }, t("palette.open")), h("kbd", {}, "Ctrl K")),

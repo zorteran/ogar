@@ -57,9 +57,10 @@ async def tool_create_mission(
     )
     result: dict[str, Any] = {"mission_id": str(mission.id), "status": "open"}
     if run:
-        await roles.run_intake(deps, op, mission.id)
-        stats = await run_mission(deps, op, mission.id)
-        await build_report(deps, op, mission.id)
+        async with deps.mission_gate.slot(deps.hunt, mission.id):
+            await roles.run_intake(deps, op, mission.id)
+            stats = await run_mission(deps, op, mission.id)
+            await build_report(deps, op, mission.id)
         result |= {
             "status": "closed",
             "planner_wakes": stats.planner_wakes,
