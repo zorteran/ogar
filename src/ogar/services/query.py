@@ -31,6 +31,8 @@ from ogar.backends.base import (
     RemoteClusterInfo,
     SiemBackend,
 )
+from ogar.backends.warnings import WarningCode, rows_may_be_missing
+from ogar.backends.warnings import classify as classify_warning
 from ogar.config import DEFAULT_SOURCE, ResolvedEnvironment
 from ogar.db.models import QueryLedgerRow
 from ogar.db.session import SessionFactory
@@ -39,6 +41,7 @@ from ogar.evidence import store as evidence
 from ogar.evidence.summary import ResultSummary, summarize
 from ogar.guard import dsl_inspect, esql_inspect, ppl_inspect
 from ogar.guard.hints import repair_hint
+from ogar.guard.multi_value import fields_in_expression
 from ogar.guard.policy import (
     PolicyViolation,
     SuspectQuery,
@@ -80,6 +83,10 @@ class QueryOutcome(BaseModel):
     #: aliases of remote clusters that did not answer fully (status stays ok: data did come
     #: back, but absence of hits proves nothing for these clusters)
     incomplete: list[str] = []
+    #: warnings the SIEM attached to the answer (bounded, deduplicated)
+    warnings: list[str] = []
+    #: the SIEM said it skipped rows while evaluating the query: "no rows" proves nothing
+    rows_may_be_missing: bool = False
 
     @property
     def ok(self) -> bool:
@@ -147,6 +154,9 @@ class QueryService:
             tuple[str, tuple[str, ...]], tuple[float, dict[str, FieldInfo]]
         ] = {}
         self._remote_cache: dict[str, tuple[float, list[RemoteClusterInfo]]] = {}
+        #: per source: fields the SIEM reported as dropping rows in a comparison (multi-valued
+        #: in practice); the guard refuses comparisons on them from then on. In memory only.
+        self._learned_multi_valued: dict[str, set[str]] = {}
 
     # ------------------------------------------------------------------ sources
 
@@ -207,6 +217,7 @@ class QueryService:
         self._environments = dict(environments)
         self._field_cache.clear()
         self._remote_cache.clear()
+        self._learned_multi_valued.clear()
         return old
 
     def primary_of(self, operation: Operation) -> str:
@@ -340,6 +351,7 @@ class QueryService:
             )
         took = int((time.monotonic() - started) * 1000)
         incomplete = await self._incomplete_clusters(name, result, targets)
+        self._learn_multi_valued(name, result.warnings)
         return await self._finish(
             ctx,
             name,
@@ -354,7 +366,17 @@ class QueryService:
             summary=summarize(result, limits.sample_size),
             deep_link=backend.deep_link(request),
             incomplete=incomplete,
+            warnings=result.warnings,
         )
+
+    def _learn_multi_valued(self, source: str, warnings: list[str]) -> None:
+        """Remember the fields a ``rows_dropped`` warning names, for the guard (per source)."""
+        for text in warnings:
+            hit = classify_warning(text)
+            if hit is not None and hit.code is WarningCode.ROWS_DROPPED and hit.expr:
+                found = fields_in_expression(hit.expr)
+                if found:
+                    self._learned_multi_valued.setdefault(source, set()).update(found)
 
     # ------------------------------------------------------------------ cross-cluster state
 
@@ -451,7 +473,7 @@ class QueryService:
             try:
                 info = esql_inspect.inspect(text)
                 check_esql_policy(info)
-                check_esql_pitfalls(info)
+                check_esql_pitfalls(info, self._learned_multi_valued.get(source, ()))
             except esql_inspect.EsqlSyntaxError as exc:
                 raise _Rejected(QueryStatus.REJECTED_VALIDATION, f"syntax: {exc}") from exc
             except SuspectQuery as exc:
@@ -585,6 +607,7 @@ class QueryService:
         summary: ResultSummary | None = None,
         deep_link: str | None = None,
         incomplete: list[str] | None = None,
+        warnings: list[str] | None = None,
     ) -> QueryOutcome:
         backend_kind = (
             (await self._backends[source].capabilities()).backend
@@ -624,6 +647,7 @@ class QueryService:
                     reject_reason=reason,
                     evidence_ref=evidence_ref,
                     **({"incomplete_clusters": incomplete} if incomplete else {}),
+                    **({"warnings": warnings} if warnings else {}),
                     classification=classification,
                 )
             )
@@ -635,7 +659,8 @@ class QueryService:
                 object_ref=f"query_ledger:{ledger_id}",
                 operation_id=ctx.operation.id,
                 detail=({"reason": reason} if reason else {})
-                | ({"incomplete_clusters": incomplete} if incomplete else {}),
+                | ({"incomplete_clusters": incomplete} if incomplete else {})
+                | ({"warnings": warnings} if warnings else {}),
             )
         return QueryOutcome(
             status=status,
@@ -646,6 +671,8 @@ class QueryService:
             deep_link=deep_link,
             duration_ms=duration_ms,
             incomplete=incomplete or [],
+            warnings=warnings or [],
+            rows_may_be_missing=rows_may_be_missing(warnings),
             hint=repair_hint(language.value, status.value, reason) if reason else None,
         )
 

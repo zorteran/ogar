@@ -38,12 +38,17 @@ from ogar.backends.base import (
     select_dataset_fields,
     split_cluster,
 )
+from ogar.backends.warnings import WarningCode, register_pattern
 from ogar.domain.models import TimeRange
 from ogar.guard import esql_inspect
 from ogar.guard.esql_inspect import Command, Token
 from ogar.guard.scope import cluster_in_scope, target_allowed
 
 Doc = dict[str, Any]
+
+register_pattern(
+    WarningCode.ROWS_DROPPED, r"evaluation of \[(?P<expr>.*)\] failed, treating result as null"
+)
 
 
 def _match_value(cell: Any, wanted: Any) -> bool:
@@ -111,6 +116,13 @@ class MemorySiemBackend:
         #: aliases for which ES|QL across clusters is refused (as on a Basic licence)
         self.esql_blocked_remotes: set[str] = set()
         self.executed: list[QueryRequest] = []
+        #: test hook: warnings attached to every executed result (as an engine would report them)
+        self.warnings: list[str] = []
+
+    def warn_rows_dropped(self, expr: str = 'event.action == "start"') -> None:
+        """Make every following result carry the warning a real engine gives when a comparison
+        on a multi-valued field silently drops rows."""
+        self.warnings.append(f"evaluation of [{expr}] failed, treating result as null.")
 
     # ------------------------------------------------------------------ helpers
 
@@ -344,6 +356,7 @@ class MemorySiemBackend:
             rows=[[d.get(n) for n in names] for d in rows],
             truncated=truncated,
             clusters=self._cluster_results(patterns),
+            warnings=[] if dry else list(self.warnings),
         )
 
     @staticmethod
@@ -366,7 +379,11 @@ class MemorySiemBackend:
             if peek() == "NOT":
                 pos += 1
                 return not factor()
-            if peek() == "MATCH" and pos + 5 < len(toks) and toks[pos + 1].text == "(":
+            if (
+                peek() in ("MATCH", "MV_CONTAINS")
+                and pos + 5 < len(toks)
+                and toks[pos + 1].text == "("
+            ):
                 # MATCH(field, literal): true when ANY value of the field equals the literal
                 name = need(toks[pos + 2].text.strip("`"))
                 if toks[pos + 3].text != "," or toks[pos + 5].text != ")":

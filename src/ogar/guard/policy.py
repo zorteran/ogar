@@ -7,7 +7,10 @@ rejected until someone reviews them and adds them here.
 
 from __future__ import annotations
 
+from collections.abc import Container
+
 from ogar.guard.esql_inspect import EsqlInfo
+from ogar.guard.multi_value import advice, find_unsafe
 
 SOURCE_COMMANDS = frozenset({"FROM", "TS"})
 
@@ -47,13 +50,20 @@ class SuspectQuery(Exception):
     """The query is valid ES|QL but almost certainly does not mean what its author meant."""
 
 
-def check_esql_pitfalls(info: EsqlInfo) -> None:
+def check_esql_pitfalls(info: EsqlInfo, learned_multi_valued: Container[str] = ()) -> None:
     """Refuse constructs that silently match the wrong rows.
 
     ``LOCATE(string, substring)``: with the arguments swapped - ``LOCATE("needle", field)`` -
     the call looks for the FIELD inside the literal. It returns 0 for almost every row and 1
     for every row whose field is an empty string, so a hunt "finds" all processes without a
-    command line (seen live: 53 system processes reported as shadow-copy deletion)."""
+    command line (seen live: 53 system processes reported as shadow-copy deletion).
+
+    ``==`` / ``!=`` / ``IN`` / ``LIKE`` / ``RLIKE`` on a field that can hold several values
+    (``event.action`` of Elastic Defend, ``related.ip``, ...): the engine turns the comparison
+    into null and the row silently disappears, so a real event reads as "0 rows"."""
+    unsafe = find_unsafe(info, learned_multi_valued)
+    if unsafe is not None:
+        raise SuspectQuery(advice(unsafe))
     for cmd in info.commands:
         toks = cmd.tokens
         for i in range(len(toks) - 4):

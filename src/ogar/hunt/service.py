@@ -26,6 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ogar.attack.stix_loader import TechniqueStatus, validate_technique_id
 from ogar.audit import log as audit
+from ogar.backends.warnings import rows_may_be_missing
 from ogar.db.models import (
     GraphNodeRow,
     MissionRow,
@@ -1190,6 +1191,14 @@ class HuntService:
             intent_node = await store.get_node(session, intent_id)
             if intent_node is None or intent_node.kind != "intent":
                 raise HuntError("unknown intent")
+            if stance == "refutes" and rows_may_be_missing(ledger.warnings):
+                raise HuntError(
+                    f"query {short(ledger.id)} cannot refute anything: the SIEM reported that it "
+                    "skipped rows while evaluating it (a comparison on a multi-valued field), so "
+                    "its result is incomplete. Re-run the query correctly (find_events, or "
+                    "MV_CONTAINS(field, value) / MATCH(field, value)) and cite the new ledger_id; "
+                    "record this one as neutral or supports only."
+                )
             obs = Observation(
                 text=clean_text(text),
                 intent_id=str(intent_id),

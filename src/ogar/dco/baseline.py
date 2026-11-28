@@ -63,7 +63,7 @@ SECTIONS: dict[str, tuple[tuple[str, ...], str, tuple[str, ...]]] = {
     ),
     "auth_patterns": (
         ("user.name", "event.outcome", "host.name"),
-        'WHERE event.category == "authentication" | STATS count = COUNT(*) BY user.name, host.name, event.outcome',
+        'WHERE MATCH(event.category, "authentication") | STATS count = COUNT(*) BY user.name, host.name, event.outcome',
         ("user.name", "host.name", "event.outcome"),
     ),
     "processes": (

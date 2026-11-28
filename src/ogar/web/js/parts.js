@@ -23,7 +23,11 @@ export function nodeIcon(kind) {
 // ---------------------------------------------------------------- ledger
 
 export function queryStatus(row) {
-  return [ui.badge("qstatus", row.status), row.incomplete_clusters && row.incomplete_clusters.length ? ui.blind(t("ledger.incomplete")) : null];
+  return [
+    ui.badge("qstatus", row.status),
+    row.incomplete_clusters && row.incomplete_clusters.length ? ui.blind(t("ledger.incomplete")) : null,
+    row.warnings && row.warnings.length ? ui.tag(t("ledger.warnings"), "amber", "warning") : null,
+  ];
 }
 
 /** Ledger table. options: {selected, onOpen(row), missions: {id: title} | null, ctx} */
@@ -66,6 +70,12 @@ export function ledgerDetail(ctx, row, missions) {
     h("div", { class: "row wrapping" }, queryStatus(row), h("span", { class: "chip mono" }, row.language), ui.external(t("ledger.open_kibana"), row.deep_link)),
     row.incomplete_clusters && row.incomplete_clusters.length
       ? ui.note([h("strong", {}, t("ledger.incomplete_title")), " ", t("ledger.incomplete_text", { clusters: row.incomplete_clusters.join(", ") })], "violet", "eyeoff") : null,
+    row.warnings && row.warnings.length
+      ? ui.note([
+        h("strong", {}, t(row.rows_may_be_missing ? "ledger.rows_dropped_title" : "ledger.warnings_title")), " ",
+        row.rows_may_be_missing ? t("ledger.rows_dropped_text") : null,
+        h("ul", { class: "prose mono", style: { "margin-top": "4px" } }, row.warnings.map((w) => h("li", {}, w))),
+      ], "amber", "warning") : null,
     row.reject_reason ? ui.note([h("strong", {}, rejected ? tk("qstatus", row.status) : t("ledger.error")), h("div", { class: "prose mono", style: { "margin-top": "4px" } }, row.reject_reason)], rejected ? "amber" : "red", rejected ? "blocked" : "cross") : null,
     h("div", {}, h("h3", { class: "title", style: { "margin-bottom": "6px" } }, t("ledger.query")), ui.code(row.query_text, { label: t("ledger.query") })),
     ui.kv([
