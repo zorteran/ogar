@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import Literal, TypeVar
 
 from pydantic import BaseModel
@@ -49,6 +50,7 @@ from ogar.graphs.kinds import (
 )
 from ogar.guard.hints import ESQL_CCS_LICENCE_RE, ESQL_CCS_LICENCE_REASON
 from ogar.guard.scope import cluster_in_scope
+from ogar.knowledge.inventory import sync_assets_from_env
 
 Family = Literal["zeek", "suricata", "endpoint", "other"]
 
@@ -227,6 +229,31 @@ async def run_discovery_sources(
                 sessions, backends[name], operation, actor=actor, source=name, primary=primary
             )
     return out
+
+
+@dataclass
+class DiscoveryRun:
+    summaries: dict[str, DiscoverySummary]
+    assets_created: int = 0
+    assets_updated: int = 0
+
+
+async def discover_operation(
+    sessions: SessionFactory,
+    backends: Mapping[str, SiemBackend],
+    operation: Operation,
+    *,
+    actor: Actor,
+    primary: str,
+) -> DiscoveryRun:
+    """What ``ogar discover`` does: discovery over every source of the scope, then the assets of
+    the operation's environment are refreshed from the environment graph. Shared by the CLI and
+    the ``discovery`` job."""
+    summaries = await run_discovery_sources(
+        sessions, backends, operation, actor=actor, primary=primary
+    )
+    created, updated = await sync_assets_from_env(sessions, operation, actor=actor)
+    return DiscoveryRun(summaries, created, updated)
 
 
 def _probe_index(alias: str, patterns: list[str]) -> str | None:

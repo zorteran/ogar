@@ -45,3 +45,21 @@ Analityk pierwszej linii nie pracuje na sygnaturach, tylko na kolejce: „co now
   tak wygląda, dopóki nie ma o niej faktu.
 - Opóźnienie triage'u to okres crona plus czas misji (ok. 2 minut na grupę na modelu 27B).
 - Alert, który pojawia się w grupie już ocenionej, nie jest oceniany ponownie przed końcem karencji.
+
+## Uzupełnienie: kolejność, dziedziczenie werdyktu, grupy powiązane
+
+- **Kolejność listy** (endpoint `/alerts` i kolejka `triage_next` — ta sama funkcja): najpierw
+  stan `new` / `failed`, potem ważność (critical > high > medium > low > info > brak), potem
+  `last_seen` malejąco. Limit stosuje się po posortowaniu.
+- **Dziedziczenie werdyktu między operacjami jednego środowiska.** Przy synchronizacji nowa grupa
+  (ten sam rodzaj, sygnatura i encja) bierze werdykt grupy `triaged` z innej operacji tego samego
+  środowiska, jeśli jej `triaged_last_seen` jest nie starszy niż `last_seen` nowej grupy (od tamtego
+  werdyktu nie przyszły nowe alerty). Grupa dostaje `state=triaged`, ten sam werdykt i powód oraz
+  `inherited_from {operation, mission_id, triaged_at}`. Dziedziczenie nie kosztuje budżetu
+  (`_day_used` pomija takie grupy). Nowe alerty po werdykcie → grupa zostaje `new`; ponowny triage
+  albo ponowne otwarcie zeruje `inherited_from`.
+- **Ten sam incydent, kilka reguł.** Grupy jednej operacji o tej samej encji (hoście), których okna
+  `[first_seen, last_seen]` nakładają się z zapasem 5 minut, są `related` (relacja liczona w kodzie,
+  nie scalanie). Gdy `triage_next` ma ocenić grupę, której powiązana grupa dostała `true_positive`
+  w ciągu `alerts.retriage_hours`, tekst misji dostaje o tym jedno zdanie (z powodem, do 300
+  znaków). Werdykt nie jest kopiowany automatycznie.

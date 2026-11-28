@@ -30,7 +30,7 @@ from ogar.agents.reporter import build_report
 from ogar.attack.stix_loader import TechniqueStatus, validate_technique_id
 from ogar.audit import log as audit
 from ogar.backends.base import QueryLanguage
-from ogar.db.models import GraphNodeRow, MissionRow
+from ogar.db.models import GraphNodeRow, MissionRow, OperationRow
 from ogar.db.session import SessionFactory
 from ogar.domain.models import Actor, Operation, QueryContext
 from ogar.graphs import store
@@ -85,6 +85,8 @@ class SyncResult(BaseModel):
     new: int = 0
     updated: int = 0
     reopened: int = 0
+    #: new groups that took the verdict of another operation of the environment (no budget)
+    inherited: int = 0
     queries: int = 0
     ledger_ids: list[str] = Field(default_factory=list)
     #: signature fields whose query failed (the other fields were still synced)
@@ -193,6 +195,46 @@ def _cell(row: dict[str, Any], name: str) -> Any:
 # ------------------------------------------------------------------ reading groups
 
 
+#: list order: most severe first, then ``info`` (not a SIEM severity, kept for completeness),
+#: then groups whose severity is unknown
+LIST_SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4, UNKNOWN: 5}
+#: states that still ask for a human or the queue: they list first
+OPEN_STATES = ("new", "failed")
+#: groups of one entity whose windows come this close count as one incident (``related``)
+RELATED_SLACK = timedelta(minutes=5)
+
+
+def list_order(records: list[GroupRecord]) -> list[GroupRecord]:
+    """The order of the list endpoint and of the triage queue: state ``new`` / ``failed``
+    first, then severity (critical > high > medium > low > info > unknown), then ``last_seen``
+    newest first (largest count breaks ties)."""
+    epoch = datetime.min.replace(tzinfo=UTC)
+    by_recency = sorted(
+        records, key=lambda g: (parse_ts(g.props.last_seen) or epoch, g.props.count), reverse=True
+    )
+    by_severity = sorted(
+        by_recency,
+        key=lambda g: LIST_SEVERITY_ORDER.get(g.props.severity, len(LIST_SEVERITY_ORDER)),
+    )
+    return sorted(by_severity, key=lambda g: g.props.state not in OPEN_STATES)
+
+
+def filter_groups(
+    records: list[GroupRecord],
+    *,
+    state: str | None = None,
+    verdict: str | None = None,
+    limit: int | None = None,
+) -> list[GroupRecord]:
+    found = [
+        g
+        for g in records
+        if (state is None or g.props.state == state)
+        and (verdict is None or g.props.verdict == verdict)
+    ]
+    return found if limit is None else found[:limit]
+
+
 async def list_groups(
     sessions: SessionFactory,
     operation: Operation,
@@ -201,19 +243,38 @@ async def list_groups(
     verdict: str | None = None,
     limit: int | None = None,
 ) -> list[GroupRecord]:
-    """Groups of the operation, newest ``last_seen`` first."""
+    """Groups of the operation in :func:`list_order` (the limit applies after ordering)."""
     async with sessions() as session:
         rows = await store.nodes(
             session, graph=Graph.ENV, scope=str(operation.id), kind="alert_group"
         )
-    found = [_record(r) for r in rows]
-    if state is not None:
-        found = [g for g in found if g.props.state == state]
-    if verdict is not None:
-        found = [g for g in found if g.props.verdict == verdict]
-    epoch = datetime.min.replace(tzinfo=UTC)
-    found.sort(key=lambda g: (parse_ts(g.props.last_seen) or epoch, g.props.count), reverse=True)
-    return found if limit is None else found[:limit]
+    return filter_groups(
+        list_order([_record(r) for r in rows]), state=state, verdict=verdict, limit=limit
+    )
+
+
+def related_groups(records: list[GroupRecord]) -> dict[uuid.UUID, list[GroupRecord]]:
+    """Deterministic relation (not a merge): groups with the same entity whose
+    ``[first_seen, last_seen]`` windows overlap within :data:`RELATED_SLACK`. Groups without an
+    entity (``-``) are never related."""
+    by_entity: dict[str, list[GroupRecord]] = {}
+    for g in records:
+        if g.props.entity != "-" and parse_ts(g.props.first_seen) and parse_ts(g.props.last_seen):
+            by_entity.setdefault(g.props.entity, []).append(g)
+    out: dict[uuid.UUID, list[GroupRecord]] = {}
+    for members in by_entity.values():
+        for a in members:
+            a_first, a_last = _when(a.props.first_seen), _when(a.props.last_seen)
+            near = [
+                b
+                for b in members
+                if b.id != a.id
+                and _when(b.props.first_seen) - RELATED_SLACK <= a_last
+                and a_first - RELATED_SLACK <= _when(b.props.last_seen)
+            ]
+            if near:
+                out[a.id] = near
+    return out
 
 
 async def get_group(sessions: SessionFactory, operation: Operation, ref: str) -> GroupRecord:
@@ -229,8 +290,15 @@ async def get_group(sessions: SessionFactory, operation: Operation, ref: str) ->
     return matches[0]
 
 
-async def group_views(sessions: SessionFactory, records: list[GroupRecord]) -> list[dict[str, Any]]:
-    """The JSON shape of the API: every prop of the group, plus ``mission`` (id, status)."""
+async def group_views(
+    sessions: SessionFactory,
+    records: list[GroupRecord],
+    *,
+    universe: list[GroupRecord] | None = None,
+) -> list[dict[str, Any]]:
+    """The JSON shape of the API: every prop of the group, plus ``mission`` (id, status) and
+    ``related`` (see :func:`related_groups`; computed over ``universe`` = every group of the
+    operation, ``records`` when not given)."""
     ids = [uuid.UUID(g.props.mission_id) for g in records if g.props.mission_id]
     statuses: dict[str, str] = {}
     if ids:
@@ -239,6 +307,7 @@ async def group_views(sessions: SessionFactory, records: list[GroupRecord]) -> l
                 select(MissionRow.id, MissionRow.status).where(MissionRow.id.in_(ids))
             )
             statuses = {str(i): s for i, s in result.all()}
+    related = related_groups(universe if universe is not None else records)
     out: list[dict[str, Any]] = []
     for g in records:
         mid = g.props.mission_id
@@ -251,6 +320,17 @@ async def group_views(sessions: SessionFactory, records: list[GroupRecord]) -> l
                 "updated_at": g.updated_at,
                 **g.props.model_dump(mode="json"),
                 "mission": {"id": mid, "status": statuses[mid]} if mid in statuses else None,
+                "related": [
+                    {
+                        "id": str(r.id),
+                        "ref": r.ref,
+                        "signature": r.props.signature,
+                        "severity": r.props.severity,
+                        "state": r.props.state,
+                        "verdict": r.props.verdict,
+                    }
+                    for r in related.get(g.id, [])
+                ],
             }
         )
     return out
@@ -387,6 +467,58 @@ async def _valid_techniques(deps: Deps, wanted: set[str]) -> dict[str, str]:
     return out
 
 
+async def _inheritable(session: Any, operation: Operation) -> dict[str, tuple[AlertGroup, str]]:
+    """Triaged groups of the *other* operations of this environment, by dedup key, with the
+    name of the operation: per key the most recently triaged one."""
+    others = (
+        await session.execute(
+            select(OperationRow.id, OperationRow.name).where(
+                OperationRow.environment == operation.environment,
+                OperationRow.id != operation.id,
+            )
+        )
+    ).all()
+    best: dict[str, tuple[AlertGroup, str]] = {}
+    epoch = datetime.min.replace(tzinfo=UTC)
+    for op_id, op_name in others:
+        for row in await store.nodes(
+            session, graph=Graph.ENV, scope=str(op_id), kind="alert_group"
+        ):
+            props = AlertGroup.model_validate(row.props)
+            if props.state != "triaged" or props.verdict is None:
+                continue
+            have = best.get(row.dedup_key)
+            if have is None or (parse_ts(props.triaged_at) or epoch) > (
+                parse_ts(have[0].triaged_at) or epoch
+            ):
+                best[row.dedup_key] = (props, op_name)
+    return best
+
+
+def _inherit(found: AlertGroup, source: AlertGroup, op_name: str) -> AlertGroup | None:
+    """``found`` with the verdict of ``source`` when no alert is newer than that verdict."""
+    covered = parse_ts(source.triaged_last_seen)
+    if source.verdict is None or covered is None:
+        return None
+    if covered < (parse_ts(found.last_seen) or covered):
+        return None  # newer alerts since that verdict: normal triage
+    origin = source.inherited_from or {
+        "operation": op_name,
+        "mission_id": source.mission_id,
+        "triaged_at": source.triaged_at,
+    }
+    return found.model_copy(
+        update={
+            "state": "triaged",
+            "verdict": source.verdict,
+            "verdict_reason": source.verdict_reason,
+            "triaged_at": source.triaged_at,
+            "triaged_last_seen": found.last_seen,
+            "inherited_from": origin,
+        }
+    )
+
+
 async def _sync(deps: Deps, operation: Operation, actor: Actor, now: datetime) -> SyncResult:
     result = SyncResult()
     seen = await _read_groups(deps, operation, actor, result)
@@ -400,6 +532,7 @@ async def _sync(deps: Deps, operation: Operation, actor: Actor, now: datetime) -
             r.dedup_key: r
             for r in await store.nodes(session, graph=Graph.ENV, scope=scope, kind="alert_group")
         }
+        donors = await _inheritable(session, operation) if len(existing) < len(seen) else {}
         changed: list[AlertGroup] = []
         # a run that died hard (kill -9) leaves "triaging" behind; we hold the queue, so no
         # one is triaging: it failed
@@ -419,20 +552,23 @@ async def _sync(deps: Deps, operation: Operation, actor: Actor, now: datetime) -
             techniques = sorted({valid[t] for t in (found.techniques or set()) if t in valid})
             current = existing.get(key)
             if current is None:
-                changed.append(
-                    AlertGroup(
-                        signature=found.signature,
-                        kind=found.kind,
-                        entity=found.entity,
-                        entity_kind=found.entity_kind,
-                        count=found.count,
-                        first_seen=found.first_seen,
-                        last_seen=found.last_seen,
-                        severity=found.severity,
-                        technique_ids=techniques,
-                        ledger_id=found.ledger_id,
-                    )
+                fresh_group = AlertGroup(
+                    signature=found.signature,
+                    kind=found.kind,
+                    entity=found.entity,
+                    entity_kind=found.entity_kind,
+                    count=found.count,
+                    first_seen=found.first_seen,
+                    last_seen=found.last_seen,
+                    severity=found.severity,
+                    technique_ids=techniques,
+                    ledger_id=found.ledger_id,
                 )
+                donor = donors.get(key)
+                inherited = _inherit(fresh_group, *donor) if donor else None
+                if inherited is not None:
+                    result.inherited += 1
+                changed.append(inherited or fresh_group)
                 result.new += 1
                 continue
             old = AlertGroup.model_validate(current.props)
@@ -457,6 +593,7 @@ async def _sync(deps: Deps, operation: Operation, actor: Actor, now: datetime) -
                 reopen = cooled and (newer or old.state == "failed")
             if reopen:
                 update["state"] = "new"
+                update["inherited_from"] = None  # news since: the inherited verdict is void
             fresh = old.model_copy(update=update)
             # every sync writes new ledger rows: that alone is not a change worth rewriting
             if fresh.model_copy(update={"ledger_id": old.ledger_id}) == old:
@@ -595,6 +732,34 @@ def _outcome(group_id: uuid.UUID, props: AlertGroup) -> GroupOutcome:
     )
 
 
+async def _related_note(
+    deps: Deps, operation: Operation, group_id: uuid.UUID, now: datetime
+) -> str:
+    """Mission input text for a related group (same host, overlapping window) that was triaged
+    ``true_positive`` within ``alerts.retriage_hours``; empty when there is none. The verdict is
+    never copied: the triage only gets the fact and can be short."""
+    records = await list_groups(deps.sessions, operation)
+    near = related_groups(records).get(group_id, [])
+    since = now - timedelta(hours=deps.settings.alerts.retriage_hours)
+    hits = [
+        g
+        for g in near
+        if g.props.state == "triaged"
+        and g.props.verdict == "true_positive"
+        and (at := parse_ts(g.props.triaged_at)) is not None
+        and at >= since
+    ]
+    if not hits:
+        return ""
+    hit = max(hits, key=lambda g: parse_ts(g.props.triaged_at) or datetime.min.replace(tzinfo=UTC))
+    mission = hit.props.mission_id or (hit.props.inherited_from or {}).get("mission_id") or "?"
+    reason = _cut(hit.props.verdict_reason or "no reason recorded", 300)
+    return (
+        f"\n\nRelated alert group {hit.props.signature} on the same host and time window was "
+        f"triaged as true_positive in mission {mission}: {reason}"
+    )
+
+
 async def _triage(
     deps: Deps, operation: Operation, group_id: uuid.UUID, actor: Actor, now: datetime | None
 ) -> GroupOutcome:
@@ -615,6 +780,7 @@ async def _triage(
             entity_kind=group.entity_kind,
             signature_field=FIELD_OF[group.kind],
         )
+        text += await _related_note(deps, operation, group_id, now or datetime.now(UTC))
         mission = await deps.hunt.create_mission(
             operation,
             title=f"Alert: {group.signature} @ {group.entity}",
@@ -624,7 +790,14 @@ async def _triage(
         )
         mission_id = mission.id
         # marked before the work starts: a crash leaves a trace, never an unmarked mission
-        await _patch(deps, group_id, state="triaging", mission_id=str(mission_id), error=None)
+        await _patch(
+            deps,
+            group_id,
+            state="triaging",
+            mission_id=str(mission_id),
+            error=None,
+            inherited_from=None,
+        )
         await _audit(
             deps,
             operation,
@@ -759,17 +932,16 @@ async def _day_used(deps: Deps, operation: Operation, now: datetime) -> int:
     return sum(
         1
         for g in await list_groups(deps.sessions, operation)
-        if (at := parse_ts(g.props.triaged_at)) is not None and at >= since
+        if g.props.inherited_from is None
+        and (at := parse_ts(g.props.triaged_at)) is not None
+        and at >= since
     )
 
 
 def queue_order(records: list[GroupRecord]) -> list[GroupRecord]:
-    """Severity (critical first, unknown last), then newest ``last_seen``, then biggest count."""
-    epoch = datetime.min.replace(tzinfo=UTC)
-    by_recency = sorted(
-        records, key=lambda g: (parse_ts(g.props.last_seen) or epoch, g.props.count), reverse=True
-    )
-    return sorted(by_recency, key=lambda g: SEVERITY_ORDER.get(g.props.severity, 4))
+    """The triage order is the list order (see :func:`list_order`): the queue takes
+    groups from the top of what the analyst sees."""
+    return list_order(records)
 
 
 async def triage_next(

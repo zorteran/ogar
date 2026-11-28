@@ -36,10 +36,14 @@ from ogar.agents.engine import run_mission
 from ogar.agents.reporter import build_report, mission_usage
 from ogar.api import jobs
 from ogar.api import metrics as metrics_module
+from ogar.attack import stix_loader
+from ogar.audit import log as audit
 from ogar.backends.base import BackendError, QueryLanguage, QueryRequest
 from ogar.backends.directory import LdapDirectory
 from ogar.config import get_settings
 from ogar.coverage import engine as coverage_engine
+from ogar.cti.hits import environment_props as ioc_environment_props
+from ogar.cti.hits import legacy_attribution
 from ogar.db.models import (
     ActionRequestRow,
     AgentStepRow,
@@ -54,13 +58,14 @@ from ogar.db.models import (
 )
 from ogar.dco import phases
 from ogar.dco import reports as dco_reports
+from ogar.dco.inventory import InventoryError, find_inventory, import_inventory_text
 from ogar.dco.inventory import coverage as inventory_coverage
 from ogar.detection import review as detection_review
 from ogar.detection.publish import PublishError, request_publication
 from ogar.domain.models import Actor, Operation, Scope, TimeRange
 from ogar.export.docx import markdown_to_docx
 from ogar.graphs import store
-from ogar.graphs.kinds import GLOBAL_SCOPE, Graph, finding_match_key
+from ogar.graphs.kinds import GLOBAL_SCOPE, Graph, ThreatFocus, finding_match_key
 from ogar.hunt import alert_queue, recurring
 from ogar.hunt.lease import MissionBusyError
 from ogar.hunt.service import HuntError, short
@@ -552,8 +557,14 @@ async def environment(request: Request, operation_id: uuid.UUID) -> dict[str, An
         nodes = await store.nodes(session, graph=Graph.ENV, scope=str(op.id))
         shown = [n for n in nodes if n.kind not in ("ecs_field", "alert_group")]
         edges = await store.edges_of(session, [n.id for n in shown])
+        found = await find_inventory(session, str(op.id))
+    views = [_node(n) for n in shown]
+    if found is not None and found.source is not None:
+        # no inventory of its own: the one of the environment, marked as inherited
+        views.append(_node(found.node) | {"inventory_source": found.source})
     return {
-        "nodes": [_node(n) for n in shown],
+        "inventory_source": None if found is None else found.source,
+        "nodes": views,
         "edges": [{"src": str(s), "dst": str(d), "kind": k} for s, d, k in edges],
         "field_count": sum(1 for n in nodes if n.kind == "ecs_field"),
     }
@@ -1544,8 +1555,14 @@ async def list_alert_groups(
     verdict: str | None = Query(default=None, max_length=16),
     limit: int = Query(default=200, ge=1, le=1000),
 ) -> list[dict[str, Any]]:
-    """Alert groups (one signature on one host) of the standing triage queue, newest
-    ``last_seen`` first, each with its mission's id and status when it has one."""
+    """Alert groups (one signature on one host) of the standing triage queue.
+
+    Order: state ``new`` / ``failed`` first, then severity (critical > high > medium > low >
+    info > unknown), then ``last_seen`` newest first; ``limit`` applies after ordering. The
+    triage queue takes groups in this same order. Each group carries its mission's id and
+    status when it has one, ``inherited_from`` (verdict copied from another operation of the
+    environment, else null) and ``related``: groups on the same host whose time window overlaps
+    (5 minutes of slack), as ``{id, ref, signature, severity, state, verdict}``."""
     await _authorize(request)
     deps = _deps(request)
     op = await _operation(deps, operation_id)
@@ -1554,10 +1571,9 @@ async def list_alert_groups(
         raise HTTPException(status_code=422, detail="state: new, triaging, triaged or failed")
     if verdict not in (None, *ALERT_VERDICTS):
         raise HTTPException(status_code=422, detail=f"verdict: {', '.join(ALERT_VERDICTS)}")
-    found = await alert_queue.list_groups(
-        deps.sessions, op, state=state, verdict=verdict, limit=limit
-    )
-    return await alert_queue.group_views(deps.sessions, found)
+    everything = await alert_queue.list_groups(deps.sessions, op)
+    found = alert_queue.filter_groups(everything, state=state, verdict=verdict, limit=limit)
+    return await alert_queue.group_views(deps.sessions, found, universe=everything)
 
 
 @app.get("/api/operations/{operation_id}/jobs")
@@ -1649,17 +1665,21 @@ async def operation_findings(
 
 @app.get("/api/operations/{operation_id}/inventory")
 async def operation_inventory(request: Request, operation_id: uuid.UUID) -> dict[str, Any]:
-    """Endpoint coverage per data source: who reports, who should, who is missing."""
+    """Endpoint coverage per data source: who reports, who should, who is missing.
+
+    The inventory is the operation's own, else the most recent one of another operation of the
+    same environment; then ``inventory_source`` is ``{"operation": name, "imported_at": ...}``
+    (null for an own inventory or none at all)."""
     await _authorize(request)
     deps = _deps(request)
     op = await _operation(deps, operation_id)
     async with deps.sessions() as session:
         rows = await inventory_coverage(session, op)
-        node = await store.find_node(
-            session, graph=Graph.ENV, scope=str(op.id), kind="host_inventory", dedup_key="inventory"
-        )
+        found = await find_inventory(session, str(op.id))
+    node = None if found is None else found.node
     return {
         "classification": node.classification if node is not None else op.classification,
+        "inventory_source": None if found is None else found.source,
         "inventory": None
         if node is None
         else {
@@ -1669,6 +1689,163 @@ async def operation_inventory(request: Request, operation_id: uuid.UUID) -> dict
         },
         "sources": [asdict(r) for r in rows],
     }
+
+
+MAX_INVENTORY_BYTES = 1_000_000
+
+
+@app.post("/api/operations/{operation_id}/inventory", status_code=201)
+async def upload_inventory(
+    request: Request,
+    operation_id: uuid.UUID,
+    name: str = Query(default="upload", min_length=1, max_length=128),
+) -> dict[str, Any]:
+    """Import the host inventory from the request body (``text/plain`` or ``text/csv``: one
+    host per line, or CSV with a ``host`` / ``name`` column; at most 1 MB, UTF-8). Replaces the
+    operation's own inventory (``ogar inventory import``); ``name`` is shown as its source.
+    Lead role. 413 over the cap, 422 when the text holds no hosts."""
+    actor = await _authorize(request, "lead")
+    deps = _deps(request)
+    op = await _operation(deps, operation_id)
+    declared = request.headers.get("content-length")
+    if declared and declared.isdigit() and int(declared) > MAX_INVENTORY_BYTES:
+        raise HTTPException(status_code=413, detail="inventory larger than 1 MB")
+    raw = bytearray()
+    async for chunk in request.stream():
+        raw += chunk
+        if len(raw) > MAX_INVENTORY_BYTES:
+            raise HTTPException(status_code=413, detail="inventory larger than 1 MB")
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise HTTPException(status_code=422, detail="the inventory must be UTF-8 text") from exc
+    try:
+        async with deps.sessions() as session, session.begin():
+            hosts = await import_inventory_text(session, op, text, source=name, actor=actor)
+    except InventoryError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {"hosts": hosts, "source": name, "operation_id": str(op.id)}
+
+
+class FocusBody(BaseModel):
+    """The whole threat focus: what is sent replaces what was stored."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    actor_ids: list[str] = Field(default_factory=list, max_length=200)
+    technique_ids: list[str] = Field(default_factory=list, max_length=500)
+    report_ids: list[str] = Field(default_factory=list, max_length=200)
+
+
+async def _focus_view(deps: Deps, op: Operation) -> dict[str, Any]:
+    async with deps.sessions() as session:
+        focus = await coverage_engine.get_focus(session, op.id)
+        names: dict[str, str] = {}
+        for aid in focus.actor_ids:
+            node = await store.find_node(
+                session, graph=Graph.THREAT, scope=GLOBAL_SCOPE, kind="actor", dedup_key=aid
+            )
+            names[aid] = str(node.props.get("name", "")) if node is not None else ""
+    return focus.model_dump() | {"actors": [{"id": a, "name": n} for a, n in names.items()]}
+
+
+@app.get("/api/operations/{operation_id}/focus")
+async def get_focus(request: Request, operation_id: uuid.UUID) -> dict[str, Any]:
+    """The operation's threat focus: ``{"actor_ids": [...], "technique_ids": [...],
+    "report_ids": [...], "actors": [{"id", "name"}]}`` (all empty when none was set)."""
+    await _authorize(request)
+    deps = _deps(request)
+    return await _focus_view(deps, await _operation(deps, operation_id))
+
+
+@app.put("/api/operations/{operation_id}/focus")
+async def put_focus(request: Request, operation_id: uuid.UUID, body: FocusBody) -> dict[str, Any]:
+    """Replace the threat focus (what ``ogar cti focus`` sets). Technique ids are checked
+    against the local ATT&CK bundle, actor ids against the threat graph's actors and report
+    ids against its CTI reports; any unknown id is a 422 naming it and nothing is stored."""
+    actor = await _authorize(request, "analyst")
+    deps = _deps(request)
+    op = await _operation(deps, operation_id)
+    actors = sorted({a.strip().upper() for a in body.actor_ids if a.strip()})
+    techniques = sorted({t.strip().upper() for t in body.technique_ids if t.strip()})
+    reports = sorted({r.strip().lower() for r in body.report_ids if r.strip()})
+    problems: list[str] = []
+    async with deps.sessions() as session, session.begin():
+        for tid in techniques:
+            status = await stix_loader.validate_technique_id(session, tid)
+            if status is not stix_loader.TechniqueStatus.VALID:
+                problems.append(f"{tid}: {status.value}")
+        for aid in actors:
+            if (
+                await store.find_node(
+                    session, graph=Graph.THREAT, scope=GLOBAL_SCOPE, kind="actor", dedup_key=aid
+                )
+                is None
+            ):
+                problems.append(f"{aid}: unknown actor id")
+        for rid in reports:
+            if (
+                await store.find_node(
+                    session,
+                    graph=Graph.THREAT,
+                    scope=GLOBAL_SCOPE,
+                    kind="cti_report",
+                    dedup_key=rid,
+                )
+                is None
+            ):
+                problems.append(f"{rid}: unknown CTI report id")
+        if problems:
+            raise HTTPException(status_code=422, detail="; ".join(problems[:20]))
+        await store.upsert_node(
+            session,
+            graph=Graph.ENV,
+            scope=str(op.id),
+            kind="threat_focus",
+            props=ThreatFocus(actor_ids=actors, technique_ids=techniques, report_ids=reports),
+            classification=op.classification,
+            actor=actor,
+        )
+        audit.record(
+            session,
+            actor=actor,
+            action="focus.set",
+            outcome="ok",
+            object_ref=f"operation:{op.id}",
+            operation_id=op.id,
+            detail={"actors": len(actors), "techniques": len(techniques), "reports": len(reports)},
+        )
+    return await _focus_view(deps, op)
+
+
+@app.get("/api/attack/actors")
+async def attack_actors(
+    request: Request,
+    q: str = Query(default="", max_length=64),
+    limit: int = Query(default=50, ge=1, le=200),
+) -> list[dict[str, str]]:
+    """ATT&CK groups of the local bundle for a picker: ``[{"id": "G0016", "name": "APT29"}]``,
+    by name, matching ``q`` (case-insensitive) in the id, name or aliases; revoked and
+    deprecated groups left out; at most ``limit`` (default 50, max 200)."""
+    await _authorize(request)
+    deps = _deps(request)
+    needle = q.strip().lower()
+    async with deps.sessions() as session:
+        nodes = await store.nodes(session, graph=Graph.THREAT, scope=GLOBAL_SCOPE, kind="actor")
+    found = []
+    for n in nodes:
+        props = n.props
+        if props.get("revoked") or props.get("deprecated"):
+            continue
+        haystack = [str(props.get("external_id", n.dedup_key)), str(props.get("name", ""))]
+        haystack += [str(a) for a in props.get("aliases", [])]
+        if needle and not any(needle in h.lower() for h in haystack):
+            continue
+        found.append(
+            {"id": str(props.get("external_id", n.dedup_key)), "name": str(props.get("name", ""))}
+        )
+    found.sort(key=lambda a: (a["name"].lower(), a["id"]))
+    return found[:limit]
 
 
 @app.get("/api/operations/{operation_id}/events")
@@ -1707,7 +1884,12 @@ async def operation_coverage_layers(request: Request, operation_id: uuid.UUID) -
 
 @app.get("/api/operations/{operation_id}/intel")
 async def operation_intel(request: Request, operation_id: uuid.UUID) -> dict[str, Any]:
-    """Threat focus of the operation, CTI reports and indicators with their lifecycle."""
+    """Threat focus of the operation, CTI reports and indicators with their lifecycle.
+
+    Indicators and reports are instance-wide, but an indicator's ``sightings``,
+    ``sightings_by_instance`` and ``last_sighting`` are those of THIS operation's environment
+    (0 / {} / null when it was never swept there); ``last_swept_at`` is when it was last swept
+    in this environment (null = never)."""
     await _authorize(request)
     deps = _deps(request)
     op = await _operation(deps, operation_id)
@@ -1719,10 +1901,14 @@ async def operation_intel(request: Request, operation_id: uuid.UUID) -> dict[str
             session, graph=Graph.THREAT, scope=GLOBAL_SCOPE, kind="cti_report"
         )
         iocs = await store.nodes(session, graph=Graph.THREAT, scope=GLOBAL_SCOPE, kind="ioc")
+        attribution = await legacy_attribution(session)
     return {
         "focus": _node(focus) if focus is not None else None,
         "reports": [_node(n) for n in reports],
-        "iocs": [_node(n) for n in iocs[:2000]],
+        "iocs": [
+            _node(n) | {"props": ioc_environment_props(n.props, op.environment, attribution)}
+            for n in iocs[:2000]
+        ],
         "ioc_total": len(iocs),
     }
 

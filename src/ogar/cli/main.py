@@ -49,7 +49,7 @@ from ogar.dco.baseline import anomaly_mission_input, compute_baseline
 from ogar.dco.baseline import diff as baseline_diff_fn
 from ogar.dco.baseline import diff_notes as baseline_diff_notes
 from ogar.dco.directory_sync import SyncContext, sync_inventory_from_directory
-from ogar.dco.inventory import InventoryError, import_inventory
+from ogar.dco.inventory import InventoryError, find_inventory, import_inventory
 from ogar.dco.inventory import coverage as inventory_coverage
 from ogar.dco.terrain import TerrainError, import_terrain
 from ogar.detection import review as detection_review
@@ -61,7 +61,7 @@ from ogar.detection.publish import (
     request_issue,
     request_publication,
 )
-from ogar.discovery.job import run_discovery_sources
+from ogar.discovery.job import discover_operation
 from ogar.domain.models import Actor, Operation, QueryContext, Scope, TimeRange
 from ogar.emulation.atomics import load_tests
 from ogar.emulation.service import EmulationError, request_emulation, request_scenario
@@ -99,7 +99,6 @@ from ogar.hunt import alert_queue, alerts, recurring
 from ogar.hunt.lease import MissionBusyError
 from ogar.hunt.service import HuntError, short
 from ogar.knowledge.importer import import_facts_csv
-from ogar.knowledge.inventory import sync_assets_from_env
 from ogar.knowledge.models import AssetKind, FactDraft, Role
 from ogar.knowledge.recurrence import propose_recurring
 from ogar.knowledge.reviews import (
@@ -416,9 +415,8 @@ def discover(operation: OperationOpt, config: ConfigOpt = None) -> None:
             env = settings.environment_def(op.environment)
         except KeyError as exc:
             raise _fail(f"operation {op.name}: {exc.args[0]}") from exc
-        summaries = await run_discovery_sources(
-            sessions, backends, op, actor=_actor(), primary=env.primary
-        )
+        run = await discover_operation(sessions, backends, op, actor=_actor(), primary=env.primary)
+        summaries = run.summaries
         _echo_json(
             next(iter(summaries.values())).model_dump()
             if len(summaries) == 1
@@ -432,8 +430,10 @@ def discover(operation: OperationOpt, config: ConfigOpt = None) -> None:
                     "structured tools use plain search there where it works - see `warnings`",
                     err=True,
                 )
-        created, updated = await sync_assets_from_env(sessions, op, actor=_actor())
-        typer.echo(f"assets of environment {op.environment!r}: {created} new, {updated} updated")
+        typer.echo(
+            f"assets of environment {op.environment!r}: "
+            f"{run.assets_created} new, {run.assets_updated} updated"
+        )
         async with sessions() as session:
             for kind in ("data_source", "sensor"):
                 for node in await graph_store.nodes(
@@ -1430,14 +1430,13 @@ def inventory_show(operation: OperationOpt, config: ConfigOpt = None) -> None:
         async with _db(settings) as sessions, sessions() as session:
             op = await operations.get_operation(session, operation)
             rows = await inventory_coverage(session, op)
-            node = await graph_store.find_node(
-                session,
-                graph=Graph.ENV,
-                scope=str(op.id),
-                kind="host_inventory",
-                dedup_key="inventory",
-            )
-            inv = None if node is None else HostInventory.model_validate(node.props)
+            found = await find_inventory(session, str(op.id))
+            inv = None if found is None else HostInventory.model_validate(found.node.props)
+            if found is not None and found.source is not None:
+                typer.echo(
+                    f"inventory inherited from operation {found.source['operation']} "
+                    f"(imported {found.source['imported_at']})"
+                )
             if inv is not None and inv.origins:
                 counts: dict[str, int] = {}
                 for origins in inv.origins.values():

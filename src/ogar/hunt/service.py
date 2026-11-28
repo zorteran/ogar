@@ -28,6 +28,7 @@ from ogar.attack.stix_loader import TechniqueStatus, validate_technique_id
 from ogar.audit import log as audit
 from ogar.db.models import GraphNodeRow, MissionRow, PlannerTodoRow, QueryLedgerRow
 from ogar.db.session import SessionFactory
+from ogar.dco.inventory import find_inventory_node
 from ogar.domain.models import Actor, Operation
 from ogar.graphs import store
 from ogar.graphs.kinds import (
@@ -410,13 +411,7 @@ class HuntService:
             clusters = await store.nodes(
                 session, graph=Graph.ENV, scope=str(operation.id), kind="remote_cluster"
             )
-            inventory = await store.find_node(
-                session,
-                graph=Graph.ENV,
-                scope=str(operation.id),
-                kind="host_inventory",
-                dedup_key="inventory",
-            )
+            inventory = await find_inventory_node(session, str(operation.id))
         return EnvOverview(
             sources=[s.props for s in sources if s.props.get("doc_count", 0) > 0],
             sensors=[s.props for s in sensors],
@@ -802,9 +797,7 @@ class HuntService:
                     tuple(missing),
                 )
             ]
-        inv_node = await store.find_node(
-            session, graph=Graph.ENV, scope=op_scope, kind="host_inventory", dedup_key="inventory"
-        )
+        inv_node = await find_inventory_node(session, op_scope)
         if inv_node is None:
             return [
                 VisibilityProblem(
