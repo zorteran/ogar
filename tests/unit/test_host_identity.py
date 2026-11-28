@@ -221,7 +221,7 @@ async def test_address_map_goes_after_head_before_known_assets_and_survives_fail
     head, _, rest = out.partition("\n\n")
     assert head == "ledger_id: 12345678 | rows: 900"
     assert rest.startswith("ADDRESS MAP (from the asset inventory): 192.0.2.22 = castelblack")
-    assert out.index("ADDRESS MAP") < out.index("KNOWN ASSETS") < out.index("row 10")
+    assert out.index("ADDRESS MAP") < out.index("KNOWN ASSETS") < out.index("row 192")
     assert await with_address_map(_tool("result"), boom).handler(_Args()) == "result"
     assert await with_address_map(_tool("result"), _empty).handler(_Args()) == "result"
 
