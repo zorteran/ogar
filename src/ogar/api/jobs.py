@@ -316,6 +316,31 @@ async def _run_alert_triage(
     return run.model_dump(mode="json")
 
 
+QUEUE_KINDS = ("alert_sync", "alert_triage")
+
+
+def mark_busy(job: Job, result: dict[str, Any], registry: JobRegistry) -> dict[str, Any]:
+    """Make a refused queue run explicit: ``code: queue_busy`` and, when the holder is a job of
+    this process, ``held_by`` (its id, kind and start). ``held_by: null`` means another process
+    (a CLI run, another API replica) holds the queue."""
+    if job.kind not in QUEUE_KINDS or not result.get("busy"):
+        return result
+    holder = next(
+        (
+            j
+            for j in registry.for_operation(job.operation_id)
+            if j.id != job.id and j.kind in QUEUE_KINDS and j.status == "running"
+        ),
+        None,
+    )
+    held = (
+        {"job_id": str(holder.id), "kind": holder.kind, "started_at": holder.created_at.isoformat()}
+        if holder
+        else None
+    )
+    return {**result, "code": "queue_busy", "held_by": held}
+
+
 def _utc(ts: datetime) -> datetime:
     return ts if ts.tzinfo else ts.replace(tzinfo=UTC)
 
@@ -381,7 +406,7 @@ async def _execute(
     result: dict[str, Any] | None = None
     error: str | None = None
     try:
-        result = await RUNNERS[job.kind](deps, op, body, actor)
+        result = mark_busy(job, await RUNNERS[job.kind](deps, op, body, actor), registry)
     except Exception as exc:
         if not isinstance(exc, DOMAIN_ERRORS):
             log.exception("job %s (%s) failed", job.id, job.kind)

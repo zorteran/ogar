@@ -61,7 +61,8 @@ async function load(quiet = false) {
       for (const job of finished) {
         const failed = job.status === "failed";
         const kind = tk("jobs.kind", job.kind);
-        ui.toast(failed ? t("jobs.toast_failed", { kind }) : t("jobs.toast_done", { kind }), failed ? "error" : "");
+        if (queueBusy(job.result)) ui.toast(busyText(job.result), "error");
+        else ui.toast(failed ? t("jobs.toast_failed", { kind }) : t("jobs.toast_done", { kind }), failed ? "error" : "");
       }
     }
     if (finished.length) emit("refresh", "/api/"); // sightings, candidates and baselines changed
@@ -412,9 +413,24 @@ function detectionResult(job) {
   ];
 }
 
+/** A queue run the server refused: another run holds the alert queue (``code: queue_busy``). */
+function queueBusy(r) {
+  return !!r && (r.code === "queue_busy" || r.busy === true);
+}
+
+function busyText(r) {
+  const held = r.held_by;
+  if (held && held.job_id) return t("jobs.alerts.busy_job", { job: String(held.job_id).slice(0, 8), kind: tk("jobs.kind", held.kind) });
+  return t("jobs.alerts.busy_other");
+}
+
+function busyNote(r) {
+  return ui.note(busyText(r), "amber", "clock");
+}
+
 function alertSyncPart(r, withLink = true) {
   return [
-    r.busy ? ui.note(t("jobs.alerts.busy"), "amber", "clock") : ui.kv([
+    r.busy ? busyNote(r) : ui.kv([
       [t("jobs.alerts.groups"), fmt.num(r.groups)],
       [t("jobs.alerts.new"), fmt.num(r.new)],
       [t("jobs.alerts.updated"), fmt.num(r.updated)],
@@ -434,7 +450,7 @@ function alertSyncResult(job) {
 
 function alertTriageResult(job) {
   const r = job.result;
-  if (r.busy) return ui.note(t("jobs.alerts.busy"), "amber", "clock");
+  if (r.busy) return busyNote(r);
   const missionLink = (id) => (id ? link(router.href(["o", state.op.name, "m", id]), t("action.open")) : h("span", { class: "faint" }, "–"));
   const done = [
     { label: t("alerts.col.signature"), sort: (x) => x.signature.toLowerCase(), render: (x) => h("a", { class: "clip", href: opHref("alerts", { g: x.ref }), title: x.signature, onclick: () => ui.closeDialog() }, x.signature) },
