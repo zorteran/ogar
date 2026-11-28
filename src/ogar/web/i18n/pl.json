@@ -1724,6 +1724,7 @@
   "wiz.datasets_less": "pokaż mniej",
   "wiz.rolling": "Okno ruchome (ostatnie N dni)",
   "wiz.zone_help": "Czasy wpisane tutaj są czytane w tej strefie czasu (przełączysz ją na pasku górnym).",
+  "err.environment_not_configured": "Ta instancja OGAR-a nie obsługuje środowiska tej operacji (ma inną konfigurację). Akcja zostaje w kolejce: zatwierdź ją na instancji, która to środowisko obsługuje.",
   "err.action_not_allowed": "Zakres operacji nie dopuszcza tej akcji. Lider może ją dodać przyciskiem „Zmień zakres” na pulpicie.",
   "err.host_not_allowed": "Ten host nie jest na liście dozwolonych do emulacji.",
   "err.platform_mismatch": "Platforma testu nie pasuje do platformy hosta.",

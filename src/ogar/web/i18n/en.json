@@ -1724,6 +1724,7 @@
   "wiz.datasets_less": "show fewer",
   "wiz.rolling": "Rolling window (last N days)",
   "wiz.zone_help": "Times you enter here are read in this time zone (switch it in the top bar).",
+  "err.environment_not_configured": "This OGAR instance does not serve the environment of this operation (it has a different configuration). The action stays in the queue: decide on the instance that serves that environment.",
   "err.action_not_allowed": "The operation scope does not allow this action. A lead can add it with “Change scope” on the dashboard.",
   "err.host_not_allowed": "This host is not on the emulation allowlist.",
   "err.platform_mismatch": "The test's platform does not match the host's platform.",

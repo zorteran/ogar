@@ -475,3 +475,38 @@ async def test_actuator_requires_scope_permission_and_human_approval(
         "rejected",
         "failed",
     ]
+
+
+async def test_an_instance_not_serving_the_environment_leaves_the_action_pending(
+    sessions: SessionFactory, operation: Operation
+) -> None:
+    """Two instances with different configurations may share a database. An approval given
+    on the one that does not serve the operation's environment is refused, not executed with
+    the wrong allowlists - and the request stays pending."""
+    ran: list[str] = []
+
+    async def tag(settings: Settings, op: Operation, params: dict[str, Any]) -> dict[str, Any]:
+        ran.append("x")
+        return {"success": True}
+
+    here = Actuator(sessions, Settings())
+    here.register("arkime.tag_sessions", tag)
+    allowed = operation.model_copy(
+        update={"scope": make_scope(allowed_actions=["arkime.tag_sessions"])}
+    )
+    row = await here.request(
+        allowed, kind="arkime.tag_sessions", summary="s", params={}, actor=ANALYST
+    )
+    elsewhere = allowed.model_copy(update={"environment": "another-site"})
+    with pytest.raises(ActionError, match="not configured for environment") as refused:
+        await here.decide(elsewhere, row.id, approve=True, actor=ANALYST)
+    assert refused.value.code == "environment_not_configured" and ran == []
+    with pytest.raises(ActionError, match="not configured for environment"):
+        await here.request(
+            elsewhere, kind="arkime.tag_sessions", summary="s", params={}, actor=ANALYST
+        )
+    async with sessions() as session:
+        again = await session.get(type(row), row.id)
+        assert again is not None and again.status == "pending"
+    done = await here.decide(allowed, row.id, approve=True, actor=ANALYST)
+    assert done.status == "executed" and ran == ["x"]

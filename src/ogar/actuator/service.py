@@ -64,6 +64,7 @@ class Actuator:
         mission_id: uuid.UUID | None = None,
     ) -> ActionRequestRow:
         """Queue a write for approval. Raises :class:`ActionError` when it is not allowed."""
+        self._require_environment(operation)
         problem = None
         code = "action_error"
         if kind not in self._executors:
@@ -112,11 +113,26 @@ class Actuator:
             raise ActionError(problem, code)
         return row
 
+    def _require_environment(self, operation: Operation) -> None:
+        names = self._settings.environment_names()
+        if operation.environment not in names:
+            raise ActionError(
+                f"this instance is not configured for environment {operation.environment!r} "
+                f"(configured: {', '.join(sorted(names))}); decide on the instance that serves "
+                "it. The request stays pending.",
+                "environment_not_configured",
+            )
+
     async def decide(
         self, operation: Operation, action_id: uuid.UUID, *, approve: bool, actor: Actor
     ) -> ActionRequestRow:
         if actor.type != "human":
             raise ActionError("only a human can approve or reject an action", "human_required")
+        if approve:
+            # Executors read THIS instance's configuration (allowlists, writers). Two instances
+            # with different configurations can share one database: an approval given on the
+            # wrong one must be refused and leave the request pending, not burn it as failed.
+            self._require_environment(operation)
         async with self._sessions() as session, session.begin():
             row = await session.get(ActionRequestRow, action_id, with_for_update=True)
             if row is None or row.operation_id != operation.id:
