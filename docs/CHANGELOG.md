@@ -8,6 +8,25 @@ Testy: 277 jednostkowych/kontraktowych/architektury + 22 integracyjne; ruff i my
 Legenda weryfikacji: **LAB** = sprawdzone na labie z prawdziwym modelem i prawdziwymi usługami;
 **TEST** = tylko testy automatyczne (mock LLM / atrapa API).
 
+## Przewodnik w UI: „co dalej", pomoc ekranów, samouczek — 2026-11-28
+
+Uwaga właściciela: „nie wiadomo za bardzo, co tam klikać". Opis: `docs/UX.md` §5g.
+
+- **„Co dalej" na pulpicie operacji:** dziesięć kroków w kolejności pracy (operacja → discovery →
+  inwentarz → alerty → misja → ocena ustaleń → detekcja → zatwierdzenie → emulacja → raport).
+  Stan kroku wynika z danych, jeden krok jest wyróżniony jako następny i ma przycisk prowadzący
+  w to miejsce. Panel zwija się do jednej linii (pamiętane per operacja). Lista operacji bez
+  operacji tłumaczy, czym jest operacja.
+- **Pomoc ekranu:** przycisk „?" (także klawisz `?` i paleta poleceń) otwiera panel: do czego
+  służy ekran, typowe kliknięcia, pojęcia; skróty klawiszowe jako druga sekcja.
+- **Samouczek:** osiem dymków po menu i górnym pasku przy pierwszym wejściu; bez zasłaniania
+  ekranu, do pominięcia (Esc) i ponownego uruchomienia z pomocy.
+
+**LAB (pilot):** pulpit operacji z prawdziwymi danymi wskazał „Oceń ustalenia (czeka: 14)" jako
+następny krok; pierwszy dymek samouczka i panel pomocy ekranu Akcje obejrzane w przeglądarce.
+Pozostałe ekrany i cały samouczek sprawdzane na serwerze z danymi testowymi. Nie da się
+wyprowadzić z danych: czy raport przeczytano, czy regułę opublikowano, czy emulację zweryfikowano.
+
 ## Po przebiegu end-to-end: bramka, okno misji, redakcja, alerty, UI — 2026-11-28
 
 Druga i trzecia grupa uwag z przebiegu opisanego niżej.
