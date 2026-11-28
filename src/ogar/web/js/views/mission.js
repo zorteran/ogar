@@ -284,6 +284,19 @@ function sessionRefs(refs) {
       ui.external("Arkime", r.deep_link)))));
 }
 
+/** The facts the program read from the cited result: a monospace row under the model's text. */
+function dataRow(p) {
+  return p.data_line ? h("div", { class: "mono faint wrap", title: t("data.hint") }, p.data_line) : null;
+}
+
+/** Warning chips for what the evidence check found in a text; the tokens are in the tooltip. */
+function claimChips(p) {
+  const chips = [];
+  if ((p.unsupported_numbers || []).length) chips.push(h("span", { class: "chip warn", title: t("claims.unsupported_tip", { tokens: p.unsupported_numbers.join(", ") }) }, icon("warning"), t("claims.unsupported")));
+  if (p.unlinked_causal_claim) chips.push(h("span", { class: "chip warn", title: t("claims.unlinked_tip") }, icon("warning"), t("claims.unlinked")));
+  return chips.length ? h("div", { class: "row wrapping" }, chips) : null;
+}
+
 function drawerBody(ctx, m, node) {
   const p = node.props;
   const hyp = m.hypothesisOf(node);
@@ -300,6 +313,8 @@ function drawerBody(ctx, m, node) {
     return [
       h("div", { class: "row wrapping" }, ui.badge("stance", p.stance), intent ? h("span", { class: "row" }, h("span", { class: "faint" }, tk("kind", "intent")), nodeLink(ctx, intent, intent.ref)) : null),
       h("p", { class: "prose" }, p.text),
+      dataRow(p),
+      claimChips(p),
       sessionRefs(p.net_session_refs),
       h("div", { class: "divider" }),
       h("h3", { class: "title" }, t("mission.ledger_row", { ref: row ? row.ref : short(p.ledger_id) })),
@@ -315,7 +330,7 @@ function drawerBody(ctx, m, node) {
       node.assessment ? ui.note([t("assessment.tooltip"), " ", tk("assessment.hint", node.assessment),
         node.assessment === "explained" && (node.explained_by || []).length ? h("div", { class: "row wrapping", style: { "margin-top": "4px" } }, h("strong", {}, t("assessment.explained_by")), explainedByLinks(ctx, node.explained_by)) : null], node.assessment === "explained" ? "blue" : "", "info") : null,
       h("p", { class: "prose" }, p.statement),
-      p.conclusion_reason ? h("div", {}, h("h3", { class: "title", style: { "margin-bottom": "4px" } }, t("mission.reason")), h("p", { class: "prose" }, p.conclusion_reason)) : null,
+      p.conclusion_reason ? h("div", {}, h("h3", { class: "title", style: { "margin-bottom": "4px" } }, t("mission.reason")), h("p", { class: "prose" }, p.conclusion_reason), claimChips(p)) : null,
       gaps.length ? h("div", {}, h("h3", { class: "title fg-violet", style: { "margin-bottom": "4px" } }, t("mission.visibility_problems")),
         ui.note(t("mission.visibility_rule"), "violet", "eyeoff"),
         h("ul", { class: "list" }, gaps.map((g) => h("li", {}, ui.gapBadge(g.props.missing), h("div", { class: "grow" }, nodeLink(ctx, g, g.props.subject || g.ref), h("div", { class: "muted wrap" }, g.props.description)))))) : null,
@@ -335,13 +350,15 @@ function drawerBody(ctx, m, node) {
     return [
       h("div", { class: "row wrapping" }, ui.severity(p.severity), reviewBadge(node.review), techniques(ctx, p.technique_ids)),
       h("p", { class: "prose" }, p.description),
+      claimChips(p),
+      p.causal_link && m.byId.get(p.causal_link) ? h("div", { class: "row wrapping" }, h("span", { class: "faint" }, t("claims.link")), nodeLink(ctx, m.byId.get(p.causal_link), m.byId.get(p.causal_link).ref)) : null,
       emulationContext(ctx, node),
       reviewBlock(node.review),
       (p.entities || []).length ? h("div", {}, h("h3", { class: "title", style: { "margin-bottom": "4px" } }, t("finding.entities")), h("div", { class: "row wrapping" }, p.entities.map((e) => ui.chip(e, { class: "mono", href: ctx.href("knowledge", { q: e }), title: t("finding.entity_knowledge") })))) : null,
       (node.explained_by || []).length ? ui.note([h("strong", {}, t("finding.explained_by", { refs: node.explained_by.join(", ") })), " ", t("finding.explained_note"), h("div", { class: "row wrapping", style: { "margin-top": "4px" } }, explainedByLinks(ctx, node.explained_by))], "blue", "check") : null,
       (p.context_facts || []).length ? ui.note([h("strong", {}, t("finding.context_facts")), " ", t("finding.context_note"), h("div", { class: "row wrapping", style: { "margin-top": "4px" } }, p.context_facts.map((f) => ui.chip(f, { class: "mono", href: ctx.href("knowledge", { fact: f }) })))], "", "knowledge") : null,
       h("div", {}, h("h3", { class: "title", style: { "margin-bottom": "4px" } }, t("finding.evidence_chain", { n: observations.length })),
-        observations.length ? h("ul", { class: "list" }, observations.map((obs) => h("li", {}, ui.badge("stance", obs.props.stance), h("div", { class: "grow" }, nodeLink(ctx, obs, obs.props.text), h("div", {}, evidenceChip(m.ledgerOf(obs)))))))
+        observations.length ? h("ul", { class: "list" }, observations.map((obs) => h("li", {}, ui.badge("stance", obs.props.stance), h("div", { class: "grow" }, nodeLink(ctx, obs, obs.props.text), dataRow(obs.props), h("div", {}, evidenceChip(m.ledgerOf(obs)))))))
           : ui.note(t("finding.no_observations"), "amber", "warning")),
       candidates.length ? h("div", {}, h("h3", { class: "title", style: { "margin-bottom": "4px" } }, t("finding.detections")), h("ul", { class: "list" }, candidates.map((c) => h("li", {}, h("span", { class: "chip" }, c.props.kind), h("a", { class: "grow wrap", href: ctx.href("detections", { c: c.ref }) }, c.props.title), ui.tag(tk("stage", c.props.stage), "blue"))))) : null,
       parent, meta,
@@ -362,7 +379,7 @@ function drawerBody(ctx, m, node) {
     return [
       h("div", { class: "row wrapping" }, ui.badge("intent", p.status), h("span", { class: "chip" }, tk("profile", p.profile)), (p.anchors || []).map((a) => h("span", { class: "chip mono" }, a))),
       h("div", {}, h("h3", { class: "title", style: { "margin-bottom": "4px" } }, t("intent.task")), h("p", { class: "prose" }, p.description)),
-      p.outcome ? h("div", {}, h("h3", { class: "title", style: { "margin-bottom": "4px" } }, t("intent.outcome")), h("p", { class: "prose" }, p.outcome)) : null,
+      p.outcome ? h("div", {}, h("h3", { class: "title", style: { "margin-bottom": "4px" } }, t("intent.outcome")), h("p", { class: "prose" }, p.outcome), claimChips(p)) : null,
       h("div", {}, h("h3", { class: "title", style: { "margin-bottom": "4px" } }, tn("n.observations", observations.length)),
         h("ul", { class: "list" }, observations.map((obs) => h("li", {}, ui.badge("stance", obs.props.stance), h("div", { class: "grow" }, nodeLink(ctx, obs, obs.props.text)))))),
       h("div", { class: "row" }, ui.linkButton(t("intent.queries"), ctx.hrefWith({ tab: "ledger", intent: node.id, n: null }), { glyph: "ledger", class: "small" }), ui.linkButton(t("intent.trace"), ctx.hrefWith({ tab: "trace", intent: node.id, n: null }), { glyph: "trace", class: "small" })),
@@ -570,7 +587,7 @@ function header(ctx, m, tab) {
     }),
     live ? ui.note(t("mission.live_note"), "", "play") : null,
     h("div", { class: "mission-meta" },
-      mission.summary ? h("details", { class: "summary", open: tab === "hunt" && !ctx.q.n ? true : null }, h("summary", {}, t("mission.summary")), h("p", { class: "prose" }, mission.summary)) : null,
+      mission.summary ? h("details", { class: "summary", open: tab === "hunt" && !ctx.q.n ? true : null }, h("summary", {}, t("mission.summary")), h("p", { class: "prose" }, mission.summary), claimChips(mission.summary_claims || {})) : null,
       h("details", { class: "summary" }, h("summary", {}, t("mission.input")), h("p", { class: "prose mono" }, mission.input_text)),
       mission.parent_mission_id ? ui.loader(() => api.get(`/api/missions/${mission.id}/diff`, 120), (diff) => diffBlock(diff), { lines: 1, onError: () => h("span") }) : null),
   ];

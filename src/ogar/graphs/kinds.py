@@ -502,6 +502,8 @@ class Hypothesis(Props):
     hosts: list[str] = Field(default_factory=list)
     status: HypothesisStatus = "open"
     conclusion_reason: str | None = None
+    #: numbers / times of the conclusion reason that no cited result contains (set by the program)
+    unsupported_numbers: list[str] = Field(default_factory=list)
 
     def dedup_key(self) -> str:
         return _digest(self.statement)
@@ -517,6 +519,8 @@ class Intent(Props):
     outcome: str | None = None
     #: names of the hunt playbooks the worker was given (set by the program)
     playbooks: list[str] = Field(default_factory=list)
+    #: numbers / times of the outcome that the intent's results do not contain (set by the program)
+    unsupported_numbers: list[str] = Field(default_factory=list)
 
     def dedup_key(self) -> str:
         return self.uid
@@ -529,6 +533,13 @@ class Observation(Props):
     evidence_ref: str
     stance: Literal["supports", "refutes", "neutral"] = "neutral"
     net_session_refs: list[dict[str, Any]] = Field(default_factory=list)
+    #: facts of the cited result, read by the program (``ogar.evidence.data.ObservationData``);
+    #: ``None`` on rows written before it existed
+    data: dict[str, Any] | None = None
+    #: the one-line rendering of ``data`` shown next to the text everywhere
+    data_line: str = ""
+    #: numbers / times of ``text`` that the result does not contain (set by the program)
+    unsupported_numbers: list[str] = Field(default_factory=list)
 
     def dedup_key(self) -> str:
         return _digest(self.ledger_id, self.text)
@@ -547,6 +558,12 @@ class Finding(Props):
     #: short ids of the facts that explain it (ADR-023): active at record time, matched to
     #: ``entities`` and covering every technique. Re-checked at read time.
     explained_by: list[str] = Field(default_factory=list)
+    #: numbers / times of title and description that no cited observation's result contains
+    unsupported_numbers: list[str] = Field(default_factory=list)
+    #: observation (id) the model named as showing the causal link its text claims
+    causal_link: str | None = None
+    #: the text claims a causal link / successful compromise and no observation links it
+    unlinked_causal_claim: bool = False
 
     def dedup_key(self) -> str:
         return _digest(self.title)

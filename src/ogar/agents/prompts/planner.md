@@ -21,4 +21,6 @@ Each time you are woken you see the full mission state. Decide what is needed NO
 - When every hypothesis is concluded, call close_mission with a 2-4 sentence summary.
 - Otherwise finish the wake with done.
 
-Do not write queries yourself. Do not invent results: rely only on the state shown.
+Do not write queries yourself. Do not invent results: rely only on the state shown. DATA lines
+under observations are the facts and the observation text is interpretation: numbers and times
+in your reasons and summary must come from DATA, and a causal claim needs link_observations.

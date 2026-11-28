@@ -29,6 +29,7 @@ from ogar.audit import log as audit
 from ogar.backends.warnings import rows_may_be_missing
 from ogar.db.models import (
     GraphNodeRow,
+    MissionEventRow,
     MissionRow,
     OperationRow,
     PlannerTodoRow,
@@ -38,7 +39,9 @@ from ogar.db.models import (
 from ogar.db.session import SessionFactory
 from ogar.dco.inventory import find_inventory_node
 from ogar.domain.models import SYSTEM, Actor, Operation, OperationArchivedError, TimeRange
+from ogar.evidence.data import render_data_line
 from ogar.evidence.redact import clean_entities, clean_text
+from ogar.evidence.store import EvidenceStore
 from ogar.graphs import store
 from ogar.graphs.kinds import (
     GLOBAL_SCOPE,
@@ -58,6 +61,7 @@ from ogar.graphs.kinds import (
     technique_covered,
 )
 from ogar.hunt.events import EventBus, emit
+from ogar.hunt.evidence_check import ClaimChecker, ClaimReport, HostsLookup
 
 Verdict = Literal["supported", "refuted", "inconclusive"]
 CLOSED = ("supported", "refuted", "inconclusive")
@@ -94,6 +98,12 @@ class HuntError(Exception):
 
 class ConclusionChallenge(HuntError):
     """A verdict the caller should reconsider once; repeating it is accepted."""
+
+
+class EvidenceChallenge(HuntError):
+    """A text whose numbers, times or causal wording the cited evidence does not support. The
+    caller sends it back once; repeating the same text is accepted with the problem stored on
+    the node (``unsupported_numbers``, ``unlinked_causal_claim``)."""
 
 
 def mission_window(mission: MissionRow) -> TimeRange | None:
@@ -328,6 +338,13 @@ class HuntService:
     def __init__(self, sessions: SessionFactory, bus: EventBus | None = None) -> None:
         self._sessions = sessions
         self._bus = bus or EventBus()
+        self._checker = ClaimChecker()
+
+    def attach_evidence(self, evidence: EvidenceStore, hosts: HostsLookup | None = None) -> None:
+        """Give the service the means to read the results observations cite: the evidence store,
+        and the asset-inventory lookup that maps addresses to hosts. Without it an observation
+        carries only what its ledger row says and no text is compared with a result."""
+        self._checker.attach(evidence, hosts)
 
     @property
     def bus(self) -> EventBus:
@@ -569,7 +586,19 @@ class HuntService:
             if event is not None:
                 self._event(session, mission, event, SYSTEM, status=status)
 
-    async def close_mission(self, mission_id: uuid.UUID, summary: str, actor: Actor) -> None:
+    async def close_mission(
+        self,
+        mission_id: uuid.UUID,
+        summary: str,
+        actor: Actor,
+        *,
+        link_observations: list[str] | None = None,
+        challenge: bool = False,
+    ) -> None:
+        """Close the mission with its summary. The summary is compared with every observation of
+        the mission (numbers, times, causal wording): a problem is sent back once
+        (``EvidenceChallenge``, when ``challenge``) and recorded otherwise, in the payload of the
+        ``mission.closed`` event (read back by :meth:`mission_claims`)."""
         async with self._sessions() as session, session.begin():
             mission = await self._mission(session, mission_id)
             hyps = await store.nodes(
@@ -582,11 +611,57 @@ class HuntService:
                     "Conclude each one first."
                 )
             summary = clean_text(summary)
+            links = await self._valid_links(session, mission_id, link_observations or [])
+            report = await self._claims(
+                session,
+                mission,
+                summary,
+                await self._observation_nodes(session, mission_id),
+                causal=True,
+            )
+            unlinked = bool(report.causal) and not links
+            if not unlinked:
+                report.causal = []
+            if challenge and (message := report.challenge(link_argument="link_observations")):
+                raise EvidenceChallenge(message)
             mission.status = "closed"
             mission.summary = summary
             mission.closed_at = datetime.now(UTC)
-            self._event(session, mission, "mission.closed", actor, summary=summary)
+            self._event(
+                session,
+                mission,
+                "mission.closed",
+                actor,
+                summary=summary,
+                unsupported_numbers=report.unsupported,
+                unlinked_causal_claim=unlinked,
+                causal_links=[short(link) for link in links],
+            )
         self._notify(mission_id, "mission.closed")
+
+    async def mission_claims(self, mission_id: uuid.UUID) -> dict[str, Any]:
+        """What the check found in the mission's closing summary: ``unsupported_numbers``,
+        ``unlinked_causal_claim`` and ``causal_links`` (empty values when it was clean or the
+        mission is not closed). Read from the ``mission.closed`` event: ``MissionRow`` keeps no
+        JSON properties."""
+        async with self._sessions() as session:
+            payload = (
+                await session.execute(
+                    select(MissionEventRow.payload)
+                    .where(
+                        MissionEventRow.mission_id == mission_id,
+                        MissionEventRow.kind == "mission.closed",
+                    )
+                    .order_by(MissionEventRow.id.desc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+        payload = payload or {}
+        return {
+            "unsupported_numbers": list(payload.get("unsupported_numbers") or []),
+            "unlinked_causal_claim": bool(payload.get("unlinked_causal_claim")),
+            "causal_links": list(payload.get("causal_links") or []),
+        }
 
     async def fail_mission(self, mission_id: uuid.UUID, summary: str, actor: Actor) -> None:
         """Mark a mission whose driver is gone as ``failed`` (audited). A closed mission stays
@@ -913,6 +988,7 @@ class HuntService:
         actor: Actor,
         *,
         challenge: bool = False,
+        claims_challenge: bool = False,
     ) -> str:
         """Set the verdict. The verdict says whether the predicted activity occurred, so it may
         not contradict the mission's own findings: ``refuted`` is refused while a finding
@@ -1012,8 +1088,18 @@ class HuntService:
                 self._event(session, mission, "gap.recorded", actor, gap=short(gap_id))
                 note = f" A {problem.gap_kind} gap was recorded automatically."
             reason = clean_text(reason)
+            report = await self._claims(
+                session,
+                mission,
+                reason,
+                observations,
+                extra_texts=(hyp.statement, *(str(i.props["description"]) for i in intents)),
+            )
+            if claims_challenge and (message := report.challenge()):
+                raise EvidenceChallenge(message)
             hyp.status = verdict
             hyp.conclusion_reason = reason
+            hyp.unsupported_numbers = report.unsupported
             await store.set_props(session, node, hyp)
             self._event(
                 session,
@@ -1124,6 +1210,18 @@ class HuntService:
             intent = Intent.model_validate(node.props)
             intent.status = "failed" if failed else "done"
             intent.outcome = clean_text(outcome)[:2000]
+            if not failed:
+                intent.unsupported_numbers = (
+                    await self._claims(
+                        session,
+                        mission,
+                        intent.outcome,
+                        await self._observation_nodes(
+                            session, mission_id, intent_ids={str(intent_id)}
+                        ),
+                        extra_texts=(intent.description,),
+                    )
+                ).unsupported
             await store.set_props(session, node, intent)
             kind = "intent.failed" if failed else "intent.done"
             self._event(
@@ -1191,7 +1289,15 @@ class HuntService:
         stance: Literal["supports", "refutes", "neutral"],
         actor: Actor,
         net_session_refs: list[dict[str, Any]] | None = None,
+        analytic: list[str] | None = None,
+        challenge: bool = False,
     ) -> uuid.UUID:
+        """Record what a result showed. The program reads the facts (counts, times, values,
+        address-host pairs) from the cited result and stores them as ``data`` next to the
+        model's ``text``; numbers and times of the text that the result does not contain are
+        sent back once (``EvidenceChallenge``, when ``challenge``), and stored as
+        ``unsupported_numbers`` otherwise. ``analytic`` are the lines of an analytic tool's own
+        result for this ledger row."""
         async with self._sessions() as session, session.begin():
             mission = await self._mission(session, mission_id)
             ledger = await self._ledger(session, mission, ledger_ref)
@@ -1206,13 +1312,28 @@ class HuntService:
                     "MV_CONTAINS(field, value) / MATCH(field, value)) and cite the new ledger_id; "
                     "record this one as neutral or supports only."
                 )
+            data, allowed = await self._checker.derive(
+                session, mission, ledger, analytic=analytic or ()
+            )
+            line = render_data_line(data)
+            cleaned = clean_text(text)
+            if allowed is not None:
+                for context in await self._checker.context_texts(session, str(intent_id)):
+                    allowed.add_text(context)
+            report = self._checker.check(cleaned, allowed)
+            report.data_lines = [line]
+            if challenge and (message := report.challenge()):
+                raise EvidenceChallenge(message)
             obs = Observation(
-                text=clean_text(text),
+                text=cleaned,
                 intent_id=str(intent_id),
                 ledger_id=str(ledger.id),
                 evidence_ref=ledger.evidence_ref or "",
                 stance=stance,
                 net_session_refs=net_session_refs or [],
+                data=data.model_dump(),
+                data_line=line,
+                unsupported_numbers=report.unsupported,
             )
             node_id = await self._put(session, mission, "observation", obs, actor)
             edges = [(intent_id, node_id, "yields")]
@@ -1230,9 +1351,82 @@ class HuntService:
                 stance=stance,
                 text=obs.text[:300],
                 ledger=short(ledger.id),
+                **({"unsupported_numbers": report.unsupported} if report.unsupported else {}),
             )
         self._notify(mission_id, "observation.recorded")
         return node_id
+
+    async def observation_line(self, node_id: uuid.UUID) -> str:
+        """The DATA line of a stored observation (empty for one recorded before it existed)."""
+        async with self._sessions() as session:
+            node = await store.get_node(session, node_id)
+        return str(node.props.get("data_line", "")) if node is not None else ""
+
+    async def _observation_nodes(
+        self,
+        session: AsyncSession,
+        mission_id: uuid.UUID,
+        *,
+        intent_ids: set[str] | None = None,
+    ) -> list[GraphNodeRow]:
+        rows = await store.nodes(
+            session, graph=Graph.HUNT, scope=str(mission_id), kind="observation"
+        )
+        if intent_ids is None:
+            return list(rows)
+        return [o for o in rows if o.props["intent_id"] in intent_ids]
+
+    async def _claims(
+        self,
+        session: AsyncSession,
+        mission: MissionRow,
+        text: str,
+        observations: list[GraphNodeRow],
+        *,
+        causal: bool = False,
+        extra_texts: tuple[str, ...] = (),
+    ) -> ClaimReport:
+        """Compare ``text`` with the union of what ``observations`` cite."""
+        allowed, lines = await self._checker.allowed_for(
+            session, mission, observations, extra_texts
+        )
+        report = self._checker.check(text, allowed, causal=causal)
+        report.data_lines = lines
+        return report
+
+    async def _valid_links(
+        self, session: AsyncSession, mission_id: uuid.UUID, refs: list[str]
+    ) -> list[str]:
+        """Ids of the observations a text names as showing its causal link: each must be an
+        observation of this mission that supports a hypothesis."""
+        out = []
+        for ref in dict.fromkeys(r for r in refs if r and r.strip()):
+            node = await self._resolve(session, mission_id, "observation", ref)
+            if node.props.get("stance") != "supports":
+                raise HuntError(
+                    f"link_observation {short(node.id)} has stance {node.props.get('stance')}: "
+                    "it must be an observation of this mission with stance supports that shows "
+                    "the link. Name another one, or rewrite the text as a sequence in time "
+                    "('followed by')."
+                )
+            out.append(str(node.id))
+        return out
+
+    async def outcome_challenge(
+        self, mission_id: uuid.UUID, intent_id: uuid.UUID, text: str
+    ) -> str | None:
+        """The message a worker's ``finish`` outcome should be sent back with once, or ``None``:
+        numbers or times that no observation of the intent cites."""
+        async with self._sessions() as session:
+            mission = await self._mission(session, mission_id)
+            observations = await self._observation_nodes(
+                session, mission_id, intent_ids={str(intent_id)}
+            )
+            context = await self._checker.context_texts(session, str(intent_id))
+            report = await self._claims(
+                session, mission, clean_text(text), observations, extra_texts=tuple(context)
+            )
+        return report.challenge()
 
     async def record_finding(
         self,
@@ -1248,7 +1442,14 @@ class HuntService:
         intent_id: uuid.UUID | None = None,
         context_facts: list[str] | None = None,
         explained_by: list[str] | None = None,
+        link_observation: str | None = None,
+        challenge: bool = False,
     ) -> uuid.UUID:
+        """Record a finding on observations of this mission. Its title and description are
+        compared with the union of what those observations cite (numbers, times) and with a
+        lexicon of causal wording: a problem is sent back once (``EvidenceChallenge``, when
+        ``challenge``) and stored on the finding otherwise. ``link_observation`` names the
+        observation that shows a causal link the text claims."""
         if not observation_refs:
             raise HuntError(
                 "a finding needs at least one observation id as evidence; "
@@ -1265,9 +1466,20 @@ class HuntService:
             if intent_id is not None:
                 intent_node = await store.get_node(session, intent_id)
                 hypothesis_id = intent_node.props["hypothesis_id"] if intent_node else None
+            links = await self._valid_links(session, mission_id, [link_observation or ""])
+            claimed = f"{clean_text(title)}\n{clean_text(description)}"
+            report = await self._claims(session, mission, claimed, observations, causal=True)
+            unlinked = bool(report.causal) and not links
+            if not unlinked:
+                report.causal = []
+            if challenge and (message := report.challenge(link_argument="link_observation")):
+                raise EvidenceChallenge(message)
             finding = Finding(
                 title=clean_text(title),
                 description=clean_text(description),
+                unsupported_numbers=report.unsupported,
+                causal_link=links[0] if links else None,
+                unlinked_causal_claim=unlinked,
                 severity=severity,
                 technique_ids=techniques,
                 observation_ids=[str(o.id) for o in observations],
@@ -1295,6 +1507,13 @@ class HuntService:
                     :20
                 ]
                 merged.technique_ids = sorted(set(merged.technique_ids) | set(techniques))
+                merged.unsupported_numbers = sorted(
+                    set(merged.unsupported_numbers) | set(finding.unsupported_numbers)
+                )
+                merged.unlinked_causal_claim = (
+                    merged.unlinked_causal_claim or finding.unlinked_causal_claim
+                )
+                merged.causal_link = merged.causal_link or finding.causal_link
                 order = ["info", "low", "medium", "high", "critical"]
                 merged.severity = max(merged.severity, severity, key=order.index)
                 await store.set_props(session, twin, merged)

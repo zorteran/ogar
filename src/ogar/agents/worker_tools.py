@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import re
 import uuid
+from dataclasses import replace
 from datetime import datetime, timedelta
 from typing import Any, Literal
 
@@ -43,7 +44,7 @@ from ogar.domain.models import Actor, Operation, QueryContext, TimeRange
 from ogar.graphs.kinds import AssetProfile, explaining_facts
 from ogar.guard import esql_inspect
 from ogar.guard.scope import cluster_in_scope
-from ogar.hunt.service import HuntError, short
+from ogar.hunt.service import EvidenceChallenge, HuntError, short
 from ogar.knowledge.context import with_address_map, with_known_assets
 from ogar.knowledge.models import HostMention, MatchedFact
 from ogar.services.events import NO_ESQL_BACKEND
@@ -77,6 +78,17 @@ MAX_CARD_DATASETS = 4
 _SENSOR_DATASETS = ("zeek.", "suricata.")
 #: clusters a flow pivot asks the Arkime of, at most (a flow seen on more is listed, not queried)
 MAX_PIVOT_CLUSTERS = 3
+#: analytic lines kept per ledger row, and challenges of one kind per worker run
+MAX_ANALYTIC_LINES = 40
+MAX_CLAIM_CHALLENGES = 2
+_LEDGER_REF = re.compile(r"ledger_id:? ([0-9a-f]{8})|\[([0-9a-f]{8})\]")
+#: tools whose rendered text holds values the stored rows do not (see ``WorkerContext.note_text``)
+NOTED_TOOLS = frozenset(
+    {
+        "asset_profile", "pivot_community_id", "arkime_sessions", "arkime_unique",
+        "arkime_session_detail", "arkime_payload_preview",
+    }
+)  # fmt: skip
 
 
 #: the only field types the tools build queries on (geo, flattened, nested... are left out)
@@ -210,10 +222,45 @@ class WorkerContext:
             self.source = ", ".join(operation.scope.index_patterns)
         #: ledger id (8 hex) -> network session refs found by that call, attached to observations
         self.net_refs: dict[str, list[dict[str, Any]]] = {}
+        #: ledger id (8 hex) -> lines of an analytic tool's own result for that query (derived
+        #: values that are no cell of the stored rows); the program turns them into data
+        self.analytic: dict[str, list[str]] = {}
+        #: texts already sent back once, and how many challenges each kind used (see
+        #: :meth:`may_challenge`)
+        self._challenged: set[str] = set()
+        self._challenge_count: dict[str, int] = {}
         #: dataset (lower case) -> populated field names from discovery; [] = not known
         self._populated: dict[str, list[str]] = {}
         #: sources where ES|QL across clusters was refused during this intent (ADR-015)
         self._search_only: set[str] = set()
+
+    def note_analytic(self, ledger_id: str, lines: list[str]) -> None:
+        """Remember the lines of a tool's own structured result for the query ``ledger_id``."""
+        bucket = self.analytic.setdefault(ledger_id.strip().lower()[:8], [])
+        bucket.extend(line.strip() for line in lines if line.strip())
+        del bucket[MAX_ANALYTIC_LINES:]
+
+    def note_text(self, text: str) -> None:
+        """Remember a tool's rendered text for every ledger id it prints (a flow pivot, an
+        asset profile, Arkime sessions: counts the stored rows do not hold)."""
+        lines = text.splitlines()
+        ids = dict.fromkeys(m.group(1) or m.group(2) for m in _LEDGER_REF.finditer(text))
+        for ledger_id in ids:
+            self.note_analytic(ledger_id, lines)
+
+    def may_challenge(self, kind: str, text: str) -> bool:
+        """Should this text be sent back for what the evidence does not support? Once per
+        distinct text (a repeat is accepted), and at most :data:`MAX_CLAIM_CHALLENGES` per
+        kind in one run: a worker must not burn its step budget on wording."""
+        key = f"{kind}:{' '.join(text.lower().split())}"
+        return (
+            key not in self._challenged
+            and self._challenge_count.get(kind, 0) < MAX_CLAIM_CHALLENGES
+        )
+
+    def mark_challenged(self, kind: str, text: str) -> None:
+        self._challenged.add(f"{kind}:{' '.join(text.lower().split())}")
+        self._challenge_count[kind] = self._challenge_count.get(kind, 0) + 1
 
     def from_for(self, source: str | None = None) -> str:
         """FROM targets of the scope on one source (None = primary)."""
@@ -568,7 +615,8 @@ class ObservationArgs(BaseModel):
     text: str = Field(
         max_length=OBSERVATION_CHARS,
         description="What the data shows, with concrete values: 1-2 sentences, about 350 "
-        "characters. One fact per observation; no reasoning, no restating of the hypothesis.",
+        "characters. One fact per observation; no reasoning, no restating of the hypothesis. "
+        "Numbers and times must come from the result (see DATA after recording).",
     )
     ledger_id: str = Field(description="ledger_id printed by the query that shows it.")
     stance: Literal["supports", "refutes", "neutral"] = Field(
@@ -588,6 +636,11 @@ class FindingArgs(BaseModel):
     observation_ids: list[str] = Field(description="Ids returned by record_observation.")
     entities: list[str] = Field(
         default_factory=list, description="Key IPs, domains, hosts, users, process names."
+    )
+    link_observation: str | None = Field(
+        default=None,
+        description="Only when the text says one event caused or enabled another, or that an "
+        "account or host was compromised: the id of the observation that shows that link.",
     )
 
 
@@ -918,6 +971,16 @@ def build_worker_tools(ctx: WorkerContext, profile: str) -> list[Tool]:
         )
         if outcome.summary and outcome.summary.truncated:
             head += " (TRUNCATED: narrow with `where`)"
+        ctx.note_analytic(
+            short_id(outcome.ledger_id),
+            [f"connections analysed: {len(events)}"]
+            + [
+                f"{c.source} -> {c.destination}:{c.port} conns={c.connections} "
+                f"median_interval={c.median_interval_s}s jitter_cv={c.jitter_cv} "
+                f"over={c.duration_s}s score={c.score}"
+                for c in found
+            ],
+        )
         if not found:
             return head + "\nno source/destination pair with >= 8 connections"
         lines = [head, "score 0..1 (1 = perfectly regular and persistent):"]
@@ -963,6 +1026,16 @@ def build_worker_tools(ctx: WorkerContext, profile: str) -> list[Tool]:
         head = (
             f"ledger_id: {short_id(outcome.ledger_id)}{ctx.label(src)} | "
             f"distinct query names: {len(names)}"
+        )
+        ctx.note_analytic(
+            short_id(outcome.ledger_id),
+            [f"distinct query names: {len(names)}"]
+            + [
+                f"{d.domain} queries={d.queries} unique_names={d.unique_names} "
+                f"avg_subdomain_len={d.avg_subdomain_len} max_label_len={d.max_label_len} "
+                f"entropy={d.avg_entropy} score={d.score}"
+                for d in found
+            ],
         )
         if not found:
             return head + "\nno domain with >= 10 queries"
@@ -1460,6 +1533,7 @@ def build_worker_tools(ctx: WorkerContext, profile: str) -> list[Tool]:
         return "\n".join(lines)
 
     async def record_observation(args: ObservationArgs) -> str:
+        key = args.ledger_id.strip().lower()[:8]
         try:
             node_id = await hunt.record_observation(
                 ctx.mission_id,
@@ -1468,11 +1542,18 @@ def build_worker_tools(ctx: WorkerContext, profile: str) -> list[Tool]:
                 ledger_ref=args.ledger_id,
                 stance=args.stance,
                 actor=ctx.actor,
-                net_session_refs=ctx.net_refs.get(args.ledger_id.strip().lower()[:8]),
+                net_session_refs=ctx.net_refs.get(key),
+                analytic=ctx.analytic.get(key),
+                challenge=ctx.may_challenge("observation", args.text),
             )
+        except EvidenceChallenge as exc:
+            ctx.mark_challenged("observation", args.text)
+            raise ToolError(str(exc)) from exc
         except HuntError as exc:
             raise ToolError(str(exc)) from exc
-        return f"observation recorded, id: {short(node_id)}"
+        line = await hunt.observation_line(node_id)
+        stored = f"stored. {line}\n" if line else ""
+        return f"{stored}observation recorded, id: {short(node_id)}"
 
     async def record_finding(args: FindingArgs) -> str:
         # which analyst facts apply to the finding's entities is decided here, by code
@@ -1487,6 +1568,7 @@ def build_worker_tools(ctx: WorkerContext, profile: str) -> list[Tool]:
         # ...and which of them explain it: every technique of the finding covered by the fact's
         # explains_techniques (ADR-023). Needs valid, normalised technique ids.
         techniques = [t.strip().upper() for t in args.technique_ids if t.strip()]
+        said = f"{args.title}\n{args.description}"
         try:
             node_id = await hunt.record_finding(
                 ctx.mission_id,
@@ -1500,7 +1582,12 @@ def build_worker_tools(ctx: WorkerContext, profile: str) -> list[Tool]:
                 intent_id=ctx.intent_id,
                 context_facts=[m.fact_id for m in matched],
                 explained_by=explaining_facts(techniques, matched),
+                link_observation=args.link_observation,
+                challenge=ctx.may_challenge("finding", said),
             )
+        except EvidenceChallenge as exc:
+            ctx.mark_challenged("finding", said)
+            raise ToolError(str(exc)) from exc
         except HuntError as exc:
             raise ToolError(str(exc)) from exc
         return f"finding recorded, id: {short(node_id)}"
@@ -1587,6 +1674,11 @@ def build_worker_tools(ctx: WorkerContext, profile: str) -> list[Tool]:
         return "\n".join(lines)[:5000]
 
     async def finish(args: FinishArgs) -> str:
+        if ctx.may_challenge("outcome", args.outcome):
+            message = await hunt.outcome_challenge(ctx.mission_id, ctx.intent_id, args.outcome)
+            if message:
+                ctx.mark_challenged("outcome", args.outcome)
+                raise ToolError(message)
         return args.outcome
 
     common_head = [
@@ -1729,10 +1821,23 @@ def build_worker_tools(ctx: WorkerContext, profile: str) -> list[Tool]:
     async def address_map(text: str) -> list[HostMention]:
         return await ctx.deps.knowledge.hosts_in_text(ctx.operation.environment, text)
 
+    def noting(tool: Tool) -> Tool:
+        inner = tool.handler
+
+        async def handler(args: Any) -> str:
+            text = await inner(args)
+            ctx.note_text(text)
+            return text
+
+        return replace(tool, handler=handler)
+
     # the address map goes on last so that it ends up first, before KNOWN ASSETS
     return [
         t
         if t.name in NO_KNOWN_ASSETS or t.name.startswith("record_")
-        else with_address_map(with_known_assets(t, known_assets), address_map)
+        else with_address_map(
+            with_known_assets(noting(t) if t.name in NOTED_TOOLS else t, known_assets),
+            address_map,
+        )
         for t in tools
     ]

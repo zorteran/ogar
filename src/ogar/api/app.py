@@ -1018,7 +1018,11 @@ async def mission_state(request: Request, mission_id: uuid.UUID) -> dict[str, An
         "mission": _with_queue_position(
             deps, {k: v for k, v in _row(snapshot.mission).items() if k != "report_md"}
         )
-        | {"effective_window": _effective_window(mission_op, snapshot.mission)},
+        | {
+            "effective_window": _effective_window(mission_op, snapshot.mission),
+            # what the evidence check found in the closing summary (numbers, causal claims)
+            "summary_claims": await deps.hunt.mission_claims(mission_id),
+        },
         "nodes": nodes,
         "edges": [{"src": str(s), "dst": str(d), "kind": k} for s, d, k in snapshot.edges],
         "anchors": [

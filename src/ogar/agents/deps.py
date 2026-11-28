@@ -55,6 +55,9 @@ class Deps:
             self.reviews = ReviewService(
                 self.sessions, self.knowledge, self.settings.classification.default
             )
+        # observations read the results they cite (evidence store) and name the hosts that own
+        # the addresses in them (asset inventory)
+        self.hunt.attach_evidence(self.query.store, self.knowledge.hosts_in_text)
 
     @property
     def events(self) -> EventService:

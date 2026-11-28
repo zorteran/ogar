@@ -98,13 +98,13 @@ def scripted_team() -> ScriptedLLM:
                 assert ledger and C2 in last_tool(messages)
                 return call(
                     "record_observation",
-                    text=f"10.0.0.77 -> {C2}:443 every ~60 s, 30 connections",
+                    text=f"10.0.0.77 -> {C2}:443 every ~61 s, 30 connections",
                     ledger_id=ledger.group(1),
                     stance="supports",
                 )
             if done[-1] == "record_observation":
                 obs = re.search(r"id: (\w{8})", last_tool(messages))
-                assert obs
+                assert obs, last_tool(messages)
                 return call(
                     "record_finding",
                     title=f"Regular beaconing to {C2}",
