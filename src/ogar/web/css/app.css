@@ -1017,6 +1017,17 @@ button.chip:hover {
   font-size: var(--fs-11);
 }
 
+/* a standing warning in the top bar (an instance without sign-in) */
+.chip.warn {
+  border-color: var(--amber);
+  background: var(--amber-soft);
+  color: var(--text);
+}
+
+.chip.warn .icon {
+  color: var(--amber);
+}
+
 .count {
   display: inline-flex;
   align-items: center;

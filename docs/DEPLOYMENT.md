@@ -205,6 +205,44 @@ ogar operation import operacja.tar.gz                         # na instancji mac
 Oba polecenia wypisują `digest` — identyczny po obu stronach oznacza import bez strat. Import
 jest idempotentny i weryfikuje sumy kontrolne przed zapisem.
 
+## Przed pilotem w SOC-u
+
+Lista kontrolna przed oddaniem instancji więcej niż jednej osobie.
+
+1. **`api.auth` nie może być `none`.** W trybie `none` nie ma kont: każdy jest administratorem
+   o nazwie `ui` (lub z nagłówka `X-Ogar-User`, którego nikt nie weryfikuje), cały audyt wskazuje
+   na `ui`, a zasada dwóch par oczu (punkt 3) nie może działać. UI mówi o tym otwarcie: w górnym
+   pasku i na ekranie „Akcje” widać stałe ostrzeżenie „bez logowania: każdy jest administratorem,
+   audyt pokazuje „ui””, a serwer zapisuje WARNING przy starcie. `GET /api/session` zwraca
+   `auth_mode`, `four_eyes` i `max_concurrent_missions`, więc to samo da się sprawdzić skryptem.
+2. **Konta i tokeny** (polecenia `ogar user`, szczegóły w sekcji o logowaniu poniżej):
+   - `ogar user create <nazwa> --role viewer|analyst|lead|admin` — konto do logowania w UI
+     (hasło w ukrytym monicie albo `--password-stdin`); `ogar user passwd|disable|enable|role`,
+     `ogar user list`;
+   - `ogar user add <nazwa> --role …` — token API dla skryptu (widać go raz), `ogar user revoke`;
+   - jedno konto na osobę; konta współdzielone zabijają sens audytu i zasady dwóch par oczu.
+3. **`api.require_second_approver`** (domyślnie `true`). Wniosek o zapis (publikacja reguły,
+   emulacja…) może ZATWIERDZIĆ tylko człowiek inny niż wnioskodawca; odrzucić własny wniosek
+   (wycofać go) wolno. Wniosek zgłoszony przez agenta albo `system:*` zatwierdzi dowolny człowiek
+   z rolą `lead`. Odmowa ma kod `self_approval` (409), wniosek zostaje w kolejce, a odmowa trafia
+   do audytu (`action.approval_refused`). Przy `api.auth: none` zasada jest pomijana (jak wyżej).
+   Polecenia `ogar action approve` używają nazwy użytkownika systemu operacyjnego, więc ta sama
+   osoba nie zatwierdzi własnego wniosku także z CLI.
+4. **`engine.max_concurrent_missions`** (domyślnie 2). Tyle misji ten proces prowadzi naraz
+   (API, kolejka triage alertów); kolejne czekają ze statusem `queued` (w UI „w kolejce (pozycja
+   N)”) i startują same, w kolejności zgłoszenia. Czat nie jest ograniczany. Dobór dla jednego
+   lokalnego modelu: pięć misji naraz na jednym modelu trwało po 7–12 minut każda, a odpowiedź
+   czatu 82 s, więc zacznij od 1–2, a podnoś tylko wtedy, gdy endpoint (vLLM) ma zapas
+   przepustowości i mierzysz czas odpowiedzi czatu. Limit dotyczy procesu: `ogar mission run`
+   w terminalu to osobny proces z własnym limitem 1. Po restarcie `ogar serve` misje `queued`
+   uruchamiane z API startują ponownie, od najstarszej; misje triage alertów w kolejce są
+   oznaczane jako przerwane, a ich grupa alertów wraca do `failed` (do ponownego triage).
+   Zakłada to jeden `ogar serve` na bazę.
+5. **Role są globalne.** `viewer`/`analyst`/`lead`/`admin` obowiązują we wszystkich operacjach
+   naraz; nie ma jeszcze uprawnień per operacja. Kto ma rolę `analyst`, widzi i uruchamia misje
+   w każdej operacji tej instancji. Jeśli zespoły mają się nie widzieć, postaw osobne instancje
+   (i osobne bazy).
+
 ## Hardening
 
 - **Sieć:** `api.host` domyślnie 127.0.0.1; compose publikuje porty tylko na pętli zwrotnej.

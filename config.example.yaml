@@ -49,6 +49,7 @@ api:
   host: 127.0.0.1
   port: 8787
   auth: token                   # token | none (none only on loopback); tokens: ogar user add
+  # require_second_approver: true  # a write request cannot be approved by its requester (not under auth: none)
   # session_hours: 12            # lifetime of a signed-in session (accounts: ogar user create)
   # ldap:                         # optional directory sign-in next to local accounts (ADR-019)
   #   url: ldaps://dc01.example.internal:636
@@ -83,6 +84,7 @@ engine:
   max_planner_wakes: 6
   max_intents_per_hypothesis: 2
   max_worker_steps: 14
+  # max_concurrent_missions: 2    # missions driven at once by this process; the rest wait as 'queued'
 
 network:                        # Arkime through the viewer API; omit to run without PCAP
   backend: arkime

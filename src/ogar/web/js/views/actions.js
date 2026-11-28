@@ -245,6 +245,8 @@ function drawerFor(ctx, action, titles, close) {
   const allowed = list(ctx.op.scope && ctx.op.scope.allowed_actions);
   const refused = !allowed.includes(action.kind);
   const actor = (ctx.session && ctx.session.actor) || "";
+  // four-eyes: the requester cannot approve their own request (rejecting it, i.e. withdrawing, stays)
+  const own = Boolean(ctx.session && ctx.session.four_eyes) && String(action.requested_by || "").trim().toLowerCase() === actor.trim().toLowerCase();
   let busy = false;
 
   const decide = async (approve) => {
@@ -281,6 +283,7 @@ function drawerFor(ctx, action, titles, close) {
       h("p", { class: "wrap muted", style: { margin: "0" }, lang: "en", title: t("actions.summary_english") }, action.summary)),
     refused ? ui.note(t("actions.scope_refuses", { kind: action.kind }), "amber", "warning") : null,
     pending ? ui.note(t("actions.pending_note"), "amber", "clock") : null,
+    pending && own ? ui.note(t("err.self_approval"), "amber", "lock") : null,
     previewBlock(ctx, action),
     verifyBlock(ctx, action, base),
     ui.panel(pending ? t("actions.will_execute") : t("actions.was_executed"), [
@@ -297,7 +300,9 @@ function drawerFor(ctx, action, titles, close) {
   ];
   const buttons = pending ? [
     ui.gated(ctx, "lead", ui.button(t("actions.reject"), { glyph: "blocked", onclick: () => decide(false) })),
-    ui.gated(ctx, "lead", ui.button(t("actions.approve"), { kind: "primary", glyph: "checks", onclick: () => decide(true) })),
+    own
+      ? ui.button(t("actions.approve"), { kind: "primary", glyph: "checks", disabled: true, title: t("err.self_approval") })
+      : ui.gated(ctx, "lead", ui.button(t("actions.approve"), { kind: "primary", glyph: "checks", onclick: () => decide(true) })),
   ] : null;
   return ui.drawer({ title: actionTitle(action.kind), kicker: [ui.badge("action", action.status), h("span", { class: "chip mono" }, action.kind)], classification: action.classification, onClose: close, body, actions: buttons });
 }
@@ -351,6 +356,7 @@ export function view(ctx) {
   return [
     ui.viewHead({ title: t("nav.actions"), sub: t("actions.sub"), classification: ctx.op.classification }),
     ui.note(t("actions.gate_note"), "amber", "lock"),
+    ctx.session && ctx.session.auth_mode === "none" ? ui.note(t("session.no_auth"), "red", "warning") : null,
     h("div", { style: { height: "12px" } }),
     body,
   ];

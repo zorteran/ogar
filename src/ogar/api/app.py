@@ -82,7 +82,7 @@ from ogar.graphs import store
 from ogar.graphs.kinds import GLOBAL_SCOPE, Graph, ThreatFocus, finding_match_key
 from ogar.hunt import alert_queue, recurring
 from ogar.hunt.lease import MissionBusyError
-from ogar.hunt.recovery import recover_interrupted
+from ogar.hunt.recovery import queued_to_restart, recover_interrupted
 from ogar.hunt.service import HuntError, mission_window, short
 from ogar.hunt.window import resolve_window
 from ogar.knowledge.assessment import assess
@@ -129,9 +129,19 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         _install_task_dump()
         # a mission the previous process was driving has nobody now: say so, not "running"
         try:
-            await recover_interrupted(deps)
+            await recover_interrupted(deps, include_queued=True)
         except Exception:
             log.exception("recovery of interrupted missions failed")
+        try:
+            await _restart_queued(app, deps)
+        except Exception:
+            log.exception("restarting queued missions failed")
+        if deps.settings.api.auth == "none":
+            log.warning(
+                "api.auth is 'none': everybody is the administrator 'ui', the audit log names "
+                "'ui' for every action and the four-eyes rule (api.require_second_approver) "
+                "cannot be enforced. Do not use this mode for a shared instance."
+            )
         yield
         for task in app.state.tasks:
             task.cancel()
@@ -879,14 +889,19 @@ async def list_missions(request: Request, operation_id: uuid.UUID) -> list[dict[
                 .order_by(MissionRow.created_at.desc())
             )
         ).scalars()
-        return [{k: v for k, v in _row(r).items() if k != "report_md"} for r in rows]
+        return [
+            _with_queue_position(deps, {k: v for k, v in _row(r).items() if k != "report_md"})
+            for r in rows
+        ]
 
 
 async def _drive(deps: Deps, op: Operation, mission_id: uuid.UUID) -> None:
     try:
-        await roles.run_intake(deps, op, mission_id)
-        await run_mission(deps, op, mission_id)
-        await build_report(deps, op, mission_id)
+        # at most engine.max_concurrent_missions at once; the rest wait as ``queued``
+        async with deps.mission_gate.slot(deps.hunt, mission_id):
+            await roles.run_intake(deps, op, mission_id)
+            await run_mission(deps, op, mission_id)
+            await build_report(deps, op, mission_id)
     except MissionBusyError as exc:
         # someone else is driving it: not a failure of the mission, leave its status alone
         log.warning("%s", exc)
@@ -894,6 +909,37 @@ async def _drive(deps: Deps, op: Operation, mission_id: uuid.UUID) -> None:
         log.exception("mission %s failed", mission_id)
         with suppress(Exception):
             await deps.hunt.set_status(mission_id, "failed")
+
+
+def _start_drive(app_: FastAPI, deps: Deps, op: Operation, mission_id: uuid.UUID) -> None:
+    task = asyncio.create_task(_drive(deps, op, mission_id))
+    app_.state.tasks.add(task)
+    task.add_done_callback(app_.state.tasks.discard)
+
+
+async def _restart_queued(app_: FastAPI, deps: Deps) -> None:
+    """After a restart: missions that waited in the gate are started again, oldest first (the
+    tasks are created in order and the gate is first-in-first-out)."""
+    for operation_id, mission_id in await queued_to_restart(deps):
+        try:
+            async with deps.sessions() as session:
+                op = await operations.get_operation(session, operation_id)
+            if op.archived:
+                await deps.hunt.set_status(mission_id, "open")  # nothing will drive it
+                continue
+        except Exception:
+            log.exception("queued mission %s: its operation could not be loaded", mission_id)
+            continue
+        log.warning("mission %s was queued when the process ended: starting it again", mission_id)
+        _start_drive(app_, deps, op, mission_id)
+
+
+def _with_queue_position(deps: Deps, view: dict[str, Any]) -> dict[str, Any]:
+    """A mission view plus ``queue_position`` (1 = next; null unless the mission is queued)."""
+    position = None
+    if view.get("status") == "queued":
+        position = deps.mission_gate.queue_position(view["id"])
+    return view | {"queue_position": position}
 
 
 @app.post("/api/operations/{operation_id}/missions", status_code=201)
@@ -931,9 +977,7 @@ async def create_mission(
     except HuntError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     if body.start:
-        task = asyncio.create_task(_drive(deps, op, mission.id))
-        request.app.state.tasks.add(task)
-        task.add_done_callback(request.app.state.tasks.discard)
+        _start_drive(request.app, deps, op, mission.id)
     return {
         "id": str(mission.id),
         "status": mission.status,
@@ -969,7 +1013,9 @@ async def mission_state(request: Request, mission_id: uuid.UUID) -> dict[str, An
     await _attach_assessments(deps, mission_op, nodes)
     await _attach_emulation_context(deps, mission_op, nodes, mission_id)
     return {
-        "mission": {k: v for k, v in _row(snapshot.mission).items() if k != "report_md"}
+        "mission": _with_queue_position(
+            deps, {k: v for k, v in _row(snapshot.mission).items() if k != "report_md"}
+        )
         | {"effective_window": _effective_window(mission_op, snapshot.mission)},
         "nodes": nodes,
         "edges": [{"src": str(s), "dst": str(d), "kind": k} for s, d, k in snapshot.edges],
@@ -1532,6 +1578,12 @@ async def session_info(request: Request) -> dict[str, Any]:
         "actor": f"{actor.type}:{actor.id}",
         "role": role,
         "auth": settings.api.auth,
+        # what kind of instance this is: "none" = no sign-in, everyone is the administrator
+        # "ui" (the audit log cannot tell people apart); the UI says so on every screen
+        "auth_mode": settings.api.auth,
+        "user": actor.id,
+        "four_eyes": settings.api.four_eyes,
+        "max_concurrent_missions": settings.engine.max_concurrent_missions,
         "directory": settings.api.ldap is not None or bool(settings.api.ldap_realms),
         "classification_marks": settings.ui.classification_marks,
         "language": settings.language,

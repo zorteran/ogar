@@ -82,6 +82,7 @@ const TONES = {
   },
   mission: {
     open: ["blue", "dots"],
+    queued: ["blue", "clock"],
     running: ["accent", "play"],
     closed: ["grey", "check"],
     failed: ["red", "cross"],
@@ -151,8 +152,10 @@ export const missionState = (mission) => (mission.status === "failed" && String(
 
 export function missionBadge(mission) {
   const state = missionState(mission);
-  const node = badge("mission", state);
+  const queued = state === "queued";
+  const node = badge("mission", state, queued && mission.queue_position ? t("mission.queued_pos", { n: mission.queue_position }) : undefined);
   if (state === "interrupted") node.title = t("mission.interrupted_title");
+  if (queued) node.title = t("mission.queued_title");
   return node;
 }
 

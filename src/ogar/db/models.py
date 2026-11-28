@@ -184,7 +184,7 @@ class MissionRow(Base):
     title: Mapped[str] = mapped_column(String(300))
     input_kind: Mapped[str] = mapped_column(String(32))
     input_text: Mapped[str] = mapped_column(Text)
-    status: Mapped[str] = mapped_column(String(16))  # open | running | closed
+    status: Mapped[str] = mapped_column(String(16))  # open | queued | running | closed | failed
     summary: Mapped[str | None] = mapped_column(Text)
     report_md: Mapped[str | None] = mapped_column(Text)
     #: optional time window narrower than the operation's (re-runs, recurring hunts)

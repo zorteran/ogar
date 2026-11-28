@@ -237,7 +237,8 @@ async def blockers(
     missions = (
         await session.execute(
             select(MissionRow.id, MissionRow.title).where(
-                MissionRow.operation_id == operation_id, MissionRow.status == "running"
+                MissionRow.operation_id == operation_id,
+                MissionRow.status.in_(("running", "queued")),
             )
         )
     ).all()

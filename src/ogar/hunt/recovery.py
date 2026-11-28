@@ -4,6 +4,14 @@ A mission is driven by one process holding its lease (:mod:`ogar.hunt.lease`); t
 disappears with the process. So a mission that is ``running`` (or ``open`` with intents a
 worker had claimed) while its lease can be taken has nobody driving it. A mission another
 process is driving (``ogar mission run`` in a terminal) keeps its lease, is never touched.
+
+``queued`` missions (waiting for a slot of the mission gate, :mod:`ogar.hunt.gate`) hold no
+lease and have done no work. After a restart of ``ogar serve`` the ones started from the API
+are simply started again, in creation order (:func:`queued_to_restart`); the ones the
+alert-triage queue was driving (``input_kind == "alert"``) are marked interrupted like a
+running one, because the triage that would judge them died with the process, and their alert
+group goes back to ``failed`` to be triaged again. This assumes one ``ogar serve`` per
+database: a second server on the same database would also see the first one's queue.
 """
 
 from __future__ import annotations
@@ -12,7 +20,7 @@ import logging
 import uuid
 from dataclasses import dataclass
 
-from sqlalchemy import select
+from sqlalchemy import ColumnElement, select
 
 from ogar.agents.deps import Deps
 from ogar.db.models import MissionRow
@@ -52,7 +60,7 @@ async def fail_interrupted_mission(
         async with mission_lease(deps.sessions, mission_id):
             mission = await deps.hunt.get_mission(mission_id)
             stuck = await deps.hunt.running_intents(mission_id)
-            if mission.status not in ("running", "open") or (
+            if mission.status not in ("running", "open", "queued") or (
                 mission.status == "open" and not stuck
             ):
                 return None
@@ -71,14 +79,39 @@ async def fail_interrupted_mission(
         return None  # someone is driving it
 
 
-async def recover_interrupted(deps: Deps, operation_id: uuid.UUID | None = None) -> list[Recovered]:
+async def queued_to_restart(deps: Deps) -> list[tuple[uuid.UUID, uuid.UUID]]:
+    """``(operation_id, mission_id)`` of the missions that were waiting in the gate when the
+    previous process ended, oldest first. Alert-triage missions are not among them (see the
+    module docstring); the caller starts these again through the gate."""
+    async with deps.sessions() as session:
+        rows = (
+            await session.execute(
+                select(MissionRow.operation_id, MissionRow.id)
+                .where(MissionRow.status == "queued", MissionRow.input_kind != "alert")
+                .order_by(MissionRow.created_at, MissionRow.id)
+            )
+        ).all()
+    return [(op_id, mission_id) for op_id, mission_id in rows]
+
+
+async def recover_interrupted(
+    deps: Deps, operation_id: uuid.UUID | None = None, *, include_queued: bool = False
+) -> list[Recovered]:
     """Mark every undriven unfinished mission interrupted (all operations, or one), and send
-    the alert group each belonged to back to ``failed`` so it can be triaged again."""
+    the alert group each belonged to back to ``failed`` so it can be triaged again.
+
+    ``include_queued``: also the alert-triage missions waiting in a gate. Only the server at
+    its own startup says so: the queue lives in the memory of the process that owns it, so
+    from another process (``ogar mission recover``) a queued mission looks the same as an
+    orphaned one and is left alone."""
     from ogar.hunt import alert_queue  # local: alert_queue imports this module
     from ogar.services import operations
 
     async with deps.sessions() as session:
-        stmt = select(MissionRow.id).where(MissionRow.status.in_(("running", "open")))
+        wanted: ColumnElement[bool] = MissionRow.status.in_(("running", "open"))
+        if include_queued:
+            wanted = wanted | ((MissionRow.status == "queued") & (MissionRow.input_kind == "alert"))
+        stmt = select(MissionRow.id).where(wanted)
         if operation_id is not None:
             stmt = stmt.where(MissionRow.operation_id == operation_id)
         ids = list((await session.execute(stmt)).scalars())

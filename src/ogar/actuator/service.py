@@ -33,11 +33,21 @@ Executor = Callable[[Settings, Operation, dict[str, Any]], Awaitable[dict[str, A
 class ActionError(Exception):
     """A refused or impossible action step. ``code`` is machine-readable (the API returns it
     next to the text): ``unknown_action_kind``, ``action_not_allowed``, ``human_required``,
-    ``action_not_found``, ``action_not_pending``."""
+    ``action_not_found``, ``action_not_pending``, ``self_approval``."""
 
     def __init__(self, message: str, code: str = "action_error") -> None:
         super().__init__(message)
         self.code = code
+
+
+def _identity(value: str) -> str:
+    return value.strip().casefold()
+
+
+def _same_person(requested_by: str, decider: Actor) -> bool:
+    """Is the decider the human who requested the action? Agents and ``system:*`` requesters
+    never match: a human decider is a different person from them by construction."""
+    return _identity(requested_by) == _identity(str(decider))
 
 
 class Actuator:
@@ -136,25 +146,47 @@ class Actuator:
             # with different configurations can share one database: an approval given on the
             # wrong one must be refused and leave the request pending, not burn it as failed.
             self._require_environment(operation)
+        refused = False
         async with self._sessions() as session, session.begin():
             row = await session.get(ActionRequestRow, action_id, with_for_update=True)
             if row is None or row.operation_id != operation.id:
                 raise ActionError("action request not found", "action_not_found")
             if row.status != "pending":
                 raise ActionError(f"action is already {row.status}", "action_not_pending")
-            row.status = "approved" if approve else "rejected"
-            row.decided_by = str(actor)
-            row.decided_at = datetime.now(UTC)
-            audit.record(
-                session,
-                actor=actor,
-                action="action.approved" if approve else "action.rejected",
-                outcome=row.status,
-                object_ref=f"action_request:{row.id}",
-                operation_id=operation.id,
-                detail={"kind": row.kind},
+            if approve and self._settings.api.four_eyes and _same_person(row.requested_by, actor):
+                # refused (the request stays pending) and the refusal is audited; raised below,
+                # after the audit row is committed
+                refused = True
+                audit.record(
+                    session,
+                    actor=actor,
+                    action="action.approval_refused",
+                    outcome="self_approval",
+                    object_ref=f"action_request:{row.id}",
+                    operation_id=operation.id,
+                    detail={"kind": row.kind},
+                )
+                kind, params = row.kind, {}
+            else:
+                row.status = "approved" if approve else "rejected"
+                row.decided_by = str(actor)
+                row.decided_at = datetime.now(UTC)
+                audit.record(
+                    session,
+                    actor=actor,
+                    action="action.approved" if approve else "action.rejected",
+                    outcome=row.status,
+                    object_ref=f"action_request:{row.id}",
+                    operation_id=operation.id,
+                    detail={"kind": row.kind},
+                )
+                kind, params = row.kind, dict(row.params)
+        if refused:
+            raise ActionError(
+                "you requested this action yourself; a second person has to approve it "
+                "(you can still reject it to withdraw it). The request stays pending.",
+                "self_approval",
             )
-            kind, params = row.kind, dict(row.params)
         if not approve:
             return row
         try:

@@ -801,9 +801,10 @@ async def _triage(
             group_id,
             {"mission": str(mission_id), "signature": group.signature, "entity": group.entity},
         )
-        await roles.run_intake(deps, operation, mission_id)
-        run: MissionRun = await run_mission(deps, operation, mission_id)
-        await build_report(deps, operation, mission_id)
+        async with deps.mission_gate.slot(deps.hunt, mission_id):
+            await roles.run_intake(deps, operation, mission_id)
+            run: MissionRun = await run_mission(deps, operation, mission_id)
+            await build_report(deps, operation, mission_id)
         snapshot = await deps.hunt.snapshot(mission_id)
         judged = await assess(
             deps.knowledge,

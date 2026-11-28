@@ -154,6 +154,11 @@ class EngineConfig(BaseModel):
     max_intents_per_hypothesis: int = 2
     max_worker_steps: int = 14
     max_planner_steps: int = 10
+    #: missions this process drives at once (API, alert-triage queue); the rest wait with
+    #: status ``queued``. Size it to the model endpoint: on one local model every extra
+    #: mission slows the others and the chat. ``ogar mission run`` is its own process and
+    #: ungated.
+    max_concurrent_missions: int = Field(default=2, ge=1, le=64)
 
 
 class GitlabConfig(BaseModel):
@@ -381,6 +386,11 @@ class ApiConfig(BaseModel):
     #: token = every request needs a bearer token with a role (an API token from `ogar user add`
     #: or a session from /api/login); none = trusted localhost only
     auth: Literal["token", "none"] = "token"
+    #: an action request (publish a rule, run an emulation) can only be APPROVED by a human other
+    #: than its requester; rejecting one's own request (withdrawing it) stays allowed. Under
+    #: ``auth: none`` everybody is the same pseudo-user, so the rule cannot hold there: it is
+    #: skipped (see :attr:`four_eyes`) and the API and the UI say so.
+    require_second_approver: bool = True
     #: lifetime of a signed-in session
     session_hours: float = Field(default=12.0, gt=0, le=24 * 30)
     #: optional directory sign-in next to local accounts
@@ -402,6 +412,11 @@ class ApiConfig(BaseModel):
 
     tls_cert: Path | None = None
     tls_key: Path | None = None
+
+    @property
+    def four_eyes(self) -> bool:
+        """Is the second-approver rule actually enforced (set, and identities are real)?"""
+        return self.require_second_approver and self.auth != "none"
 
 
 class SecretsConfig(BaseModel):
