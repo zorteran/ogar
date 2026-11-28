@@ -46,6 +46,7 @@ from ogar.knowledge.subjects import (
     extract_entities,
     find_domains,
     find_processes,
+    meaningless_address,
     normalise_asset_key,
     normalise_subject,
     parse_ip,
@@ -426,6 +427,11 @@ class KnowledgeService:
     ) -> FactView:
         """Store a fact as ``proposed``. Any actor may propose; it informs nobody until a human
         accepts it. Pass ``session`` to make it part of the caller's transaction."""
+        if (why := meaningless_address(subject)) is not None:
+            raise KnowledgeError(
+                f"{subject.strip()!r} is a {why} address: it cannot be the subject of a proposed "
+                "fact (an analyst may still record a fact about it by hand)"
+            )
         explains = await self.normalise_explains(explains_techniques, session)
         row = self._build_row(
             environment,

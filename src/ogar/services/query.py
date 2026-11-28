@@ -280,6 +280,35 @@ class QueryService:
         scope = ctx.operation.scope
         limits = scope.limits
         window = time_range or TimeRange(start=scope.time_from, end=scope.time_to)
+        if ctx.window is not None:
+            # mission window: imposed here, on every query of the mission, whatever asked
+            try:
+                check_time_range(window, scope)
+                bounded = ctx.effective_window(window)
+            except ScopeViolation as exc:
+                return await self._finish(
+                    ctx,
+                    source,
+                    language,
+                    text,
+                    window,
+                    target,
+                    QueryStatus.REJECTED_SCOPE,
+                    str(exc),
+                )
+            if bounded is None:
+                return await self._finish(
+                    ctx,
+                    source,
+                    language,
+                    text,
+                    ctx.window,
+                    target,
+                    QueryStatus.REJECTED_SCOPE,
+                    "requested time range lies outside the mission time window "
+                    f"({ctx.window.start.isoformat()} .. {ctx.window.end.isoformat()})",
+                )
+            window = bounded
         try:
             name = self.resolve(ctx.operation, source)
         except SourceError as exc:

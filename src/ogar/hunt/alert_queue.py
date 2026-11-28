@@ -44,7 +44,7 @@ from ogar.graphs.kinds import (
 )
 from ogar.hunt.alerts import AlertError, alert_fields, alert_mission_input
 from ogar.hunt.lease import QueueBusyError, queue_lease
-from ogar.hunt.service import short
+from ogar.hunt.service import HuntError, short
 from ogar.knowledge.assessment import assess
 from ogar.knowledge.recurrence import propose_recurring
 
@@ -389,6 +389,9 @@ async def _valid_techniques(deps: Deps, wanted: set[str]) -> dict[str, str]:
 
 async def _sync(deps: Deps, operation: Operation, actor: Actor, now: datetime) -> SyncResult:
     result = SyncResult()
+    # a run that died hard (kill -9) leaves "triaging" behind; we hold the queue, so no one is
+    # triaging: those groups (and their missions) failed
+    await _recover_stale(deps, operation, now)
     seen = await _read_groups(deps, operation, actor, result)
     valid = await _valid_techniques(
         deps, {t for g in seen.values() for t in (g.techniques or set())}
@@ -401,20 +404,6 @@ async def _sync(deps: Deps, operation: Operation, actor: Actor, now: datetime) -
             for r in await store.nodes(session, graph=Graph.ENV, scope=scope, kind="alert_group")
         }
         changed: list[AlertGroup] = []
-        # a run that died hard (kill -9) leaves "triaging" behind; we hold the queue, so no
-        # one is triaging: it failed
-        for row in existing.values():
-            old = AlertGroup.model_validate(row.props)
-            if old.state == "triaging":
-                stale = old.model_copy(
-                    update={
-                        "state": "failed",
-                        "error": "interrupted: the triage did not finish",
-                        "triaged_at": now.isoformat(),
-                        "triaged_last_seen": old.last_seen,
-                    }
-                )
-                row.props = stale.model_dump(mode="json")
         for key, found in seen.items():
             techniques = sorted({valid[t] for t in (found.techniques or set()) if t in valid})
             current = existing.get(key)
@@ -742,8 +731,20 @@ async def triage_one(
 
 
 async def _recover_stale(deps: Deps, operation: Operation, now: datetime) -> None:
-    """With the queue held, a ``triaging`` group belongs to a dead run: mark it failed."""
+    """With the queue held, a ``triaging`` group belongs to a dead run: mark it failed, and
+    its mission too (a ``running`` mission nobody drives is interrupted, not still running).
+    A group whose mission is somehow driven by another process is left alone."""
+    from ogar.hunt.recovery import fail_interrupted_mission, is_driven
+
     for rec in await list_groups(deps.sessions, operation, state="triaging"):
+        if rec.props.mission_id:
+            mission_id = uuid.UUID(rec.props.mission_id)
+            if await is_driven(deps, mission_id):
+                continue
+            with suppress(HuntError):  # no such mission any more: only the group is reset
+                await fail_interrupted_mission(
+                    deps, mission_id, "interrupted: the triage did not finish"
+                )
         await _patch(
             deps,
             rec.id,
@@ -751,6 +752,34 @@ async def _recover_stale(deps: Deps, operation: Operation, now: datetime) -> Non
             error="interrupted: the triage did not finish",
             triaged_at=now.isoformat(),
             triaged_last_seen=rec.props.last_seen,
+        )
+
+
+async def fail_groups_of_mission(
+    deps: Deps, operation: Operation, mission_id: uuid.UUID, reason: str
+) -> None:
+    """Groups that were being triaged by ``mission_id``, whose mission was marked interrupted:
+    ``failed`` with the reason, so they can be triaged again."""
+    stamp = datetime.now(UTC).isoformat()
+    for rec in await list_groups(deps.sessions, operation, state="triaging"):
+        if rec.props.mission_id != str(mission_id):
+            continue
+        await _patch(
+            deps,
+            rec.id,
+            state="failed",
+            error=reason,
+            triaged_at=stamp,
+            triaged_last_seen=rec.props.last_seen,
+        )
+        await _audit(
+            deps,
+            operation,
+            Actor(type="system", id="recovery"),
+            "alerts.triage.recover",
+            "failed",
+            rec.id,
+            {"mission": str(mission_id), "reason": reason},
         )
 
 

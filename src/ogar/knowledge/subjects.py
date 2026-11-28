@@ -32,6 +32,38 @@ def parse_cidr(value: str) -> str | None:
         return None
 
 
+_BROADCAST = ipaddress.IPv4Address("255.255.255.255")
+
+
+def meaningless_address(value: str) -> str | None:
+    """Why an address (or the network of a CIDR) can never be what a fact is about: loopback,
+    link-local, unspecified, multicast or broadcast. ``None`` for anything else, including text
+    that is not an address at all. Applies to proposals only; an analyst may state a fact
+    about any address by hand."""
+    text = value.strip().strip("[]")
+    try:
+        addr: ipaddress.IPv4Address | ipaddress.IPv6Address = (
+            ipaddress.ip_network(text, strict=False).network_address
+            if "/" in text
+            else ipaddress.ip_address(text.split("%", 1)[0])  # drop an IPv6 zone id
+        )
+    except ValueError:
+        return None
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    if addr.is_loopback:
+        return "loopback"
+    if addr.is_link_local:
+        return "link-local"
+    if addr.is_unspecified:
+        return "unspecified"
+    if addr.is_multicast:
+        return "multicast"
+    if addr == _BROADCAST:
+        return "broadcast"
+    return None
+
+
 def detect_kind(value: str) -> SubjectKind:
     """Guess what a subject string is: IP, CIDR, account (``DOM\\user`` / ``user@dom``), host."""
     value = value.strip()

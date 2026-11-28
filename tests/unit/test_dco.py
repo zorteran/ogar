@@ -294,6 +294,7 @@ async def test_mainagent_acts_for_the_analyst_and_answers_from_state(
     deps: Deps, operation: Operation
 ) -> None:
     mission = await _run_one_mission(deps, operation)
+    await deps.hunt.set_status(mission.id, "running")  # a closed mission offers no hint tool
     lead_id = await deps.hunt.record_lead(mission.id, text="look at 10.0.0.77", actor=ANALYST)
     seen: dict[str, Any] = {}
 

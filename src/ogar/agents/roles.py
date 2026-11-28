@@ -13,11 +13,17 @@ from ogar.agents import prompts
 from ogar.agents.deps import Deps
 from ogar.agents.loop import AgentResult, Tool, ToolError, run_agent
 from ogar.agents.worker_tools import WorkerContext, build_worker_tools
-from ogar.db.models import as_utc
 from ogar.domain.models import Actor, Operation, TimeRange
 from ogar.graphs.kinds import GLOBAL_SCOPE, Graph, Intent, Traffic
 from ogar.graphs.store import find_node
-from ogar.hunt.service import CLOSED, ConclusionChallenge, HuntError, Snapshot, short
+from ogar.hunt.service import (
+    CLOSED,
+    ConclusionChallenge,
+    HuntError,
+    Snapshot,
+    mission_window,
+    short,
+)
 from ogar.knowledge.context import host_table_block, render_known_assets
 from ogar.playbooks import load_playbooks, render_playbooks
 from ogar.playbooks import select as select_playbooks
@@ -172,8 +178,10 @@ async def run_intake(deps: Deps, operation: Operation, mission_id: uuid.UUID) ->
         log.warning("known-assets lookup failed for the mission request", exc_info=True)
         known = ""
     hosts = await host_table_block(deps.knowledge, operation.environment)
+    own = mission_window(mission)
     user = (
         f"MISSION INPUT ({mission.input_kind}):\n{mission.input_text}\n\n"
+        + (f"{_window_line(own)}\n\n" if own else "")
         + (f"ATT&CK CONTEXT:\n{techniques}\n\n" if techniques else "")
         + (f"{known}\n\n" if known else "")
         + (f"{past}\n\n" if past else "")
@@ -247,11 +255,21 @@ class CloseArgs(BaseModel):
     )
 
 
+def _window_line(window: TimeRange) -> str:
+    """The mission's own time window (narrower than the operation's); every query is cut to
+    it by the guard, so the model should plan inside it."""
+    return (
+        f"MISSION TIME WINDOW (enforced on every query): {window.start.isoformat()} .. "
+        f"{window.end.isoformat()}"
+    )
+
+
 def render_state(snapshot: Snapshot, *, limit_chars: int = 9000) -> str:
     """The planner's whole world: bounded, id-first, newest facts last."""
     lines = [
         f"MISSION: {snapshot.mission.title}",
         f"INPUT: {snapshot.mission.input_text[:600]}",
+        *([_window_line(w)] if (w := mission_window(snapshot.mission)) else []),
         "",
     ]
     intents = snapshot.of("intent")
@@ -453,11 +471,7 @@ async def run_worker(
 ) -> AgentResult:
     snapshot = await deps.hunt.snapshot(mission_id)
     mission = snapshot.mission
-    window = (
-        TimeRange(start=as_utc(mission.window_from), end=as_utc(mission.window_to))
-        if mission.window_from and mission.window_to
-        else None
-    )
+    window = mission_window(mission)
     ctx = WorkerContext(deps, operation, mission_id, intent_id, window)
     hyp = next(h for h in snapshot.of("hypothesis") if str(h.id) == intent.hypothesis_id)
     ctx.hypothesis_hosts = [str(h) for h in hyp.props.get("hosts") or []]

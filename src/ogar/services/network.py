@@ -251,9 +251,17 @@ class NetworkService:
         backend: NetworkEvidenceBackend,
         window: TimeRange,
         expression: str,
+        requested: TimeRange | None = None,
     ) -> None:
         scope = ctx.operation.scope
         try:
+            if ctx.window is not None and requested is not None:
+                check_time_range(requested, scope)  # the cut window below would hide a breach
+                if requested.intersect(ctx.window) is None:
+                    raise ScopeViolation(
+                        "requested time range lies outside the mission time window "
+                        f"({ctx.window.start.isoformat()} .. {ctx.window.end.isoformat()})"
+                    )
             check_time_range(window, scope)
         except ScopeViolation as exc:
             raise _Rejected(QueryStatus.REJECTED_SCOPE, str(exc)) from exc
@@ -449,8 +457,14 @@ class NetworkService:
         return ledger_id, ref
 
     def _window(self, ctx: QueryContext, time_range: TimeRange | None) -> TimeRange:
+        """The range a call covers: the requested one cut to the mission window. A request
+        wholly outside the mission window falls back to the mission window here and is then
+        refused by :meth:`_admit` (which sees the original request)."""
         scope = ctx.operation.scope
-        return time_range or TimeRange(start=scope.time_from, end=scope.time_to)
+        requested = time_range or TimeRange(start=scope.time_from, end=scope.time_to)
+        if ctx.window is None:
+            return requested
+        return requested.intersect(ctx.window) or ctx.window
 
     # ------------------------------------------------------------------ operations
 
@@ -472,7 +486,7 @@ class NetworkService:
         except _Rejected as rej:
             return await self._rejected(ctx, source, text, window, rej, cluster=cluster)
         try:
-            await self._admit(ctx, backend, window, expression)
+            await self._admit(ctx, backend, window, expression, time_range)
             known = await backend.fields()
             bad = [f for f in fields or [] if f not in known]
             if bad:
@@ -541,6 +555,7 @@ class NetworkService:
                 backend,
                 window,
                 f"{expression} && {field} == x" if expression else f"{field} == x",
+                time_range,
             )
         except _Rejected as rej:
             return await self._rejected(ctx, name, text, window, rej, backend, cluster=cluster)
@@ -609,10 +624,15 @@ class NetworkService:
         if isinstance(result, NetSession):
             scope = ctx.operation.scope
             first = result.fields.get("firstPacket")
+            bounds = ctx.effective_window() or TimeRange(start=scope.time_from, end=scope.time_to)
             if isinstance(first, int | float) and not (
-                scope.time_from.timestamp() * 1000 <= first <= scope.time_to.timestamp() * 1000
+                bounds.start.timestamp() * 1000 <= first <= bounds.end.timestamp() * 1000
             ):
-                reason = "session is outside the operation time window"
+                reason = (
+                    "session is outside the mission time window"
+                    if ctx.window is not None
+                    else "session is outside the operation time window"
+                )
                 ledger_id, _ = await self._finish(
                     ctx,
                     text,

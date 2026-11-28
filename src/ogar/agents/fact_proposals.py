@@ -30,7 +30,7 @@ from ogar.knowledge.models import (
     Role,
     SubjectKind,
 )
-from ogar.knowledge.subjects import extract_entities, parse_ip
+from ogar.knowledge.subjects import extract_entities, meaningless_address, parse_ip
 
 log = logging.getLogger("ogar.agents.fact_proposals")
 
@@ -194,6 +194,8 @@ async def propose_facts_for_mission(
         await _audit_error(deps, operation, mission_id, f"candidate selection: {exc}")
         return created
     for cand in candidates:
+        if meaningless_address(cand.subject):
+            continue  # the knowledge service would refuse it; do not spend a model call
         try:
             answer = await _ask(deps, operation, mission_id, cand)
             if answer is None:

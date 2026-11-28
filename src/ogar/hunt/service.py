@@ -26,9 +26,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ogar.attack.stix_loader import TechniqueStatus, validate_technique_id
 from ogar.audit import log as audit
-from ogar.db.models import GraphNodeRow, MissionRow, PlannerTodoRow, QueryLedgerRow
+from ogar.db.models import GraphNodeRow, MissionRow, PlannerTodoRow, QueryLedgerRow, as_utc
 from ogar.db.session import SessionFactory
-from ogar.domain.models import Actor, Operation
+from ogar.domain.models import Actor, Operation, TimeRange
+from ogar.evidence.redact import clean_entities, clean_text
 from ogar.graphs import store
 from ogar.graphs.kinds import (
     GLOBAL_SCOPE,
@@ -84,6 +85,13 @@ class HuntError(Exception):
 
 class ConclusionChallenge(HuntError):
     """A verdict the caller should reconsider once; repeating it is accepted."""
+
+
+def mission_window(mission: MissionRow) -> TimeRange | None:
+    """The mission's own time window, or ``None`` when it runs over the operation window."""
+    if mission.window_from and mission.window_to:
+        return TimeRange(start=as_utc(mission.window_from), end=as_utc(mission.window_to))
+    return None
 
 
 def short(node_id: uuid.UUID | str) -> str:
@@ -494,7 +502,16 @@ class HuntService:
         input_text: str,
         input_kind: str = "text",
         actor: Actor,
+        window: TimeRange | None = None,
+        parent_mission_id: uuid.UUID | None = None,
     ) -> MissionRow:
+        scope = operation.scope
+        if window is not None and (window.start < scope.time_from or window.end > scope.time_to):
+            raise HuntError(
+                f"mission window {window.start.isoformat()} .. {window.end.isoformat()} lies "
+                f"outside the operation's time window ({scope.time_from.isoformat()} .. "
+                f"{scope.time_to.isoformat()})"
+            )
         async with self._sessions() as session, session.begin():
             mission = MissionRow(
                 id=uuid.uuid4(),
@@ -503,6 +520,9 @@ class HuntService:
                 input_kind=input_kind,
                 input_text=input_text,
                 status="open",
+                window_from=window.start if window else None,
+                window_to=window.end if window else None,
+                parent_mission_id=parent_mission_id,
                 classification=operation.classification,
                 created_by=str(actor),
             )
@@ -531,11 +551,33 @@ class HuntService:
                     f"cannot close: hypotheses still open: {', '.join(still_open)}. "
                     "Conclude each one first."
                 )
+            summary = clean_text(summary)
             mission.status = "closed"
             mission.summary = summary
             mission.closed_at = datetime.now(UTC)
             self._event(session, mission, "mission.closed", actor, summary=summary)
         self._notify(mission_id, "mission.closed")
+
+    async def fail_mission(self, mission_id: uuid.UUID, summary: str, actor: Actor) -> None:
+        """Mark a mission whose driver is gone as ``failed`` (audited). A closed mission stays
+        closed: its result is already there."""
+        async with self._sessions() as session, session.begin():
+            mission = await self._mission(session, mission_id)
+            if mission.status == "closed":
+                return
+            mission.status = "failed"
+            mission.summary = clean_text(summary)
+            self._event(session, mission, "mission.failed", actor, summary=mission.summary)
+        self._notify(mission_id, "mission.failed")
+
+    async def running_intents(self, mission_id: uuid.UUID) -> list[uuid.UUID]:
+        """Intents a driver claimed and did not finish (nobody is running them if the mission
+        has no driver)."""
+        async with self._sessions() as session:
+            nodes = await store.nodes(
+                session, graph=Graph.HUNT, scope=str(mission_id), kind="intent"
+            )
+        return [n.id for n in nodes if n.props.get("status") == "running"]
 
     async def save_report(self, mission_id: uuid.UUID, report_md: str) -> None:
         async with self._sessions() as session, session.begin():
@@ -941,8 +983,9 @@ class HuntService:
                 await store.upsert_edges(session, [(gap_id, node.id, "derived_from")], actor=actor)
                 self._event(session, mission, "gap.recorded", actor, gap=short(gap_id))
                 note = f" A {problem.gap_kind} gap was recorded automatically."
+            reason = clean_text(reason)
             hyp.status = verdict
-            hyp.conclusion_reason = reason.strip()
+            hyp.conclusion_reason = reason
             await store.set_props(session, node, hyp)
             self._event(
                 session,
@@ -951,7 +994,7 @@ class HuntService:
                 actor,
                 hypothesis=short(node.id),
                 verdict=verdict,
-                reason=reason.strip(),
+                reason=reason,
             )
         self._notify(mission_id, "hypothesis.concluded")
         return f"hypothesis {short(node.id)} concluded: {verdict}.{note}"
@@ -1052,7 +1095,7 @@ class HuntService:
             assert node is not None
             intent = Intent.model_validate(node.props)
             intent.status = "failed" if failed else "done"
-            intent.outcome = outcome.strip()[:2000]
+            intent.outcome = clean_text(outcome)[:2000]
             await store.set_props(session, node, intent)
             kind = "intent.failed" if failed else "intent.done"
             self._event(
@@ -1128,7 +1171,7 @@ class HuntService:
             if intent_node is None or intent_node.kind != "intent":
                 raise HuntError("unknown intent")
             obs = Observation(
-                text=text.strip(),
+                text=clean_text(text),
                 intent_id=str(intent_id),
                 ledger_id=str(ledger.id),
                 evidence_ref=ledger.evidence_ref or "",
@@ -1187,13 +1230,13 @@ class HuntService:
                 intent_node = await store.get_node(session, intent_id)
                 hypothesis_id = intent_node.props["hypothesis_id"] if intent_node else None
             finding = Finding(
-                title=title.strip(),
-                description=description.strip(),
+                title=clean_text(title),
+                description=clean_text(description),
                 severity=severity,
                 technique_ids=techniques,
                 observation_ids=[str(o.id) for o in observations],
                 hypothesis_id=hypothesis_id,
-                entities=[e.strip() for e in entities if e.strip()][:20],
+                entities=clean_entities(entities)[:20],
                 context_facts=list(dict.fromkeys(context_facts or []))[:20],
                 explained_by=list(dict.fromkeys(explained_by or []))[:20],
             )
@@ -1284,11 +1327,11 @@ class HuntService:
                 intent_node = await store.get_node(session, intent_id)
                 hypothesis_id = intent_node.props["hypothesis_id"] if intent_node else None
             gap = Gap(
-                description=description.strip(),
+                description=clean_text(description),
                 missing=missing,
                 technique_ids=techniques,
                 hypothesis_id=hypothesis_id,
-                subject=subject,
+                subject=clean_text(subject) if subject else subject,
             )
             node_id = await self._put(session, mission, "gap", gap, actor)
             if hypothesis_id:
@@ -1321,8 +1364,9 @@ class HuntService:
     ) -> uuid.UUID:
         async with self._sessions() as session, session.begin():
             mission = await self._mission(session, mission_id)
+            text = clean_text(text)
             node_id = await self._put(
-                session, mission, "lead", Lead(text=text.strip(), source=source), actor
+                session, mission, "lead", Lead(text=text, source=source), actor
             )
             self._event(
                 session, mission, "lead.recorded", actor, lead=short(node_id), text=text[:300]
