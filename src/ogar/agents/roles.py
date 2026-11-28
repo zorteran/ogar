@@ -44,8 +44,8 @@ class TrafficArgs(BaseModel):
     needs_decryption: bool = False
 
 
-#: hypotheses one intake run may create (the prompt asks for 1-2, 3 at most)
-MAX_INTAKE_HYPOTHESES = 3
+#: hypotheses one intake run may create (the prompt asks for 1-2; a chain of up to 4 steps may need one each)
+MAX_INTAKE_HYPOTHESES = 4
 
 
 class ProposeHypothesisArgs(BaseModel):
@@ -104,6 +104,15 @@ async def run_intake(deps: Deps, operation: Operation, mission_id: uuid.UUID) ->
     async def propose(args: ProposeHypothesisArgs) -> str:
         nonlocal created
         claim = " ".join(args.technique_ids) or args.statement[:80]
+        # hard rule: a hypothesis is about one technique family, so its verdict and the
+        # coverage credit are about that technique; a chain is several hypotheses
+        families = {t.strip().upper().split(".", 1)[0] for t in args.technique_ids}
+        if len(families) > 1:
+            raise ToolError(
+                "one hypothesis per technique; propose a separate hypothesis for each of: "
+                f"{', '.join(args.technique_ids)}. Each statement must predict only what "
+                "that one technique shows."
+            )
         # "the telemetry does not exist" decided from dataset NAMES alone is a guess: a name
         # does not list the event types inside (Kerberos ticket requests live in a Windows
         # security-log dataset). The first such claim is sent back once; repeating it is

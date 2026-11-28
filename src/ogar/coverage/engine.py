@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ogar.db.models import GraphNodeRow, MissionRow
 from ogar.domain.models import Operation
 from ogar.graphs import store
-from ogar.graphs.kinds import GLOBAL_SCOPE, Graph, ThreatFocus
+from ogar.graphs.kinds import GLOBAL_SCOPE, Graph, ThreatFocus, technique_covered
 
 TelemetryClass = Literal["host", "network"]
 
@@ -184,11 +184,42 @@ async def compute(
             .scalars()
             .all()
         )
+        # findings of each hypothesis: finding --supports--> hypothesis
+        hyp_ids = [n.id for n in hunt_nodes if n.kind == "hypothesis"]
+        supporting: dict[uuid.UUID, list[uuid.UUID]] = {}
+        for src, dst, kind in await store.edges_of(session, hyp_ids):
+            if kind == "supports" and dst in hyp_ids:
+                supporting.setdefault(dst, []).append(src)
+        finding_ids = {f for fs in supporting.values() for f in fs}
+        finding_techs: dict[uuid.UUID, list[str]] = {}
+        if finding_ids:
+            for f in (
+                (
+                    await session.execute(
+                        select(GraphNodeRow).where(
+                            GraphNodeRow.id.in_(finding_ids), GraphNodeRow.kind == "finding"
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            ):
+                finding_techs[f.id] = [str(t) for t in f.props.get("technique_ids", [])]
         for node in hunt_nodes:
             for tid in node.props.get("technique_ids", []):
                 if node.kind == "hypothesis" and node.mission_id in missions:
+                    status = hunt_status_for(
+                        tid,
+                        node.props.get("technique_ids", []),
+                        node.props["status"],
+                        [
+                            finding_techs[f]
+                            for f in supporting.get(node.id, [])
+                            if f in finding_techs
+                        ],
+                    )
                     hunts_for.setdefault(tid.upper(), []).append(
-                        (missions[node.mission_id].title, node.props["status"])
+                        (missions[node.mission_id].title, status)
                     )
                 elif node.kind == "detection_candidate":
                     candidates_for.setdefault(tid.upper(), []).append(node.props["title"])
@@ -253,6 +284,31 @@ async def compute(
         rows.append(row)
     rows.sort(key=lambda r: (-r.priority, r.technique_id))
     return [r for r in rows if r.in_focus] if only_focus else rows
+
+
+def technique_family(tid: str) -> str:
+    return tid.strip().upper().split(".", 1)[0]
+
+
+def hunt_status_for(
+    tid: str,
+    technique_ids: list[str],
+    status: str,
+    finding_techniques: list[list[str]],
+) -> str:
+    """The status a hunt contributes to ONE technique of its hypothesis.
+
+    A ``supported`` hypothesis with several technique families credits a technique only when
+    a finding of that hypothesis carries it (equal, a sub-technique or the parent); otherwise
+    the hunt looked but nothing evidences it: ``inconclusive``. A single-family hypothesis
+    keeps crediting its techniques even when its findings carry no technique ids. Every other
+    status applies to all techniques of the hypothesis unchanged."""
+    if status != "supported" or len({technique_family(t) for t in technique_ids}) <= 1:
+        return status
+    for found in finding_techniques:
+        if any(technique_covered(tid, [f]) or technique_covered(f, [tid]) for f in found):
+            return "supported"
+    return "inconclusive"
 
 
 def _priority(row: CoverageRow) -> float:
