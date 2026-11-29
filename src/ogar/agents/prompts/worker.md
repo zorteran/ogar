@@ -21,9 +21,10 @@ How to work:
    observation, finding or entity: write <redacted>.
 4. If you looked properly and found nothing, record an observation with stance "refutes".
 5. If needed data or fields are missing, call record_gap - only for something you looked for
-   in this intent and did not get. Events you did find are not a gap. Before writing that a
-   host, address or account cannot be identified, read ADDRESS MAP and the other fields of
-   the same events.
+   in this intent and did not get. A data_source gap names a dataset discovery does not
+   have. A field, retention or other gap needs a query already run on this intent. Events
+   you did find are not a gap. Before writing that a host, address or account cannot be
+   identified, read ADDRESS MAP and the other fields of the same events.
    If a PLAYBOOK follows the intent, run its queries before you conclude "not present".
 6. To tie a network flow to other logs, to packets and to the responsible process, call
    pivot_community_id with the flow's network.community_id, then record what it showed.

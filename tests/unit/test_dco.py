@@ -183,12 +183,14 @@ async def test_sitrep_final_report_handover_and_aar(deps: Deps, operation: Opera
 
     # every gap kind must have a recommendation: an unknown kind used to crash the report
     for kind in get_args(Gap.model_fields["missing"].annotation):
+        # data_source must name a dataset discovery does not have (ADR-029)
+        subject = "zeek.smb" if kind == "data_source" else f"subject-{kind}"
         await deps.hunt.record_gap(
             mission.id,
             description=f"gap of kind {kind}",
             missing=kind,
             technique_ids=[],
-            subject=f"subject-{kind}",
+            subject=subject,
             actor=ANALYST,
         )
 

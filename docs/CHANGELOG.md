@@ -8,6 +8,27 @@ Testy: 277 jednostkowych/kontraktowych/architektury + 22 integracyjne; ruff i my
 Legenda weryfikacji: **LAB** = sprawdzone na labie z prawdziwym modelem i prawdziwymi usługami;
 **TEST** = tylko testy automatyczne (mock LLM / atrapa API).
 
+## Po recenzji platformy: luka wymaga dowodu — 2026-11-29
+
+Decyzja: [ADR-029](adr/ADR-029-luka-wymaga-dowodu.md).
+
+- **Luka `data_source` nazywa zbiór.** Intake i `record_gap` zapisują ją tylko wtedy, gdy
+  tekst podaje nazwę zbioru (`zeek.smb`), którego discovery nie ma albo który ma zero
+  dokumentów. Zdanie o zdarzeniach, bez takiej nazwy, jest odrzucane za każdym razem.
+  Operacja bez węzłów `data_source` to brak discovery, nie brak telemetrii. Powtórzenie
+  tego samego zgłoszenia już nie przechodzi.
+- **`host_coverage`** odpada, gdy nazwany host jest na liście raportujących w discovery.
+- **`field`, `retention`, `other`** wymagają wiersza księgi zapytań tej misji, a przy luce
+  z intencji — zapytania tej intencji.
+- **`sensor_visibility`** liczona przez program przy werdykcie zostaje bez zmiany.
+
+**TEST:** odmowa zdania bez nazwy zbioru (także drugie takie samo), odmowa przy braku
+discovery, odmowa luki na zbiorze z dokumentami i na hoście, który raportuje, odmowa
+`field` bez zapytania i `other` na intencji bez jej zapytania. Luka `zeek.smb` przy
+discovery, które tego zbioru nie ma, zostaje. Na labie niepowtarzane: lokalnego modelu
+nie ma, a wcześniejsze polowania Gemini (pkt 9) są właśnie tym przypadkiem, którego bramka
+teraz nie wpuszcza.
+
 ## Po recenzji platformy, pkt 8: bramki jakości detekcji — 2026-11-29
 
 Decyzja: [ADR-028](adr/ADR-028-bramki-jakosci-detekcji.md).

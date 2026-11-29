@@ -18,8 +18,9 @@ from ogar.agents.engine import run_mission
 from ogar.agents.loop import ELIDED, Tool, ToolError, run_agent
 from ogar.agents.reporter import build_report, mission_usage
 from ogar.analytics import primitives
-from ogar.db.models import AgentStepRow, MissionEventRow, QueryLedgerRow
-from ogar.domain.models import Operation
+from ogar.backends.base import QueryLanguage
+from ogar.db.models import AgentStepRow, MissionEventRow, OperationRow, QueryLedgerRow
+from ogar.domain.models import Operation, QueryContext
 from ogar.graphs import store
 from ogar.graphs.kinds import Graph, Sensor, Traffic
 from ogar.hunt.service import HuntError, sensor_sees, short
@@ -199,10 +200,121 @@ async def test_hypothesis_validation_and_missing_telemetry(
     (hyp,) = snap.of("hypothesis")
     (gap,) = snap.of("gap")
     assert hyp.props["status"] == "inconclusive" and gap.props["missing"] == "data_source"
+    assert gap.props["subject"] == "zeek.smb"
     assert (gap.id, node_id, "derived_from") in snap.edges
     async with deps.sessions() as session:
         anchors = await store.anchors_of(session, [node_id])
     assert [a.kind for a in anchors] == ["technique"]
+
+
+async def test_a_gap_needs_a_discovery_result_or_a_query(deps: Deps, operation: Operation) -> None:
+    """A sentence is not a gap. Discovery or a ledger row is (ADR-029)."""
+    mission_id = await _mission(deps, operation)
+    hunt = deps.hunt
+    with pytest.raises(HuntError, match="must name a dataset"):
+        await hunt.add_hypothesis(
+            mission_id,
+            statement="windows auth events are absent",
+            technique_ids=[],
+            data_sources=[],
+            missing_telemetry="Brak zdarzeń uwierzytelniania Windows",
+            actor=ANALYST,
+        )
+    bare = Operation(id=uuid.uuid4(), name="bare", classification="JAWNE", scope=operation.scope)
+    async with deps.sessions() as session, session.begin():
+        session.add(
+            OperationRow(
+                id=bare.id,
+                name=bare.name,
+                phase=bare.phase.value,
+                classification=bare.classification,
+                scope=bare.scope.model_dump(mode="json"),
+            )
+        )
+    bare_mission = await hunt.create_mission(bare, title="x", input_text="x", actor=ANALYST)
+    with pytest.raises(HuntError, match="no data source"):
+        await hunt.add_hypothesis(
+            bare_mission.id,
+            statement="smb is absent",
+            technique_ids=[],
+            data_sources=[],
+            missing_telemetry="zeek.smb",
+            actor=ANALYST,
+        )
+    with pytest.raises(HuntError, match="has documents"):
+        await hunt.record_gap(
+            mission_id,
+            description="endpoint is missing",
+            missing="data_source",
+            technique_ids=[],
+            subject="endpoint.events.process",
+            actor=ANALYST,
+        )
+    await hunt.record_gap(
+        mission_id,
+        description="no smb sensor",
+        missing="data_source",
+        technique_ids=[],
+        subject="zeek.smb",
+        actor=ANALYST,
+    )
+    with pytest.raises(HuntError, match="reports endpoint"):
+        await hunt.record_gap(
+            mission_id,
+            description="no agent on the workstation",
+            missing="host_coverage",
+            technique_ids=[],
+            subject="ws-01",
+            actor=ANALYST,
+        )
+    await hunt.record_gap(
+        mission_id,
+        description="host sends nothing",
+        missing="host_coverage",
+        technique_ids=[],
+        subject="lonely-host",
+        actor=ANALYST,
+    )
+    with pytest.raises(HuntError, match="needs a query on this mission"):
+        await hunt.record_gap(
+            mission_id,
+            description="event 4625 is absent",
+            missing="field",
+            technique_ids=[],
+            subject="event.code",
+            actor=ANALYST,
+        )
+    await hunt.record_gap(
+        mission_id,
+        description="no sensor can see this",
+        missing="sensor_visibility",
+        technique_ids=[],
+        subject="sonda-north",
+        actor=ANALYST,
+    )
+    await deps.query.run(
+        QueryContext(operation=operation, actor=ANALYST, mission_id=mission_id),
+        language=QueryLanguage.ESQL,
+        text="FROM logs-zeek* | STATS n = COUNT(*)",
+    )
+    await hunt.record_gap(
+        mission_id,
+        description="the window is shorter than the logs",
+        missing="retention",
+        technique_ids=[],
+        subject=None,
+        actor=ANALYST,
+    )
+    with pytest.raises(HuntError, match="needs a query on this intent"):
+        await hunt.record_gap(
+            mission_id,
+            description="something else",
+            missing="other",
+            technique_ids=[],
+            subject=None,
+            actor=ANALYST,
+            intent_id=uuid.uuid4(),
+        )
 
 
 async def test_verdict_may_not_contradict_the_findings(deps: Deps, operation: Operation) -> None:
@@ -696,10 +808,10 @@ async def test_intake_cannot_pad_the_mission_with_hypotheses(
     assert "maximum" in refused[0].text and "done" in refused[0].text
 
 
-async def test_intake_sends_an_unverified_missing_telemetry_claim_back_once(
+async def test_intake_refuses_a_missing_telemetry_claim_that_names_no_dataset(
     deps: Deps, operation: Operation
 ) -> None:
-    """A gap decided from dataset names alone is challenged once; repeating it is accepted."""
+    """Repeating a sentence does not make it a discovery result."""
     mission_id = await _mission(deps, operation)
 
     def script(messages: list[Any], tools: list[dict[str, Any]]) -> Any:
@@ -716,10 +828,10 @@ async def test_intake_sends_an_unverified_missing_telemetry_claim_back_once(
     deps.llm = llm
     await roles.run_intake(deps, operation, mission_id)
     results = [str(m["content"]) for m in llm.calls[-1][1] if m["role"] == "tool"]
-    assert "without looking at the data" in results[0] and "zeek.connection" in results[0]
-    assert "INCONCLUSIVE" in results[1]
+    assert "must name a dataset" in results[0] and "zeek.connection" in results[0]
+    assert "must name a dataset" in results[1]
     snap = await deps.hunt.snapshot(mission_id)
-    assert len(snap.of("hypothesis")) == 1 and len(snap.of("gap")) == 1
+    assert snap.of("hypothesis") == [] and snap.of("gap") == []
 
 
 async def test_intake_rejects_a_multi_family_hypothesis_and_accepts_one_per_technique(

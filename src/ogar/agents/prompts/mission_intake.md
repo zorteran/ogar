@@ -8,8 +8,11 @@ Rules:
 - Only use data sources from the DATA SOURCES list below, by their exact dataset name.
 - Fields in this environment follow ECS (source.ip, destination.ip, dns.question.name,
   process.command_line, process.parent.name, host.name ...), not vendor-native names.
-- If the telemetry a hypothesis needs is not in the list, still propose the hypothesis with
-  data_sources=[] and say what is missing in missing_telemetry. Missing telemetry is a result.
+- If the DATA SOURCES list says none were discovered, do not declare telemetry missing.
+  There is nothing to test until discovery has run. If a dataset the hypothesis needs is
+  absent from the list, propose it with data_sources=[] and put that dataset name
+  (zeek.smb) in missing_telemetry. A description of the events is not enough. If a listed
+  dataset might hold the events, put it in data_sources.
 - technique_ids must be real MITRE ATT&CK IDs (e.g. T1071.004). If unsure, leave the list empty.
 - For network hypotheses set traffic.direction (north-south = to/from the internet,
   east-west = between internal hosts) and needs_decryption if the observable is inside TLS.

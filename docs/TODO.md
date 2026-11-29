@@ -72,7 +72,6 @@ przenosimy do `CHANGELOG.md` i usuwamy stąd.
 - Analityka sesji RDP liczy zdarzenia, nie sesje („123 sesje co 34,6 s" przy 62 sesjach).
 - Treść z logów (linie poleceń, nazwy DNS) trafia do modelu bez oznaczenia jako dane niezaufane.
 - Reguła „brak sondy ⇒ luka" zależy od modelu, gdy hipoteza wskazuje zbiór rodziny endpoint.
-- Fałszywe i spekulacyjne luki (np. „brak agenta na kontrolerach" przy pokryciu 5/5).
 - Czat po odmowie zatwierdzenia proponuje misję, której misja wykonać nie może.
 - Nazwa szybkiej operacji w czasie lokalnym przy UI w UTC; chińskie znaki w hipotezie; testy
   Atomic pobierające skrypt z internetu bez oznaczenia; etykiety dostępności przycisków.

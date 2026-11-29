@@ -7,7 +7,9 @@ Every rule that must hold regardless of what a model says lives here, not in a p
 * a finding must point at observations of the same mission;
 * a hypothesis cannot be ``refuted`` when its telemetry is missing, no sensor can see the
   traffic it is about, or some hosts it is about send no endpoint telemetry - only
-  ``inconclusive``, and a ``gap`` is recorded (ADR-011).
+  ``inconclusive``, and a ``gap`` is recorded (ADR-011);
+* a gap the caller asserts needs a discovery result or a ledger row. A sentence is not
+  one. A sensor-visibility gap the program computes itself is unchanged (ADR-029).
 
 Agents refer to nodes and ledger rows by the first 8 hex characters of their id.
 """
@@ -85,6 +87,73 @@ class VisibilityProblem:
     hosts: tuple[str, ...] = ()
     #: what the gap is about when it is not the hypothesis' data sources (cluster aliases)
     subject: str | None = None
+
+
+#: a dataset name (``zeek.smb``, ``endpoint.events.process``), not an ATT&CK id (``T1110.003``)
+_DATASET_TOKEN = re.compile(r"\b(?!t\d+\b)[a-z][a-z0-9_]*\.[a-z][a-z0-9_.]*\b", re.IGNORECASE)
+
+
+def _dataset_mentions(text: str) -> list[str]:
+    out: list[str] = []
+    for raw in _DATASET_TOKEN.findall(text):
+        name = raw.lower().rstrip(".")
+        if name not in out:
+            out.append(name)
+    return out
+
+
+def _absent_dataset(sources: list[GraphNodeRow], text: str) -> str:
+    """Dataset discovery does not have, or one whose document count is 0.
+
+    ``text`` must name it. A description of the events is not evidence the telemetry is
+    absent, and an operation with no discovery result is not an empty environment (ADR-029).
+    """
+    if not sources:
+        raise HuntError(
+            "discovery has recorded no data source for this operation. Do not declare the "
+            "telemetry missing; run discovery, then name a dataset from its result."
+        )
+    counts = {
+        str(node.props.get("dataset", "")).lower(): int(node.props.get("doc_count") or 0)
+        for node in sources
+    }
+    mentions = _dataset_mentions(text)
+    if not mentions:
+        known = ", ".join(sorted(name for name in counts if name)[:14])
+        raise HuntError(
+            "a missing-telemetry gap must name a dataset discovery does not have, or one "
+            f"whose document count is 0 (discovery has: {known}). A description of the events "
+            "is not evidence that the telemetry is absent."
+        )
+    absent = [name for name in mentions if counts.get(name, 0) == 0]
+    if not absent:
+        raise HuntError(
+            "every dataset named in the claim has documents in discovery: "
+            f"{', '.join(mentions)}. Query one of them; do not record it as missing."
+        )
+    return absent[0]
+
+
+def _host_reports(sources: list[GraphNodeRow], subject: str | None, description: str) -> None:
+    """Refuse a coverage gap for a host discovery already lists as reporting."""
+    if not (subject or "").strip():
+        raise HuntError("a host_coverage gap must name the host that does not report")
+    reporting = {
+        normalise_host(str(host))
+        for node in sources
+        if node.props.get("family") == "endpoint"
+        for host in (node.props.get("reporting_hosts") or [])
+    }
+    named = {
+        normalise_host(token)
+        for token in re.findall(r"[A-Za-z0-9_.-]+", f"{subject or ''} {description}")
+    }
+    covered = sorted(host for host in reporting if len(host) >= 2 and host in named)
+    if covered:
+        raise HuntError(
+            f"{', '.join(covered)} reports endpoint telemetry in discovery. Do not record a "
+            "coverage gap for a host that already reports."
+        )
 
 
 def _names(items: list[str] | tuple[str, ...] | set[str], cap: int = _NAME_LIST_CAP) -> str:
@@ -775,13 +844,14 @@ class HuntService:
                 raise HuntError(
                     f"data sources not present in this environment: {', '.join(unknown)}. "
                     f"Available: {', '.join(sorted(env)) or '(none)'}. If the telemetry you need "
-                    "does not exist, pass data_sources=[] and describe it in missing_telemetry."
+                    "does not exist, pass data_sources=[] and name that dataset in "
+                    "missing_telemetry."
                 )
             populated = [d for d in wanted if env[d].props.get("doc_count", 0) > 0]
             if not populated and not missing_telemetry:
                 raise HuntError(
                     "no usable data source given. Either list existing data_sources or set "
-                    "missing_telemetry to say which telemetry would be needed."
+                    "missing_telemetry to the dataset name discovery does not have."
                 )
             hyp = Hypothesis(
                 statement=statement.strip(),
@@ -793,6 +863,13 @@ class HuntService:
             note = "created, status=open"
             gap: Gap | None = None
             if not populated:
+                # named sources with zero documents are a discovery result; an empty list is
+                # a claim and has to name a dataset discovery does not have (ADR-029)
+                subject = (
+                    _absent_dataset(list(env.values()), missing_telemetry or "")
+                    if not wanted
+                    else missing_telemetry
+                )
                 hyp.status = "inconclusive"
                 hyp.conclusion_reason = f"required telemetry is not available: {missing_telemetry}"
                 gap = Gap(
@@ -800,7 +877,7 @@ class HuntService:
                     f"(needed: {missing_telemetry})",
                     missing="data_source",
                     technique_ids=techniques,
-                    subject=missing_telemetry,
+                    subject=subject,
                 )
                 note = "created as INCONCLUSIVE: required telemetry is missing; gap recorded"
             node_id = await self._put(session, mission, "hypothesis", hyp, actor)
@@ -1688,6 +1765,42 @@ class HuntService:
                 return node
         return None
 
+    async def _require_gap_backing(
+        self,
+        session: AsyncSession,
+        mission: MissionRow,
+        missing: GapKind,
+        subject: str | None,
+        description: str,
+        intent_id: uuid.UUID | None,
+    ) -> str | None:
+        """A model sentence is not a gap. Discovery or a ledger row has to back it (ADR-029).
+
+        ``sensor_visibility`` stays free: the program records that kind from the sensor model
+        on conclude, and a caller may record the same fact. A ``data_source`` gap's subject
+        is replaced with the dataset name the claim actually names.
+        """
+        if missing == "sensor_visibility":
+            return subject
+        if missing in ("data_source", "host_coverage"):
+            sources = await store.nodes(
+                session, graph=Graph.ENV, scope=str(mission.operation_id), kind="data_source"
+            )
+            if missing == "data_source":
+                return _absent_dataset(sources, subject or "")
+            _host_reports(sources, subject, description)
+            return subject
+        stmt = select(QueryLedgerRow.id).where(QueryLedgerRow.mission_id == mission.id)
+        if intent_id is not None:
+            stmt = stmt.where(QueryLedgerRow.intent_id == intent_id)
+        if (await session.execute(stmt.limit(1))).scalar_one_or_none() is None:
+            where = "intent" if intent_id is not None else "mission"
+            raise HuntError(
+                f"a {missing} gap needs a query on this {where}. The ledger has none, so "
+                "the claim is not backed."
+            )
+        return subject
+
     async def record_gap(
         self,
         mission_id: uuid.UUID,
@@ -1702,6 +1815,9 @@ class HuntService:
         async with self._sessions() as session, session.begin():
             mission = await self._mission(session, mission_id)
             techniques = await self._check_techniques(session, technique_ids)
+            subject = await self._require_gap_backing(
+                session, mission, missing, subject, description, intent_id
+            )
             hypothesis_id = None
             if intent_id is not None:
                 intent_node = await store.get_node(session, intent_id)

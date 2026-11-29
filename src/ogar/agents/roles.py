@@ -59,10 +59,14 @@ class ProposeHypothesisArgs(BaseModel):
     statement: str = Field(description="If ..., then in <data source> we will see ... in <fields>.")
     technique_ids: list[str] = Field(default_factory=list)
     data_sources: list[str] = Field(
-        default_factory=list, description="Exact dataset names from the list; [] if none fits."
+        default_factory=list,
+        description="Exact dataset names from the list. Empty only when missing_telemetry "
+        "names a dataset the list does not have.",
     )
     missing_telemetry: str | None = Field(
-        default=None, description="Needed telemetry that is not available (when data_sources=[])."
+        default=None,
+        description="Dataset name discovery does not have, or one with document count 0 "
+        "(zeek.smb). Required when data_sources=[]. A description of the events is not enough.",
     )
     traffic: TrafficArgs | None = Field(
         default=None,
@@ -103,14 +107,9 @@ async def run_intake(deps: Deps, operation: Operation, mission_id: uuid.UUID) ->
     env = await deps.env_overview(operation)
 
     created = 0
-    challenged: set[str] = set()
-    populated = [
-        str(s["dataset"]) for s in env.sources if s.get("doc_count", 0) > 0 and s.get("dataset")
-    ]
 
     async def propose(args: ProposeHypothesisArgs) -> str:
         nonlocal created
-        claim = " ".join(args.technique_ids) or args.statement[:80]
         # hard rule: a hypothesis is about one technique family, so its verdict and the
         # coverage credit are about that technique; a chain is several hypotheses.
         # Alert triage is exempt: its one hypothesis is "this alert is a true positive" and
@@ -121,23 +120,6 @@ async def run_intake(deps: Deps, operation: Operation, mission_id: uuid.UUID) ->
                 "one hypothesis per technique; propose a separate hypothesis for each of: "
                 f"{', '.join(args.technique_ids)}. Each statement must predict only what "
                 "that one technique shows."
-            )
-        # "the telemetry does not exist" decided from dataset NAMES alone is a guess: a name
-        # does not list the event types inside (Kerberos ticket requests live in a Windows
-        # security-log dataset). The first such claim is sent back once; repeating it is
-        # accepted, so a real gap stays a result.
-        unverified = args.missing_telemetry and not args.data_sources and populated
-        if unverified and claim not in challenged:
-            challenged.add(claim)
-            raise ToolError(
-                "You declared the telemetry missing without looking at the data. A dataset "
-                "name does not list the event types it holds: a Windows event-log dataset "
-                "holds every event ID of its channel (logons, Kerberos tickets, account "
-                "changes ...), a network dataset every protocol the sensor parses. "
-                f"Datasets with data here: {', '.join(populated[:14])}. If one of them MAY "
-                "hold the events, call propose_hypothesis again with it in data_sources - "
-                "the workers check the fields and report a gap if they are absent. If none "
-                "can, repeat this call unchanged."
             )
         if created >= MAX_INTAKE_HYPOTHESES:
             # the prompt says 1-2 (3 for clearly separate behaviours); a model that pads past

@@ -699,7 +699,11 @@ class GapArgs(BaseModel):
     missing: Literal[
         "data_source", "sensor_visibility", "host_coverage", "field", "retention", "other"
     ]
-    subject: str | None = Field(default=None, description="Dataset or sensor name concerned.")
+    subject: str | None = Field(
+        default=None,
+        description="For data_source: the dataset name discovery does not have. For "
+        "host_coverage: the host that does not report. For sensor_visibility: the sensor.",
+    )
 
 
 class TraceSearchArgs(BaseModel):
