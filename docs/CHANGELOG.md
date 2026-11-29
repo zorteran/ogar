@@ -64,6 +64,14 @@ TCP do endpointu modelu (port 8000) zwraca odmowę połączenia. To nie jest pom
 modelu. Dwadzieścia misji zostało w stanie `open`. Ekran Jakość pokazuje ten przebieg (werdykty
 „brak 5/5”, techniki „brak”, ustalenia 0–0, tokeny 0–0) oraz, na pliku z 2026-11-27, rozrzut
 wyliczony ze starych ocen (techniki: brak).
+Tego samego dnia, po odmowie lokalnego endpointu, jeden przebieg `goad-password-spray` poszedł
+na darmowy tier Gemini (klucz z `.env`, adres tylko w zmiennej procesu, nic w repozytorium).
+`gemini-3.5-flash-lite` (24 s, 7523 tokeny), `gemma-4-31b-it` (243 s, 5375 tokenów, planner
+dostał 503 „high demand”) i `gemini-3.5-flash` (251 s, 6554 tokeny). Każdy zamknął hipotezę
+jako `inconclusive` z luką „brak telemetrii” i wysłał zero zapytań do SIEM. Zestawu `hard` × 5
+na tym tierze nie było: dwadzieścia takich przebiegów nie mierzy powtarzalności. Na operacji
+została jedna misja `open` z pierwszego błędu 400 (brak podpisu myśli, zanim klient zaczął go
+oddawać) i trzy misje zamknięte bez zapytań.
 **TEST:** agregacja sygnatur, technik i zakresu ustaleń; stary punkt odniesienia bez nowych pól
 nadal się wczytuje; znacznik `no-playbook`; ślad T1047 w seedzie.
 

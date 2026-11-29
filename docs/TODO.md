@@ -25,9 +25,11 @@ przenosimy do `CHANGELOG.md` i usuwamy stąd.
 
 8. Bramki jakości detekcji są w kodzie (ADR-028). Zostało: policzyć je na prawdziwym
    kandydacie, gdy model znowu składa regułę. Kandydat `ef51b89e` powstał przed bramkami.
-9. Powtórzyć pomiar powtarzalności zestawu `hard` × 5, gdy endpoint modelu znowu przyjmuje
-   połączenia. Kod i ekran są (ADR-027); próba 2026-11-29 dostała odmowę połączenia, 20/20
-   przebiegów bez werdyktu. Operacja `eval-2026-11-29` została pod tę próbę.
+9. Powtórzyć pomiar powtarzalności zestawu `hard` × 5 na lokalnym modelu, gdy endpoint znowu
+   przyjmuje połączenia. Kod i ekran są (ADR-027). Próba 2026-11-29: lokalny endpoint odmówił
+   połączenia (20/20 bez werdyktu). Darmowy Gemini tego dnia odpowiadał, ale intake zamykał
+   hipotezę luką bez ani jednego zapytania (`flash-lite`, Gemma 4 31B, `3.5-flash`); zestawu
+   × 5 nie było. Operacja `eval-2026-11-29`.
 10. Test skali na odtworzonych danych kilkuset hostów: co gubią streszczenia top-N i limit
     1000 wierszy. (L)
 
