@@ -35,6 +35,24 @@ przenosimy do `CHANGELOG.md` i usuwamy stąd.
 11. Drugi backend w realnym użyciu (OpenSearch przechodzi kontrakt, pilot zna tylko Elastica);
     Splunk i Sentinel wprost poza zakresem w README. (L)
 12. Procedura aktualizacji i rotacji kluczy, trwały rejestr zadań i historia czatu. (S–M)
+13. Słownik pojęć SIEM-a certyfikowany przez analityka (kandydat po pkt 8–10; dodane
+    2026-11-29). Pojęcie („nieudane logowanie", „start procesu", „żądanie biletu usługowego")
+    mapowane per środowisko na zbiór danych, pola i wartości (np. `system.security` +
+    `event.code` 4625; `MV_CONTAINS(event.action, "start")`), z autorem, stanem
+    (proponowane / certyfikowane) i odwołaniem. Korzystają z niego `find_events`, workerzy
+    i playbooki zamiast zgadywać pola i wartości (zarzut recenzji: zmyślone pola, pomylone
+    kody zdarzeń). W tym samym pakiecie:
+    - sprawdzenie „czy da się na to odpowiedzieć" przed startem misji: pojęcia ze zlecenia
+      bez pokrycia w danych od razu stają się luką, zanim model zacznie pracę;
+    - guard dopuszcza w zapytaniu pola, które model widział w kontekście (wynik discovery,
+      słownik, wcześniejsze wyniki), a nie tylko istniejące w `field_caps`;
+    - korekty zatwierdzone przez analityka wracają do słownika.
+    Inspiracja: NVIDIA Auto Ontology v1.3.0 (Apache-2.0; github.com/NVIDIA/auto-ontology):
+    certyfikacja definicji, `check_answerable`, sprawdzanie SQL względem katalogu i tego, co
+    pokazało wyszukiwanie. Nie jako zależność: tylko łączniki SQL (bez Elastica), osobny
+    stos (Next.js, trzy serwisy, własny Postgres), domyślnie modele w chmurze. Przed
+    projektowaniem przejrzeć ich `docs/architecture.md` (model certyfikacji); model danych
+    projektujemy od zera pod zdarzenia, bez kopiowania kodu. (L)
 
 **Mniejsze z recenzji**
 
