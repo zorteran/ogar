@@ -2,7 +2,8 @@
 
 It reads the mission state and can do exactly what an analyst may do through the UI: add a
 hypothesis, pass a hint to the planner, triage a lead. Everything it writes is attributed to
-the analyst who asked, via the mainagent.
+the analyst who asked, via the mainagent. A follow-up mission only checks data: publishing a
+rule and running an emulation wait on the approval gate, and the tool refuses them.
 
 On a closed (or failed) mission nobody reads planner hints and no worker will test a new
 hypothesis, so those tools are not offered. Anything that needs checking is proposed as a
@@ -12,6 +13,7 @@ mission, linked to this one, with one click.
 
 from __future__ import annotations
 
+import re
 import uuid
 from typing import Literal
 
@@ -41,8 +43,10 @@ class FollowUpArgs(BaseModel):
     input_text: str = Field(
         min_length=5,
         max_length=800,
-        description="The mission request in the analyst's terms: what to check, on which hosts, "
-        "which activity. Self-contained: the new mission does not see this chat.",
+        description="What the new mission should check in the data, on which hosts. A mission "
+        "cannot publish a rule, enable a detection or run an emulation: those wait on the "
+        "approval gate, and this tool refuses them. Self-contained: the new mission does not "
+        "see this chat.",
     )
 
 
@@ -54,11 +58,41 @@ class AnswerArgs(BaseModel):
 FINISHED = ("closed", "failed")
 MAX_FOLLOW_UPS = 3
 
+#: a follow-up that asks the mission to perform a gate write, not to check data
+_GATE_TASKS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(
+            r"\b(?:opublikuj|opublikować|publish)\b(?:\s+\S+){0,5}\s+regu|"
+            r"\bpublish\b(?:\s+\S+){0,5}\s+(?:rule|detection)\b",
+            re.IGNORECASE,
+        ),
+        "publish a rule",
+    ),
+    (
+        re.compile(
+            r"\b(?:włącz|wlacz|enable)\b(?:\s+\S+){0,5}\s+"
+            r"(?:regu\w*|detekcj\w*|(?:rule|detection)s?)\b",
+            re.IGNORECASE,
+        ),
+        "enable a rule",
+    ),
+    (
+        re.compile(
+            r"\b(?:uruchom|uruchomić|wykonaj|wykonać|odpal|odpalić|run|execute)\b"
+            r"(?:\s+\S+){0,5}\s+emulac",
+            re.IGNORECASE,
+        ),
+        "run an emulation",
+    ),
+)
+
 _FINISHED_NOTE = (
     "\n\nMISSION IS FINISHED: it is {status}; no planner or worker will run again. Do not "
     "promise that anything will be checked in it. If the analyst wants something checked, call "
     "suggest_follow_up (a new mission is started from it) and say plainly in your answer that "
-    "this mission is {status} and a follow-up mission is needed. You may still answer from the "
+    "this mission is {status} and a follow-up mission is needed. A follow-up only checks data. "
+    "Publishing a rule, enabling a detection and running an emulation wait on the approval "
+    "gate; do not propose them as a mission. You may still answer from the "
     "state and update leads."
 )
 _FOLLOW_UP_NOTICE = {
@@ -71,6 +105,24 @@ _STATUS_WORD = {
     "pl": {"closed": "zamknięta", "failed": "przerwana"},
     "en": {"closed": "closed", "failed": "failed"},
 }
+
+
+def mission_cannot_do(title: str, text: str) -> str | None:
+    """Why this follow-up is not a mission, or ``None`` when it only asks to check data.
+
+    Publishing a rule and running an emulation are approval-gate actions. A sentence that
+    mentions an emulation or a rule as something to look for in the logs is still a mission.
+    """
+    blob = f"{title}\n{text}"
+    hits = [label for pattern, label in _GATE_TASKS if pattern.search(blob)]
+    if not hits:
+        return None
+    return (
+        "a mission cannot "
+        + " or ".join(hits)
+        + ". Those wait on the approval gate (Actions). A follow-up mission can only ask "
+        "to check something in the data."
+    )
 
 
 async def chat(
@@ -115,6 +167,8 @@ async def chat(
         if len(follow_ups) >= MAX_FOLLOW_UPS:
             raise ToolError(f"at most {MAX_FOLLOW_UPS} follow-ups per answer")
         title, text = " ".join(args.title.split()), " ".join(args.input_text.split())
+        if reason := mission_cannot_do(title, text):
+            raise ToolError(reason)
         if any(f.input_text == text for f in follow_ups):
             return "already proposed"
         follow_ups.append(FollowUpArgs(title=title or text[:80], input_text=text))

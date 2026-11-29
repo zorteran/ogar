@@ -597,6 +597,62 @@ async def test_chat_on_a_closed_mission_offers_a_follow_up_not_a_hint(
     deps.settings.language = "en"
 
 
+def test_a_follow_up_cannot_ask_a_mission_to_publish_or_emulate() -> None:
+    refused = mainagent.mission_cannot_do("Po odmowie", "Opublikuj regułę i uruchom emulację.")
+    assert refused is not None
+    assert "publish a rule" in refused and "run an emulation" in refused
+    assert mainagent.mission_cannot_do("Gate", "Publish the rule and run the emulation.")
+    assert mainagent.mission_cannot_do("Gate", "Enable the detection.")
+    assert mainagent.mission_cannot_do("Gate", "Włącz regułę w Kibanie.")
+    # mentioning them as something to look for in the logs is still a mission
+    assert (
+        mainagent.mission_cannot_do(
+            "Traces",
+            "Check whether the emulation on ws-01 left a mark the published rule would see.",
+        )
+        is None
+    )
+    assert (
+        mainagent.mission_cannot_do(
+            "Check WMI",
+            "Look for remote WMI process creation on ws-02 in the last 48 hours.",
+        )
+        is None
+    )
+
+
+async def test_chat_refuses_a_follow_up_that_a_mission_cannot_run(
+    deps: Deps, operation: Operation
+) -> None:
+    hunt = await _hunt(deps, operation, "closed one")
+    await deps.hunt.set_status(hunt.mission.id, "closed")
+    seen: dict[str, str] = {}
+
+    def script(messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> LLMResponse:
+        done = [
+            c["function"]["name"]
+            for m in messages
+            if m["role"] == "assistant"
+            for c in m.get("tool_calls", [])
+        ]
+        if done == ["suggest_follow_up"]:
+            seen["tool"] = next(m["content"] for m in messages if m["role"] == "tool")
+            return call("answer", text="That waits on the approval gate.")
+        return call(
+            "suggest_follow_up",
+            title="Po odmowie",
+            input_text="Opublikuj regułę i uruchom emulację.",
+        )
+
+    deps.llm = ScriptedLLM(script)
+    reply, actions = await mainagent.chat(
+        deps, operation, hunt.mission.id, "odmowa, to opublikuj i emuluj", analyst=ANALYST
+    )
+    assert "a mission cannot" in seen["tool"]
+    assert actions == []
+    assert reply.startswith("That waits on the approval gate.")
+
+
 async def test_chat_on_a_running_mission_still_hints_the_planner(
     deps: Deps, operation: Operation
 ) -> None:

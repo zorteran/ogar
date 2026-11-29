@@ -66,7 +66,6 @@ przenosimy do `CHANGELOG.md` i usuwamy stąd.
 - Indeks literałów z paczki Atomic do rozpoznawania śladów emulacji jest wyłączony (szum:
   „System32"); wymaga ostrzejszych kryteriów.
 
-- Czat po odmowie zatwierdzenia proponuje misję, której misja wykonać nie może.
 - Nazwa szybkiej operacji w czasie lokalnym przy UI w UTC; chińskie znaki w hipotezie; testy
   Atomic pobierające skrypt z internetu bez oznaczenia; etykiety dostępności przycisków.
 

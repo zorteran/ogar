@@ -8,6 +8,17 @@ Testy: 277 jednostkowych/kontraktowych/architektury + 22 integracyjne; ruff i my
 Legenda weryfikacji: **LAB** = sprawdzone na labie z prawdziwym modelem i prawdziwymi usługami;
 **TEST** = tylko testy automatyczne (mock LLM / atrapa API).
 
+## Po recenzji platformy: czat nie zleca misji bramki — 2026-11-29
+
+- **Misja uzupełniająca z czatu tylko sprawdza dane.** `suggest_follow_up` odrzuca prośbę,
+  która każe misji opublikować regułę, włączyć detekcję albo uruchomić emulację. To akcje
+  bramki zatwierdzeń. Zdanie, które każe szukać śladu emulacji albo już opublikowanej
+  reguły w logach, zostaje misją.
+
+**TEST:** „Opublikuj regułę i uruchom emulację" nie trafia do akcji; odpowiednik po
+angielsku i „włącz regułę" też; polowanie na ślad emulacji przechodzi. Na labie
+niepowtarzane.
+
 ## Po recenzji platformy: zbiór endpointu nie jest brakującą sondą — 2026-11-29
 
 - **Luka `sensor_visibility` od wołającego nie nazywa zbioru endpointu** (ADR-031). To samo,
