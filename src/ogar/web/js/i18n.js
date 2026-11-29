@@ -115,6 +115,14 @@ export const fmt = {
     const f = fields(d);
     return `${pad(f.h)}:${pad(f.mi)}:${pad(f.s)} ${zoneTag(d)}`;
   },
+  /** YYYYMMDD-HHMM in the display zone. The quick-operation name uses it, so the digits
+   *  match the clock the rest of the UI shows. */
+  stamp(value) {
+    const d = date(value);
+    if (!d) return "";
+    const f = fields(d);
+    return `${f.y}${pad(f.mo)}${pad(f.d)}-${pad(f.h)}${pad(f.mi)}`;
+  },
   /** Short date and minute, for dense tables: 11-26 19:16 UTC. */
   short(value) {
     const d = date(value);

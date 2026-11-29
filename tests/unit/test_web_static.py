@@ -164,6 +164,15 @@ def test_classification_marks_are_decided_in_one_place() -> None:
         assert "ui.classificationMarks()" in code, view
 
 
+def test_quick_operation_name_uses_the_display_zone() -> None:
+    """The name is hunt-YYYYMMDD-HHMM through fmt.stamp, the same zone as every other clock."""
+    wizard = (WEB / "js" / "wizard.js").read_text(encoding="utf-8")
+    assert "fmt.stamp(new Date())" in wizard
+    assert "getHours(" not in wizard and "getFullYear(" not in wizard
+    i18n = (WEB / "js" / "i18n.js").read_text(encoding="utf-8")
+    assert "stamp(value)" in i18n and "fields(d)" in i18n
+
+
 def test_sources_and_wizard_never_hold_a_secret_or_address() -> None:
     """The source form sends the key and never reads one back; nothing lab-specific is baked in."""
     sources = (WEB / "js" / "views" / "sources.js").read_text(encoding="utf-8")

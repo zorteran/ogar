@@ -8,6 +8,15 @@ Testy: 277 jednostkowych/kontraktowych/architektury + 22 integracyjne; ruff i my
 Legenda weryfikacji: **LAB** = sprawdzone na labie z prawdziwym modelem i prawdziwymi usługami;
 **TEST** = tylko testy automatyczne (mock LLM / atrapa API).
 
+## Po recenzji platformy: nazwa szybkiej operacji w strefie UI — 2026-11-29
+
+- **Nazwa `hunt-YYYYMMDD-HHMM` idzie przez `fmt.stamp`.** To ta sama strefa co reszta
+  zegarów: domyślnie UTC, po przełączeniu — czas lokalny przeglądarki. Wcześniej nazwa
+  brała `getHours()`, więc przy UI w UTC była godzinę do przodu.
+
+**TEST:** kreator woła `fmt.stamp`, nie `getHours` / `getFullYear`. Na labie nie tworzono
+operacji.
+
 ## Po recenzji platformy: czat nie zleca misji bramki — 2026-11-29
 
 - **Misja uzupełniająca z czatu tylko sprawdza dane.** `suggest_follow_up` odrzuca prośbę,

@@ -4,13 +4,12 @@
 
 import * as api from "./api.js";
 import { clear, h, icon } from "./dom.js";
-import { t, tk } from "./i18n.js";
+import { fmt, t, tk } from "./i18n.js";
 import * as router from "./router.js";
 import * as ui from "./ui.js";
 import { actionsPicker, dataPicker, diffEmpty, diffNode, scopeDiff, scopeSources, windowPicker, windowText } from "./scope.js";
 
 const STEPS = ["basics", "data", "time", "actions", "summary"];
-const pad = (n) => String(n).padStart(2, "0");
 
 /** The message of an API failure (a readable string even for validation errors). */
 const problem = (error) => ui.errorText(error);
@@ -201,8 +200,7 @@ export function quickOperation(ctx) {
     const sources = {};
     for (const [source, patterns] of results) if (patterns && patterns.length) sources[source.name] = patterns;
     if (!sources[env.primary]) return finish(new Error(t("wiz.quick_no_primary", { source: env.primary })));
-    const now = new Date();
-    const name = `hunt-${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}`;
+    const name = `hunt-${fmt.stamp(new Date())}`;
     const creating = progress(t("wiz.quick_creating", { name }));
     try {
       const op = await api.post("/api/operations", { name, environment: env.name, sources, window: { days: 7 }, allowed_actions: [] });
