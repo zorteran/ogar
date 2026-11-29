@@ -77,6 +77,25 @@ def _type_of(value: Any) -> str:
     return "keyword"
 
 
+def _metadata_fields(tokens: tuple[Token, ...]) -> set[str]:
+    """Names listed after METADATA on the source command, until the list ends."""
+    names: set[str] = set()
+    seen = False
+    for tok in tokens:
+        if tok.kind == "ident" and tok.text.upper() == "METADATA":
+            seen = True
+            continue
+        if not seen:
+            continue
+        if tok.kind == "op" and tok.text == ",":
+            continue
+        if tok.text.startswith("_"):
+            names.add(tok.text)
+            continue
+        break
+    return names
+
+
 def _literal(tok: Token) -> Any:
     if tok.kind == "string":
         return tok.text[1:-1]
@@ -306,19 +325,23 @@ class MemorySiemBackend:
                 f"License mode is [basic]; remote cluster [{blocked[0]}]"
             )
         known = self._known_fields(patterns)
-        # `FROM ... METADATA _index`: the index key a document is stored under (``alias:index``
-        # for a remote cluster, as in Elasticsearch)
-        with_index = any(t.text.upper() == "METADATA" for t in info.commands[0].tokens)
-        if with_index:
-            known["_index"] = FieldInfo(name="_index", types=("keyword",))
-        rows: list[Doc] = (
-            []
-            if dry
-            else [
-                {**doc, "_index": name} if with_index else doc
-                for name, doc in self._docs(patterns, request.time_range)
-            ]
-        )
+        # METADATA fields are not index columns. Elasticsearch accepts _id, _index and _version
+        # on FROM; the memory double has to as well, or a rule that keeps them for alert dedup
+        # dies in the dry-run.
+        requested_meta = _metadata_fields(info.commands[0].tokens)
+        for name in requested_meta & {"_id", "_index", "_version"}:
+            known[name] = FieldInfo(name=name, types=("keyword",))
+        rows: list[Doc] = []
+        if not dry:
+            for i, (name, doc) in enumerate(self._docs(patterns, request.time_range)):
+                extra: dict[str, str] = {}
+                if "_index" in requested_meta:
+                    extra["_index"] = name
+                if "_id" in requested_meta:
+                    extra["_id"] = f"{name}:{i}"
+                if "_version" in requested_meta:
+                    extra["_version"] = "1"
+                rows.append({**doc, **extra} if extra else doc)
         columns: list[str] | None = None
         available = set(known)
 

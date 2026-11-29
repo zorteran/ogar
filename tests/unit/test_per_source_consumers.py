@@ -629,7 +629,8 @@ def test_diff_compares_a_source_with_itself_and_says_what_it_could_not_compare()
 
 GIVE_UP = [LLMResponse(content="giving up")] * 4
 SONDA_QUERY = (
-    f'FROM filebeat-* | WHERE destination.ip == "{C2}" | KEEP @timestamp, source.ip, destination.ip'
+    f'FROM filebeat-* METADATA _id, _index, _version | WHERE destination.ip == "{C2}" '
+    "| KEEP _id, _index, _version, @timestamp, source.ip, destination.ip"
 )
 
 
@@ -643,6 +644,7 @@ def rule(query: str, language: str = "esql", name: str = "Beaconing to the C2") 
         technique_ids=["T1059"],
         false_positives=["updaters"],
         triage_steps=["Check the process", "Check the destination", "Pull the PCAP"],
+        evasion_variants=["a renamed binary"],
     ).model_dump()
 
 
@@ -674,14 +676,14 @@ async def test_engineer_for_a_non_primary_source_asks_only_that_source(
     assert built.backtest.total_hits == 5  # the five flows to the C2 address on sonda
     rows = engineer_rows(await env.ledger())
     assert [r.source for r in rows] == ["sonda", "sonda"]  # the probe and the backtest
-    assert all(r.query_text.startswith("FROM filebeat-* |") for r in rows)
+    assert all(r.query_text.startswith("FROM filebeat-* METADATA _id") for r in rows)
     assert env.central.sent() == (0, 0)  # nothing went to the primary source
     # the rule is written against the source's own patterns and remembers where it belongs
     cand = (await env.deps.hunt.snapshot(mission_id)).of("detection_candidate")[0]
     assert cand.id == node_id and cand.props["source"] == "sonda"
     prompt = env.deps.llm.calls[0][1][1]["content"]  # type: ignore[attr-defined]
     assert "RULE SOURCE: sonda (index patterns: filebeat-*)" in prompt
-    assert "QUERY TEMPLATE: FROM filebeat-* |" in prompt
+    assert "QUERY TEMPLATE: FROM filebeat-* METADATA _id, _index, _version" in prompt
     # the primary-source rule of the same query is rejected by the scope guard on its source
     env.deps.llm = ScriptedLLM([call("propose_elastic_rule", **rule(SONDA_QUERY)), *GIVE_UP])
     with pytest.raises(DetectionError, match="no valid rule"):
@@ -695,7 +697,10 @@ async def test_engineer_default_source_is_the_primary_and_single_source_prompt_i
 ) -> None:
     env = await make_env(second=False, remote=False)
     mission_id, finding = await make_finding(env)
-    good = rule(f'FROM logs-* | WHERE destination.ip == "{C2}" | KEEP @timestamp, destination.ip')
+    good = rule(
+        f'FROM logs-* METADATA _id, _index, _version | WHERE destination.ip == "{C2}" '
+        "| KEEP _id, _index, _version, @timestamp, destination.ip"
+    )
     env.deps.llm = ScriptedLLM([call("propose_elastic_rule", **good)])
     await engineer_detection(env.deps, env.op, mission_id, finding)
     cand = (await env.deps.hunt.snapshot(mission_id)).of("detection_candidate")[0]
@@ -703,7 +708,7 @@ async def test_engineer_default_source_is_the_primary_and_single_source_prompt_i
     assert [r.source for r in engineer_rows(await env.ledger())] == ["central", "central"]
     prompt = env.deps.llm.calls[0][1][1]["content"]  # type: ignore[attr-defined]
     assert "RULE SOURCE" not in prompt and "RULE LANGUAGE" not in prompt
-    assert "QUERY TEMPLATE: FROM logs-* |" in prompt
+    assert "QUERY TEMPLATE: FROM logs-* METADATA _id, _index, _version" in prompt
 
 
 async def test_engineer_refuses_a_source_outside_the_scope_before_anything_happens(
@@ -759,7 +764,9 @@ async def test_esql_rule_is_not_refused_where_esql_works(
     env = await make_env(second=False)  # remote cluster in scope, ES|QL fine there
     mission_id, finding = await make_finding(env)
     good = rule(
-        f'FROM logs-*,sonda01:logs-* | WHERE destination.ip == "{C2}" | KEEP @timestamp, destination.ip'
+        f"FROM logs-*,sonda01:logs-* METADATA _id, _index, _version "
+        f'| WHERE destination.ip == "{C2}" '
+        "| KEEP _id, _index, _version, @timestamp, destination.ip"
     )
     env.deps.llm = ScriptedLLM([call("propose_elastic_rule", **good)])
     _, built = await engineer_detection(env.deps, env.op, mission_id, finding)

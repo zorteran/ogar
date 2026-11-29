@@ -16,7 +16,7 @@ from ogar.analytics.query_builder import BuildError, Filter, render_kql
 from ogar.analytics.render import with_hint
 from ogar.backends.base import QueryLanguage, QueryRequest
 from ogar.db.models import QueryLedgerRow
-from ogar.detection import artifacts, consistency
+from ogar.detection import artifacts, consistency, quality
 from ogar.detection.backtest import ThresholdBacktestError, backtest_query, backtest_threshold
 from ogar.detection.models import (
     Backtest,
@@ -30,7 +30,7 @@ from ogar.detection.suricata import SuricataRunner, SuricataUnavailableError, ma
 from ogar.domain.models import Actor, Operation, QueryContext, TimeRange
 from ogar.evidence import store as evidence
 from ogar.graphs import store
-from ogar.graphs.kinds import GLOBAL_SCOPE, DetectionCandidate, Graph
+from ogar.graphs.kinds import GLOBAL_SCOPE, AlertGroup, DetectionCandidate, ExistingRule, Graph
 from ogar.hunt.service import HuntError, short
 from ogar.services.query import QueryStatus, SourceError
 
@@ -85,6 +85,38 @@ def _evidence_source(rows: Sequence[QueryLedgerRow], in_scope: Sequence[str], pr
     best = max(counts.values())
     tied = sorted(name for name, n in counts.items() if n == best)
     return primary if primary in tied else tied[0]
+
+
+async def _stored_coverage(
+    deps: Deps, operation: Operation
+) -> tuple[list[quality.RuleCover], list[quality.AlertCover]]:
+    """Enabled rules and detection-engine alert groups already stored for the operation."""
+    async with deps.sessions() as session:
+        rules: list[quality.RuleCover] = []
+        for node in await store.nodes(
+            session, graph=Graph.ENV, scope=str(operation.id), kind="existing_rule"
+        ):
+            rule = ExistingRule.model_validate(node.props)
+            if rule.enabled:
+                rules.append(
+                    quality.RuleCover(name=rule.name, technique_ids=tuple(rule.technique_ids))
+                )
+        alerts: list[quality.AlertCover] = []
+        for node in await store.nodes(
+            session, graph=Graph.ENV, scope=str(operation.id), kind="alert_group"
+        ):
+            group = AlertGroup.model_validate(node.props)
+            if group.kind != "detection_engine":
+                continue
+            alerts.append(
+                quality.AlertCover(
+                    signature=group.signature,
+                    entity=group.entity,
+                    technique_ids=tuple(group.technique_ids),
+                    count=group.count,
+                )
+            )
+    return rules, alerts
 
 
 async def engineer_detection(
@@ -166,6 +198,47 @@ async def engineer_detection(
     uid = uuid.uuid4().hex
     sid = cfg.suricata_sid_base + int(uid[:6], 16) % 900_000
     sigma_feedback_given = False  # the model gets ONE retry on an inconsistent Sigma
+    quality_told = False  # and ONE retry when a quality gate can still be fixed
+    rule_covers, alert_covers = await _stored_coverage(deps, operation)
+
+    def _apply_quality(
+        validation: Validation,
+        *,
+        description: str,
+        query: str,
+        language: str,
+        techniques: list[str],
+        entities: list[str],
+        variants: list[str],
+        extra_fields: list[str] | None = None,
+    ) -> None:
+        nonlocal quality_told
+        problems: list[str] = []
+        if language == "esql":
+            problems.extend(quality.dedup_problems(query))
+            note = quality.dedup_note(query)
+            if note is not None:
+                validation.notes.append(note)
+        problems.extend(
+            quality.description_problems(description, query, language, extra_fields or ())
+        )
+        if problems and not quality_told:
+            quality_told = True
+            raise ToolError(
+                "quality gates failed: "
+                + "; ".join(problems)
+                + ". Make the description and the query agree. A non-aggregating ES|QL rule "
+                "needs FROM <index> METADATA _id, _index, _version and those fields kept. "
+                "Then call the tool again."
+            )
+        if problems:
+            validation.errors.extend(problems)
+            validation.ok = False
+        checks, notes = quality.overlap(techniques, entities, rule_covers, alert_covers)
+        validation.checks.extend(checks)
+        validation.notes.extend(notes)
+        validation.checks.append(f"evasion variants listed: {len(variants)}")
+
     built: list[Built] = []
     specs: list[ElasticRuleSpec | SuricataRuleSpec | ThresholdRuleSpec] = []
 
@@ -255,11 +328,16 @@ async def engineer_detection(
                 f"involves the finding's entities ({', '.join(fp['entities'])}). It does not "
                 "detect the activity found. Adjust the conditions and call again."
             )
+        _apply_quality(
+            validation, description=args.description, query=args.query, language=args.language,
+            techniques=techniques, entities=fp["entities"], variants=args.evasion_variants,
+        )  # fmt: skip
         slug = artifacts.slugify(args.name)
         pivots = await _pivots(deps, operation, args.query, language, source_name, targets)
         guide = artifacts.triage_guide(
             title=args.name, description=args.description, technique_ids=techniques,
-            triage_steps=args.triage_steps, false_positives=args.false_positives, pivots=pivots,
+            triage_steps=args.triage_steps, false_positives=args.false_positives,
+            evasion_variants=args.evasion_variants, pivots=pivots,
             evidence=_evidence_lines(observations, ledger), language=deps.settings.language,
         )  # fmt: skip
         rule = artifacts.kibana_rule(
@@ -327,11 +405,17 @@ async def engineer_detection(
                 f"{args.window_minutes} minutes: a group that reaches the threshold only across "
                 "a whole day will not fire"
             )
+        _apply_quality(
+            validation, description=args.description, query=kql, language="kql",
+            techniques=techniques, entities=fp["entities"], variants=args.evasion_variants,
+            extra_fields=[item.field for item in args.filters],
+        )  # fmt: skip
         slug = artifacts.slugify(args.name)
         pivots = await _pivots(deps, operation, kql, QueryLanguage.DSL, source_name, targets)
         guide = artifacts.triage_guide(
             title=args.name, description=args.description, technique_ids=techniques,
-            triage_steps=args.triage_steps, false_positives=args.false_positives, pivots=pivots,
+            triage_steps=args.triage_steps, false_positives=args.false_positives,
+            evasion_variants=args.evasion_variants, pivots=pivots,
             evidence=_evidence_lines(observations, ledger), language=deps.settings.language,
         )  # fmt: skip
         rule = artifacts.kibana_threshold_rule(
@@ -413,10 +497,15 @@ async def engineer_detection(
                     validation.skipped.append("no baseline PCAP configured")
             except SuricataUnavailableError as exc:
                 validation.skipped.append(f"suricata not available: {exc}")
+        _apply_quality(
+            validation, description=args.description, query=rule, language="suricata",
+            techniques=techniques, entities=fp["entities"], variants=args.evasion_variants,
+        )  # fmt: skip
         slug = artifacts.slugify(args.name)
         guide = artifacts.triage_guide(
             title=args.name, description=description, technique_ids=techniques,
             triage_steps=args.triage_steps, false_positives=args.false_positives,
+            evasion_variants=args.evasion_variants,
             pivots=[("Arkime", f"tags == ogar-mission-{mission_id.hex[:8]} / sid {sid}")],
             evidence=_evidence_lines(observations, ledger), language=deps.settings.language,
         )  # fmt: skip
@@ -432,8 +521,9 @@ async def engineer_detection(
         return "accepted"
 
     template = (
-        f'FROM {", ".join(targets)} | WHERE event.dataset == "<dataset>" AND <conditions>'
-        " | KEEP @timestamp, host.name, <fields>"
+        f"FROM {', '.join(targets)} METADATA _id, _index, _version"
+        ' | WHERE event.dataset == "<dataset>" AND <conditions>'
+        " | KEEP _id, _index, _version, @timestamp, host.name, <fields>"
     )
     source_lines: list[str] = []
     if len(in_scope) > 1:  # single-source prompts stay as they were

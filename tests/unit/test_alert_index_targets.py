@@ -234,7 +234,7 @@ async def test_generated_rule_lists_event_patterns_only(adeps: Deps, aop: Operat
     _, built = await engineer_detection(adeps, aop, mission.id, short(finding.id))
     # the engineer is told, and writes the rule against, the event patterns only
     prompt = adeps.llm.calls[0][1][1]["content"]  # type: ignore[attr-defined]
-    assert "QUERY TEMPLATE: FROM logs-* |" in prompt
+    assert "QUERY TEMPLATE: FROM logs-* METADATA _id, _index, _version" in prompt
     assert ALERTS not in prompt and ALERTS not in json.dumps(built.files)
     assert built.kibana_rule is not None and ALERTS not in json.dumps(built.kibana_rule)
     # an EQL / threshold rule carries its ``index`` list: the same targets feed it

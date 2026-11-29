@@ -23,8 +23,8 @@ przenosimy do `CHANGELOG.md` i usuwamy stąd.
 
 **Następny kwartał**
 
-8. Bramki jakości detekcji: nakładanie z włączonymi regułami i alertami, zgodność opisu
-   z zapytaniem, lista wariantów omijania, deduplikacja alertów. (M)
+8. Bramki jakości detekcji są w kodzie (ADR-028). Zostało: policzyć je na prawdziwym
+   kandydacie, gdy model znowu składa regułę. Kandydat `ef51b89e` powstał przed bramkami.
 9. Powtórzyć pomiar powtarzalności zestawu `hard` × 5, gdy endpoint modelu znowu przyjmuje
    połączenia. Kod i ekran są (ADR-027); próba 2026-11-29 dostała odmowę połączenia, 20/20
    przebiegów bez werdyktu. Operacja `eval-2026-11-29` została pod tę próbę.

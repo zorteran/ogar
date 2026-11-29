@@ -41,6 +41,7 @@ def _threshold(**over: Any) -> dict[str, Any]:
         "technique_ids": ["T1059"],
         "false_positives": ["vulnerability scanners"],
         "triage_steps": ["Check the source", "Check the targets", "Pull the PCAP"],
+        "evasion_variants": ["a renamed binary"],
     }
     return base | over
 

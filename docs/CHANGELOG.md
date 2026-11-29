@@ -8,6 +8,31 @@ Testy: 277 jednostkowych/kontraktowych/architektury + 22 integracyjne; ruff i my
 Legenda weryfikacji: **LAB** = sprawdzone na labie z prawdziwym modelem i prawdziwymi usługami;
 **TEST** = tylko testy automatyczne (mock LLM / atrapa API).
 
+## Po recenzji platformy, pkt 8: bramki jakości detekcji — 2026-11-29
+
+Decyzja: [ADR-028](adr/ADR-028-bramki-jakosci-detekcji.md).
+
+- **Cztery sprawdzenia w kodzie**, zapisane na walidacji kandydata. Prompt inżyniera detekcji
+  bez zmian. Przykład zapytania budowany przez kod ma `METADATA _id, _index, _version`, bo
+  bramka wymaga tego kształtu.
+- **Nakładanie** czyta włączone reguły i grupy alertów silnika detekcji już zapisane w grafie
+  operacji. Wspólna technika (także nadrzędna) i ten sam host trafiają do notatki. Brak
+  zaimportowanych reguł jest sprawdzeniem „nie ma z czego liczyć".
+- **Opis wobec zapytania:** plik, rozszerzenie, `dll,#liczba` i wartość w cudzysłowie nazwane
+  w opisie muszą być w zapytaniu. Opis, który spójnikiem łączy dwie rodziny sygnału, wymaga
+  warunku na każdą. Po jednej poprawce kandydat zostaje szkicem z błędem, nie znika.
+- **Warianty obejścia** są wymaganym polem schematu (jedno do ośmiu) i sekcją przewodnika
+  triage.
+- **ES|QL bez agregacji** musi oddać `_id`, `_index` i `_version` (Elastic 9.3; na 9.4 silnik
+  dopisuje `_id`, ale `KEEP` albo `DROP`, które je gubi, nadal otwiera duplikat). `STATS`
+  dostaje notatkę, że deduplikacja po dokumencie go nie dotyczy. Atrapa SIEM w testach zna te
+  trzy pola metadanych, gdy zapytanie o nie prosi.
+
+**TEST:** bramki deduplikacji, literałów i rodzin sygnału, nakładania techniki nadrzędnej,
+wymaganego pola obejścia, jednej poprawki i szkicu przy drugim tym samym błędzie. Na labie
+kandydat `ef51b89e` nie był liczony ponownie: bramki działają przy tworzeniu kandydata, a
+nowego kandydata nie składa się bez modelu.
+
 ## Po recenzji platformy, pkt 9: pomiar powtarzalności — 2026-11-29
 
 Decyzja: [ADR-027](adr/ADR-027-pomiar-powtarzalnosci.md).

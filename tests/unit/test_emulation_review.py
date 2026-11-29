@@ -28,10 +28,14 @@ RULE = {
     "name": "Connection to known C2 address",
     "description": "d",
     "language": "esql",
-    "query": f'FROM logs-zeek* | WHERE destination.ip == "{C2}" | KEEP @timestamp, source.ip, destination.ip',
+    "query": (
+        f'FROM logs-zeek* METADATA _id, _index, _version | WHERE destination.ip == "{C2}" '
+        "| KEEP _id, _index, _version, @timestamp, source.ip, destination.ip"
+    ),
     "severity": "high",
     "technique_ids": ["T1059"],
     "triage_steps": ["a", "b", "c"],
+    "evasion_variants": ["a renamed binary"],
 }
 
 

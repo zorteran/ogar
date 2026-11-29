@@ -10,6 +10,15 @@ Severity = Literal["low", "medium", "high", "critical"]
 RISK = {"low": 21, "medium": 47, "high": 73, "critical": 99}
 
 
+def clean_evasion_variants(values: list[str]) -> list[str]:
+    """Drop blanks. The schema already requires one entry; a whitespace-only entry is not one."""
+    cleaned = [" ".join(value.split()) for value in values]
+    cleaned = [value for value in cleaned if value]
+    if not cleaned:
+        raise ValueError("evasion_variants needs at least one concrete bypass")
+    return cleaned
+
+
 class SigmaSpec(BaseModel):
     """Portable form of the rule. Field names are Sigma taxonomy (Image, CommandLine, ...)."""
 
@@ -30,7 +39,17 @@ class ElasticRuleSpec(BaseModel):
     technique_ids: list[str] = Field(default_factory=list)
     false_positives: list[str] = Field(default_factory=list, description="Known benign causes.")
     triage_steps: list[str] = Field(description="3-6 concrete steps for the analyst.")
+    evasion_variants: list[str] = Field(
+        min_length=1,
+        max_length=8,
+        description="At least one concrete way the same behaviour avoids this exact rule.",
+    )
     sigma: SigmaSpec | None = Field(default=None, description="Portable Sigma form, if natural.")
+
+    @field_validator("evasion_variants")
+    @classmethod
+    def _evasion(cls, values: list[str]) -> list[str]:
+        return clean_evasion_variants(values)
 
 
 THRESHOLD_OPS = ("eq", "ne", "gt", "gte", "lt", "lte", "exists", "missing")
@@ -89,6 +108,16 @@ class ThresholdRuleSpec(BaseModel):
     technique_ids: list[str] = Field(default_factory=list)
     false_positives: list[str] = Field(default_factory=list, description="Known benign causes.")
     triage_steps: list[str] = Field(description="3-6 concrete steps for the analyst.")
+    evasion_variants: list[str] = Field(
+        min_length=1,
+        max_length=8,
+        description="At least one concrete way the same behaviour avoids this exact rule.",
+    )
+
+    @field_validator("evasion_variants")
+    @classmethod
+    def _evasion(cls, values: list[str]) -> list[str]:
+        return clean_evasion_variants(values)
 
     @model_validator(mode="after")
     def _distinct_pair(self) -> ThresholdRuleSpec:
@@ -119,6 +148,16 @@ class SuricataRuleSpec(BaseModel):
     technique_ids: list[str] = Field(default_factory=list)
     false_positives: list[str] = Field(default_factory=list)
     triage_steps: list[str] = Field(description="3-6 concrete steps for the analyst.")
+    evasion_variants: list[str] = Field(
+        min_length=1,
+        max_length=8,
+        description="At least one concrete way the same behaviour avoids this exact rule.",
+    )
+
+    @field_validator("evasion_variants")
+    @classmethod
+    def _evasion(cls, values: list[str]) -> list[str]:
+        return clean_evasion_variants(values)
 
 
 class Backtest(BaseModel):

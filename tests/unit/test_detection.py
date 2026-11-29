@@ -49,7 +49,8 @@ TECH = [
 ]
 TACTICS = {"execution": {"id": "TA0002", "name": "Execution"}}
 GOOD_QUERY = (
-    f'FROM logs-zeek* | WHERE destination.ip == "{C2}" | KEEP @timestamp, source.ip, destination.ip'
+    f'FROM logs-zeek* METADATA _id, _index, _version | WHERE destination.ip == "{C2}" '
+    "| KEEP _id, _index, _version, @timestamp, source.ip, destination.ip"
 )
 
 
@@ -63,6 +64,7 @@ def _spec(**over: Any) -> ElasticRuleSpec:
         "technique_ids": ["T1059"],
         "false_positives": ["software updaters"],
         "triage_steps": ["Check the process", "Check the destination", "Pull the PCAP"],
+        "evasion_variants": ["a renamed binary"],
     }
     return ElasticRuleSpec(**(base | over))
 
@@ -117,7 +119,8 @@ def test_sigma_is_built_and_validated_by_pysigma() -> None:
 
 def test_suricata_rule_is_normalised_to_house_rules() -> None:
     spec = SuricataRuleSpec(
-        name="n", description="d", severity="medium", triage_steps=["a"], scope="behaviour",
+        name="n", description="d", severity="medium", triage_steps=["a"],
+        evasion_variants=["a renamed binary"], scope="behaviour",
         rule='alert http any any -> any any (msg:"OGAR beacon"; http.uri; content:"/api/v1/checkin"; sid:1; rev:7;)',
     )  # fmt: skip
     rule, problems = artifacts.normalise_suricata(spec, 9100042)
@@ -231,6 +234,7 @@ async def test_engineer_validates_suricata_signatures_with_the_engine(
         "description": "d",
         "severity": "medium",
         "triage_steps": ["a", "b", "c"],
+        "evasion_variants": ["a renamed binary"],
         "scope": "behaviour",
     }
     deps.llm = ScriptedLLM(
@@ -758,7 +762,7 @@ async def test_engineer_rejects_scope_mismatch_and_records_low_recall(
 ) -> None:
     mission_id, finding = await _finding(deps, operation)
     base = {"name": "Beacon", "description": "Beacon on any host", "severity": "medium",
-            "triage_steps": ["a", "b", "c"]}  # fmt: skip
+            "triage_steps": ["a", "b", "c"], "evasion_variants": ["a renamed binary"]}  # fmt: skip
     pinned = 'alert tcp $HOME_NET any -> 203.0.113.7 80 (msg:"x"; content:"/checkin"; sid:1;)'
     deps.llm = ScriptedLLM(
         [

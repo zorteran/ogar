@@ -265,21 +265,23 @@ def triage_guide(
     technique_ids: list[str],
     triage_steps: list[str],
     false_positives: list[str],
+    evasion_variants: list[str],
     pivots: list[tuple[str, str]],
     evidence: list[str],
     language: str,
 ) -> str:
     t = {
         "pl": ("Przewodnik obsługi alertu", "Co wykrywa", "Kroki triage", "Gotowe pivoty",
-               "Znane fałszywe alarmy", "Dowody z huntu", "brak"),
+               "Znane fałszywe alarmy", "Sposoby obejścia", "Dowody z huntu", "brak"),
         "en": ("Triage guide", "What it detects", "Triage steps", "Ready-made pivots",
-               "Known false positives", "Evidence from the hunt", "none"),
+               "Known false positives", "Bypass variants", "Evidence from the hunt", "none"),
     }[language]  # fmt: skip
     lines = [f"# {t[0]}: {title}", "", f"## {t[1]}", "", description, ""]
     if technique_ids:
         lines += ["ATT&CK: " + ", ".join(technique_ids), ""]
     lines += [f"## {t[2]}", ""] + [f"{i}. {step}" for i, step in enumerate(triage_steps, 1)] + [""]
     lines += [f"## {t[3]}", ""] + [f"- {label}: {target}" for label, target in pivots] + [""]
-    lines += [f"## {t[4]}", ""] + ([f"- {fp}" for fp in false_positives] or [f"- {t[6]}"]) + [""]
-    lines += [f"## {t[5]}", ""] + [f"- {item}" for item in evidence] + [""]
+    lines += [f"## {t[4]}", ""] + ([f"- {fp}" for fp in false_positives] or [f"- {t[7]}"]) + [""]
+    lines += [f"## {t[5]}", ""] + [f"- {item}" for item in evasion_variants] + [""]
+    lines += [f"## {t[6]}", ""] + [f"- {item}" for item in evidence] + [""]
     return "\n".join(lines)
