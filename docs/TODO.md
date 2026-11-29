@@ -25,8 +25,9 @@ przenosimy do `CHANGELOG.md` i usuwamy stąd.
 
 8. Bramki jakości detekcji: nakładanie z włączonymi regułami i alertami, zgodność opisu
    z zapytaniem, lista wariantów omijania, deduplikacja alertów. (M)
-9. Pomiar powtarzalności: każdy hunt wzorcowy 5 razy, raport rozrzutu werdyktów; zestaw wzorcowy
-   spoza GOAD i techniki bez playbooka. (M)
+9. Powtórzyć pomiar powtarzalności zestawu `hard` × 5, gdy endpoint modelu znowu przyjmuje
+   połączenia. Kod i ekran są (ADR-027); próba 2026-11-29 dostała odmowę połączenia, 20/20
+   przebiegów bez werdyktu. Operacja `eval-2026-11-29` została pod tę próbę.
 10. Test skali na odtworzonych danych kilkuset hostów: co gubią streszczenia top-N i limit
     1000 wierszy. (L)
 

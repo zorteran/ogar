@@ -149,7 +149,11 @@ def test_list_shows_api_tokens_apart_from_accounts(cfg: list[str]) -> None:
 
 def test_help_texts_distinguish_token_from_account() -> None:
     wide = {"COLUMNS": "200"}
-    add = CliRunner().invoke(app, ["user", "add", "--help"], env=wide).output
-    create = CliRunner().invoke(app, ["user", "create", "--help"], env=wide).output
+    # Rich wraps on an 80-column terminal even when COLUMNS is set, so match the words
+    # after collapsing whitespace.
+    add = " ".join(CliRunner().invoke(app, ["user", "add", "--help"], env=wide).output.split())
+    create = " ".join(
+        CliRunner().invoke(app, ["user", "create", "--help"], env=wide).output.split()
+    )
     assert "API TOKEN" in add and "user create" in add
     assert "ACCOUNT" in create and "UI" in create

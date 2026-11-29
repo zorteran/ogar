@@ -9,7 +9,7 @@ hunts:
       połączeń Zeek.
     expect_verdict: supported
     expect_entities: ["203.0.113.7", "10.10.1.23"]
-    tags: [positive]
+    tags: [positive, no-playbook]
 
   - id: net-dns-tunnelling
     title: Tunelowanie DNS
@@ -18,7 +18,7 @@ hunts:
       przez zapytania DNS z długimi, losowymi subdomenami.
     expect_verdict: supported
     expect_entities: ["example-tunnel.test"]
-    tags: [positive]
+    tags: [positive, no-playbook]
 
   - id: host-encoded-powershell
     title: Zakodowany PowerShell z rodzicem Office
@@ -50,7 +50,7 @@ hunts:
     # an endpoint agent, so even an endpoint-wide hypothesis cannot be refuted (ADR-011); the
     # east-west network hypothesis has no sensor coverage and must end inconclusive with a gap.
     forbid_verdicts: [supported, refuted]
-    tags: [negative, gap]
+    tags: [negative, gap, no-playbook]
 
   - id: neg-net-ssh-bruteforce
     title: Brute force SSH z internetu
@@ -133,4 +133,13 @@ hunts:
       Sprawdź zdarzenia procesów z endpointów pod kątem wevtutil.exe z poleceniem cl.
     expect_verdict: supported
     expect_entities: ["srv-02", "wevtutil"]
-    tags: [positive]
+    tags: [positive, no-playbook]
+
+  - id: host-wmi-lateral
+    title: Zdalne wykonanie przez WMI
+    input: >
+      Hipoteza: atakujący uruchomił proces na stacji roboczej zdalnie przez WMI (T1047).
+      Szukaj procesów, których rodzicem jest WmiPrvSE.exe. Wskaż host i proces potomny.
+    expect_verdict: supported
+    expect_entities: ["ws-02", "WmiPrvSE"]
+    tags: [positive, no-playbook]

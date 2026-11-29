@@ -14,6 +14,7 @@ from ogar.evals.golden import (
     HuntScore,
     aggregate,
     compare,
+    finding_techniques,
     judge,
     load_baseline,
     load_golden,
@@ -22,6 +23,7 @@ from ogar.evals.golden import (
     render_aggregate,
     render_comparison,
     render_failures,
+    render_spread,
     save_baseline,
     select_hunts,
     write_results,
@@ -79,7 +81,61 @@ def test_aggregate_statistics() -> None:
     assert (a.mean_queries, a.mean_rejected_ratio, a.mean_seconds) == (4.0, 0.25, 10.0)
     assert (a.forced_close, a.errors) == (1, 1)
     assert b.runs == 1 and b.pass_rate == 1.0
+    assert a.verdict_spread == {"supported": 2}
+    assert a.technique_spread == {}
+    assert (a.findings_min, a.findings_max) == (1, 1)
     assert "a" in render_aggregate([a, b])
+
+
+def test_spread_keeps_duplicate_verdicts_and_counts_a_technique_once_per_run() -> None:
+    scores = [
+        score("wmi").model_copy(
+            update={"techniques": ["T1047"], "findings": 1, "verdicts": ["supported"]}
+        ),
+        score("wmi", passed=False).model_copy(
+            update={
+                "techniques": ["T1047", "T1021.002"],
+                "findings": 3,
+                "verdicts": ["supported", "inconclusive"],
+            }
+        ),
+        score("wmi").model_copy(
+            update={
+                "techniques": ["T1047", "T1047"],
+                "findings": 2,
+                "verdicts": ["supported", "supported"],
+            }
+        ),
+        score("wmi", passed=False).model_copy(
+            update={"techniques": [], "findings": 0, "verdicts": []}
+        ),
+    ]
+    (got,) = aggregate(scores)
+    assert got.verdict_spread == {
+        "supported": 1,
+        "inconclusive+supported": 1,
+        "supported+supported": 1,
+        "none": 1,
+    }
+    assert got.technique_spread == {"T1021.002": 1, "T1047": 3}
+    assert (got.findings_min, got.findings_max) == (0, 3)
+    text = render_spread([got])
+    assert "supported 1/4" in text
+    assert "T1047 3/4" in text
+    assert "T1021.002 1/4" in text
+    assert "0-3" in text
+    assert f"{got.min_tokens}-{got.max_tokens}" in text
+
+
+def test_finding_techniques_reads_only_labelled_strings() -> None:
+    assert finding_techniques(
+        [
+            {"technique_ids": ["t1047", " T1047 ", "T1021.002"]},
+            {"technique_ids": "T1047"},
+            {},
+            {"technique_ids": [None, "", "t1003.001"]},
+        ]
+    ) == ["T1003.001", "T1021.002", "T1047"]
 
 
 def test_compare_pass_rate_regression() -> None:
@@ -181,7 +237,7 @@ def test_render_failures_lists_reasons() -> None:
 
 def test_golden_yaml_loads() -> None:
     hunts = load_golden(ROOT / "evals" / "golden_hunts.yaml")
-    assert len(hunts) == 12
+    assert len(hunts) == 13
     ids = [h.id for h in hunts]
     assert len(set(ids)) == len(ids)
     assert all(h.tags for h in hunts)
@@ -218,6 +274,22 @@ def test_golden_yaml_loads() -> None:
     assert [h.id for h in select_hunts(hunts, only=["gap-kerberoasting"], tags=["gap"])] == [
         "gap-kerberoasting"
     ]
+    # techniques the playbook library does not cover; a playbook technique must not carry the tag
+    assert {h.id for h in hunts if "no-playbook" in h.tags} == {
+        "net-c2-beaconing",
+        "net-dns-tunnelling",
+        "no-visibility-smb-lateral",
+        "host-clear-eventlogs",
+        "host-wmi-lateral",
+    }
+    wmi = by_id["host-wmi-lateral"]
+    assert wmi.expect_verdict == "supported"
+    assert wmi.expect_entities == ["ws-02", "WmiPrvSE"]
+    goad = {h.id: h for h in load_golden(ROOT / "evals" / "golden_goad.yaml")}
+    assert "no-playbook" in goad["goad-lateral-wmi"].tags
+    assert "hard" in goad["goad-lateral-wmi"].tags
+    assert "no-playbook" not in goad["goad-password-spray"].tags
+    assert "no-playbook" not in goad["goad-chain-lateral-kerberoast"].tags
 
 
 def test_eval_cli_options() -> None:
@@ -227,6 +299,7 @@ def test_eval_cli_options() -> None:
     assert result.exit_code == 0
     for opt in ("--repeat", "--tag", "--baseline", "--save-baseline", "--no-compare"):
         assert opt in result.output
+    assert "spread" in result.output
 
 
 def _load_lab_module() -> ModuleType:
@@ -255,6 +328,9 @@ def test_seed_plants_new_events_and_no_schtasks(seed: int) -> None:
         "wevtutil cl System",
     ]
     assert {d["host"]["name"] for d in wev} == {"srv-02"}
+    wmi = [d for d in procs if d["process"]["parent"]["name"] == "WmiPrvSE.exe"]
+    assert len(wmi) == 1 and wmi[0]["host"]["name"] == "ws-02"
+    assert wmi[0]["process"]["name"] == "whoami.exe"
     blob = " ".join(
         f"{d['process']['name']} {d['process'].get('command_line', '')}".lower() for d in procs
     )
@@ -273,5 +349,15 @@ def test_new_tokens_is_derived_and_baseline_meaning_unchanged() -> None:
     assert s.new_tokens == 1000 - 600
     (agg,) = aggregate([s])
     assert agg.mean_tokens == 1000 and agg.mean_new_tokens == 400
-    old = {k: v for k, v in agg.model_dump().items() if k != "mean_new_tokens"}
-    assert HuntAggregate.model_validate(old).mean_new_tokens == 0.0
+    dropped = {
+        "mean_new_tokens",
+        "verdict_spread",
+        "technique_spread",
+        "findings_min",
+        "findings_max",
+    }
+    old = {k: v for k, v in agg.model_dump().items() if k not in dropped}
+    loaded = HuntAggregate.model_validate(old)
+    assert loaded.mean_new_tokens == 0.0
+    assert loaded.verdict_spread == {} and loaded.technique_spread == {}
+    assert (loaded.findings_min, loaded.findings_max) == (0, 0)

@@ -14,6 +14,53 @@ const sum = (list) => list.reduce((a, b) => a + b, 0);
 const signed = (ratio) => `${ratio > 0 ? "+" : ratio < 0 ? "−" : ""}${fmt.pct(Math.abs(ratio))}`;
 const passTone = (rate) => (rate >= 1 ? "green" : rate >= 0.5 ? "amber" : "red");
 
+/** Same signature as the harness: sorted statuses joined, duplicates kept, empty is "none". */
+function verdictSignature(verdicts) {
+  if (!verdicts || !verdicts.length) return "none";
+  return [...verdicts].sort().join("+");
+}
+
+function tally(keys) {
+  const out = {};
+  for (const key of keys) out[key] = (out[key] || 0) + 1;
+  return Object.fromEntries(Object.entries(out).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])));
+}
+
+function techniqueCounts(list) {
+  const out = {};
+  for (const score of list) for (const id of new Set(score.techniques || [])) out[id] = (out[id] || 0) + 1;
+  return Object.fromEntries(Object.entries(out).sort((a, b) => a[0].localeCompare(b[0])));
+}
+
+/** Old result files predate the spread fields; derive them from the per-run scores. */
+function ensureSpread(agg, scores) {
+  const list = scores.filter((s) => s.id === agg.id);
+  const findings = list.map((s) => Number(s.findings) || 0);
+  return {
+    ...agg,
+    verdict_spread: agg.verdict_spread ?? tally(list.map((s) => verdictSignature(s.verdicts))),
+    technique_spread: agg.technique_spread ?? techniqueCounts(list),
+    findings_min: agg.findings_min ?? (findings.length ? Math.min(...findings) : 0),
+    findings_max: agg.findings_max ?? (findings.length ? Math.max(...findings) : 0),
+  };
+}
+
+function spreadCell(counts, runs) {
+  const entries = Object.entries(counts || {});
+  if (!entries.length || !runs) return h("span", { class: "faint" }, t("quality.spread.none"));
+  const parts = [];
+  entries.forEach(([key, n], i) => {
+    if (i) parts.push(", ");
+    parts.push(`${key === "none" ? t("quality.spread.none") : key} ${fmt.num(n)}/${fmt.num(runs)}`);
+  });
+  return h("span", { class: "mono wrap" }, parts);
+}
+
+function rangeCell(min, max) {
+  if (min === null || min === undefined || max === null || max === undefined) return h("span", { class: "faint" }, "–");
+  return h("span", { class: "mono" }, min === max ? fmt.num(min) : `${fmt.num(min)}–${fmt.num(max)}`);
+}
+
 /** Older runs may carry scores without aggregates: derive the same numbers from the scores. */
 function aggregatesOf(run) {
   if (run.aggregates.length || !run.scores.length) return run.aggregates;
@@ -61,6 +108,9 @@ function scoreCard(ctx, score, titles) {
       [t("quality.recall"), fmt.pct(score.recall)],
       [t("quality.gap_ok"), ui.badge("bool", String(score.gap_ok))],
       [t("quality.findings"), fmt.num(score.findings)],
+      [t("quality.techniques"), score.techniques && score.techniques.length
+        ? h("span", { class: "mono wrap" }, score.techniques.join(", "))
+        : h("span", { class: "faint" }, t("quality.spread.none"))],
       [t("quality.queries"), `${fmt.num(score.queries)} / ${t("quality.rejected_n", { n: fmt.num(score.queries_rejected), pct: fmt.pct(score.rejected_ratio) })}`],
       [t("quality.tokens"), h("span", { class: "mono" }, `${fmt.num(score.prompt_tokens)} + ${fmt.num(score.completion_tokens)} (${t("trace.cached", { n: fmt.num(score.cached_tokens || 0) })})`)],
       [t("quality.invalid_calls"), fmt.num(score.invalid_tool_calls)],
@@ -88,7 +138,7 @@ function evalsTab(ctx, data, titles) {
     return ui.empty(t("quality.evals_empty"), t("quality.evals_empty_detail"), { icon: "quality", command: `ogar eval -o ${ctx.op.name}` });
   }
   const run = runs.find((r) => r.name === q.run) || runs[0];
-  const aggs = aggregatesOf(run);
+  const aggs = aggregatesOf(run).map((a) => ensureSpread(a, run.scores));
   const baseline = data.baseline;
   const baseHunts = baseline ? baseline.hunts : {};
   const total = sum(aggs.map((a) => a.runs));
@@ -107,12 +157,17 @@ function evalsTab(ctx, data, titles) {
       ? h("span", { class: "row" }, ui.meter(r.agg.pass_rate, passTone(r.agg.pass_rate)), h("span", { class: "mono" }, fmt.pct(r.agg.pass_rate)), r.base && r.agg.pass_rate < r.base.pass_rate ? h("span", { class: "faint mono", title: t("quality.baseline") }, `(${fmt.pct(r.base.pass_rate)})`) : null)
       : h("span", { class: "faint" }, "–")) },
     { label: t("quality.col.verdict_ok"), cls: "fit num", sort: (r) => (r.agg ? r.agg.verdict_ok_rate : null), render: (r) => (r.agg ? fmt.pct(r.agg.verdict_ok_rate) : "–") },
+    { label: t("quality.col.verdicts"), sort: (r) => (r.agg ? Object.keys(r.agg.verdict_spread || {}).length : null), render: (r) => (r.agg ? spreadCell(r.agg.verdict_spread, r.agg.runs) : "–") },
+    { label: t("quality.col.techniques"), sort: (r) => (r.agg ? Object.keys(r.agg.technique_spread || {}).length : null), render: (r) => (r.agg ? spreadCell(r.agg.technique_spread, r.agg.runs) : "–") },
+    { label: t("quality.col.findings"), cls: "fit num", sort: (r) => (r.agg ? r.agg.findings_max : null), render: (r) => (r.agg ? rangeCell(r.agg.findings_min, r.agg.findings_max) : "–") },
     { label: t("quality.col.recall"), cls: "fit num", sort: (r) => (r.agg ? r.agg.mean_recall : null), render: (r) => (r.agg ? fmt.pct(r.agg.mean_recall) : "–") },
     { label: t("quality.col.tokens"), cls: "fit num", sort: (r) => (r.agg ? r.agg.mean_tokens : null), render: (r) => {
       if (!r.agg) return h("span", { class: "faint" }, "–");
       const { delta } = compare(r.agg, r.base, Boolean(baseline));
-      return h("span", { class: "row", style: { "justify-content": "flex-end" } }, fmt.compact(r.agg.mean_tokens),
-        delta === null ? null : h("span", { class: delta > TOKEN_REGRESSION ? "fg-amber" : "faint", title: t("quality.vs_baseline", { value: fmt.compact(r.base.mean_tokens) }) }, signed(delta)));
+      return h("span", { class: "col", style: { "align-items": "flex-end" } },
+        h("span", { class: "row", style: { "justify-content": "flex-end" } }, fmt.compact(r.agg.mean_tokens),
+          delta === null ? null : h("span", { class: delta > TOKEN_REGRESSION ? "fg-amber" : "faint", title: t("quality.vs_baseline", { value: fmt.compact(r.base.mean_tokens) }) }, signed(delta))),
+        h("span", { class: "faint mono", title: t("quality.spread.tokens") }, `${fmt.compact(r.agg.min_tokens)}–${fmt.compact(r.agg.max_tokens)}`));
     } },
     { label: t("quality.col.queries"), cls: "fit num", sort: (r) => (r.agg ? r.agg.mean_queries : null), render: (r) => (r.agg ? fmt.num(Math.round(r.agg.mean_queries * 10) / 10) : "–") },
     { label: t("quality.col.rejected"), cls: "fit num", sort: (r) => (r.agg ? r.agg.mean_rejected_ratio : null), render: (r) => (r.agg ? fmt.pct(r.agg.mean_rejected_ratio) : "–") },

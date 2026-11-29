@@ -7,6 +7,7 @@ Baseline process activity on a handful of hosts plus two planted behaviours:
     benign, low-privilege LSASS access every Windows box shows
   * T1547.001 - reg.exe adding a Run key (host ws-11)
   * T1070.001 - wevtutil.exe clearing the Security and System logs (host srv-02)
+  * T1047 - whoami.exe whose parent is WmiPrvSE.exe (host ws-02); no hunt playbook covers it
 The benign noise contains no scheduled-task activity (schtasks.exe); golden hunts rely on that.
 
 On top of the process noise the hosts also emit ordinary Sysmon 3 (network connection), 11 (file
@@ -584,6 +585,14 @@ def build(seed: int, span_hours: float = 2.0) -> list[tuple[str, dict]]:
                 ),
             )
         )
+    # planted: remote execution via WMI (T1047). After the events above so their RNG draws stay.
+    t5 = start + dt.timedelta(minutes=104)
+    docs.append(
+        (
+            PROCESS_INDEX,
+            process_event(t5, "ws-02", "WmiPrvSE.exe", "whoami.exe", "whoami.exe", rng),
+        )
+    )
     docs.extend(extra_events(seed, noise_start, span, t3))
     return docs
 

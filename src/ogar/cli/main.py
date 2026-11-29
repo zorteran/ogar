@@ -84,6 +84,7 @@ from ogar.evals.golden import (
     render_aggregate,
     render_comparison,
     render_failures,
+    render_spread,
     render_table,
     run_golden,
     save_baseline,
@@ -796,6 +797,10 @@ def eval_run(
 ) -> None:
     """Run golden hunts end to end and print the metrics.
 
+    ``--repeat N`` runs every selected hunt N times. After the per-run table the command prints
+    the spread of verdict signatures, finding techniques, finding counts and tokens. The spread
+    is a report: it does not change the exit code.
+
     Exit code 1 if any run failed OR the aggregate regressed against the baseline (lower pass
     rate, a baseline hunt missing from an unfiltered run, or mean tokens up more than 25% -
     the token case is printed as a warning but still fails the command). With --save-baseline
@@ -824,6 +829,7 @@ def eval_run(
         if failures:
             typer.echo("\n" + failures)
         typer.echo("\n" + render_aggregate(aggregates))
+        typer.echo("\n" + render_spread(aggregates))
         typer.echo(f"results: {write_results(scores, Path('var/evals'), model, aggregates)}")
         regressed = False
         if save_baseline_flag:

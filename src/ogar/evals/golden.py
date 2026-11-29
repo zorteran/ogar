@@ -12,7 +12,7 @@ import time
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, Field, computed_field, model_validator
@@ -76,6 +76,8 @@ class HuntScore(BaseModel):
     recall: float
     gap_ok: bool
     verdicts: list[str]
+    #: sorted unique ATT&CK ids taken from the mission's findings (empty when none were labelled)
+    techniques: list[str] = Field(default_factory=list)
     findings: int
     queries: int
     queries_rejected: int
@@ -116,6 +118,13 @@ class HuntAggregate(BaseModel):
     mean_seconds: float
     forced_close: int
     errors: int
+    #: verdict signature (sorted hypothesis statuses, joined by ``+``; ``none`` when a run had
+    #: no hypothesis) -> how many runs produced it. Missing on baselines saved before the spread.
+    verdict_spread: dict[str, int] = Field(default_factory=dict)
+    #: technique id -> how many runs had it on at least one finding
+    technique_spread: dict[str, int] = Field(default_factory=dict)
+    findings_min: int = 0
+    findings_max: int = 0
 
 
 class Baseline(BaseModel):
@@ -177,6 +186,36 @@ def judge(
     if error is not None:
         reasons.append(f"error: {error}")
     return verdict_ok, recall, gap_ok, reasons
+
+
+def verdict_signature(verdicts: list[str]) -> str:
+    """One run's hypothesis statuses, order-independent.
+
+    Duplicates stay, so two supported hypotheses are not the same signature as one. No hypothesis
+    at all is ``none``.
+    """
+    return "+".join(sorted(verdicts)) if verdicts else "none"
+
+
+def finding_techniques(props_list: list[dict[str, Any]]) -> list[str]:
+    """Sorted unique technique ids recorded on findings. The program reads the graph; the model
+    does not get to invent a second list for the report."""
+    found: set[str] = set()
+    for props in props_list:
+        raw = props.get("technique_ids")
+        if not isinstance(raw, list):
+            continue
+        for item in raw:
+            if isinstance(item, str) and item.strip():
+                found.add(item.strip().upper())
+    return sorted(found)
+
+
+def format_spread(counts: dict[str, int], runs: int) -> str:
+    """``supported 4/5, inconclusive 1/5``. Empty when the hunt recorded nothing of that kind."""
+    if not counts or runs <= 0:
+        return "-"
+    return ", ".join(f"{key} {count}/{runs}" for key, count in counts.items())
 
 
 def select_hunts(
@@ -272,6 +311,7 @@ async def _run_case(deps: Deps, operation: Operation, hunt: GoldenHunt) -> HuntS
         recall=round(recall, 2),
         gap_ok=gap_ok,
         verdicts=verdicts,
+        techniques=finding_techniques([f.props for f in findings]),
         findings=len(findings),
         queries=len(ledger),
         queries_rejected=rejected,
@@ -293,6 +333,13 @@ def _mean(values: list[float]) -> float:
     return sum(values) / len(values) if values else 0.0
 
 
+def _counts(keys: list[str]) -> dict[str, int]:
+    found: dict[str, int] = {}
+    for key in keys:
+        found[key] = found.get(key, 0) + 1
+    return found
+
+
 def aggregate(scores: list[HuntScore]) -> list[HuntAggregate]:
     """Per-hunt statistics over repeated runs, in first-seen hunt order."""
     grouped: dict[str, list[HuntScore]] = {}
@@ -301,6 +348,12 @@ def aggregate(scores: list[HuntScore]) -> list[HuntAggregate]:
     result = []
     for hunt_id, runs in grouped.items():
         tokens = [r.prompt_tokens + r.completion_tokens for r in runs]
+        signatures = [verdict_signature(r.verdicts) for r in runs]
+        techniques: dict[str, int] = {}
+        for run in runs:
+            for technique_id in dict.fromkeys(run.techniques):
+                techniques[technique_id] = techniques.get(technique_id, 0) + 1
+        finding_counts = [r.findings for r in runs]
         result.append(
             HuntAggregate(
                 id=hunt_id,
@@ -317,6 +370,12 @@ def aggregate(scores: list[HuntScore]) -> list[HuntAggregate]:
                 mean_seconds=round(_mean([r.seconds for r in runs]), 1),
                 forced_close=sum(1 for r in runs if r.forced_close),
                 errors=sum(1 for r in runs if r.error is not None),
+                verdict_spread=dict(
+                    sorted(_counts(signatures).items(), key=lambda kv: (-kv[1], kv[0]))
+                ),
+                technique_spread=dict(sorted(techniques.items())),
+                findings_min=min(finding_counts),
+                findings_max=max(finding_counts),
             )
         )
     return result
@@ -447,6 +506,36 @@ def render_aggregate(aggregates: list[HuntAggregate]) -> str:
             f"{a.mean_queries:>5.1f} {a.mean_rejected_ratio:>5.2f} {a.mean_seconds:>6.1f} "
             f"{a.forced_close:>6} {a.errors:>3}"
         )
+    return "\n".join(lines)
+
+
+def render_spread(aggregates: list[HuntAggregate]) -> str:
+    """One row per hunt: how verdicts, techniques, finding counts and tokens varied across runs.
+
+    This is a report. It does not decide whether the run passed.
+    """
+    header = ["hunt", "verdicts", "techniques", "findings", "tokens"]
+    rows = [
+        [
+            agg.id,
+            format_spread(agg.verdict_spread, agg.runs),
+            format_spread(agg.technique_spread, agg.runs),
+            f"{agg.findings_min}-{agg.findings_max}",
+            f"{agg.min_tokens}-{agg.max_tokens}",
+        ]
+        for agg in aggregates
+    ]
+    widths = [len(cell) for cell in header]
+    for row in rows:
+        for index, cell in enumerate(row):
+            widths[index] = max(widths[index], len(cell))
+
+    def line(cells: list[str]) -> str:
+        return "  ".join(cell.ljust(widths[index]) for index, cell in enumerate(cells))
+
+    lines = ["spread (value count / runs; findings and tokens are min-max)", line(header)]
+    lines.append("  ".join("-" * width for width in widths))
+    lines.extend(line(row) for row in rows)
     return "\n".join(lines)
 
 

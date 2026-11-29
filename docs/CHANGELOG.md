@@ -8,6 +8,36 @@ Testy: 277 jednostkowych/kontraktowych/architektury + 22 integracyjne; ruff i my
 Legenda weryfikacji: **LAB** = sprawdzone na labie z prawdziwym modelem i prawdziwymi usługami;
 **TEST** = tylko testy automatyczne (mock LLM / atrapa API).
 
+## Po recenzji platformy, pkt 9: pomiar powtarzalności — 2026-11-29
+
+Decyzja: [ADR-027](adr/ADR-027-pomiar-powtarzalnosci.md).
+
+- **Rozrzut liczy program.** `ogar eval --repeat N` po tabeli przebiegów i agregacie drukuje drugą:
+  sygnatura werdyktów (statusy hipotez posortowane, złączone `+`; brak hipotezy to `none`) i ile
+  przebiegów ją dało, technika ustalenia z grafu i w ilu przebiegach wystąpiła, liczba ustaleń
+  oraz tokeny jako minimum–maksimum. Rozrzut nie zmienia kodu wyjścia.
+- **Ekran Jakość** ma kolumny Werdykty, Techniki i Ustalenia; przy tokenach widać zakres.
+  Starszy plik wyniku nie ma technik: przeglądarka liczy werdykty i ustalenia ze zapisanych ocen,
+  a techniki pokazuje jako brak.
+- **Hunty bez playbooka.** Znacznik `no-playbook` dostają hunty, których technika nie ma playbooka
+  (beaconing, tunel DNS, luka SMB, czyszczenie logów, WMI). W zestawie syntetycznym dosiany jest
+  ślad T1047 (`whoami.exe` z rodzicem `WmiPrvSE.exe` na `ws-02`) i hunt `host-wmi-lateral`.
+  Łańcuch GOAD znacznika nie dostaje, bo miesza WMI z technikami objętymi playbookiem. T1135
+  nie doszedł: changelog nie podaje hosta, encji nie zgaduję.
+- Test pomocy CLI składa białe znaki: przy 80 kolumnach Rich łamie `user create` na dwie linie
+  i asercja padała na czystym drzewie.
+
+**LAB (pilot GOAD):** zestaw `hard` × 5 na nowej operacji `eval-2026-11-29` (to samo okno
+2026-11-22…2026-11-29 i te same indeksy co `recenzja-2026-11-28`, żeby nie dopisywać misji do
+operacji recenzenta). 20 przebiegów, każdy ~9 s, 0 zapytań, 0 tokenów, sygnatura `none` 5/5,
+ustalenia 0–0. Powód każdego: `LLM call failed: All connection attempts failed`. Po przebiegu
+TCP do endpointu modelu (port 8000) zwraca odmowę połączenia. To nie jest pomiar powtarzalności
+modelu. Dwadzieścia misji zostało w stanie `open`. Ekran Jakość pokazuje ten przebieg (werdykty
+„brak 5/5”, techniki „brak”, ustalenia 0–0, tokeny 0–0) oraz, na pliku z 2026-11-27, rozrzut
+wyliczony ze starych ocen (techniki: brak).
+**TEST:** agregacja sygnatur, technik i zakresu ustaleń; stary punkt odniesienia bez nowych pól
+nadal się wczytuje; znacznik `no-playbook`; ślad T1047 w seedzie.
+
 ## Po recenzji platformy, pkt 7: odsiew alertów i incydenty alertów — 2026-11-28
 
 Decyzja: [ADR-026](adr/ADR-026-odsiew-alertow.md). Rozszerza ADR-022.

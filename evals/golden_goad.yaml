@@ -92,7 +92,8 @@ hunts:
       na tym hoście. Wskaż host docelowy, konto, proces i host źródłowy.
     expect_verdict: supported
     expect_entities: [castelblack, WmiPrvSE]
-    tags: [goad, positive, hard]
+    # T1047 has no hunt playbook; the other hard hunts do
+    tags: [goad, positive, hard, no-playbook]
 
   - id: goad-chain-lateral-kerberoast
     title: Łańcuch — ruch boczny, zadanie z poświadczeniami, Kerberoasting
