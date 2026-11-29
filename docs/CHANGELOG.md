@@ -8,6 +8,18 @@ Testy: 277 jednostkowych/kontraktowych/architektury + 22 integracyjne; ruff i my
 Legenda weryfikacji: **LAB** = sprawdzone na labie z prawdziwym modelem i prawdziwymi usługami;
 **TEST** = tylko testy automatyczne (mock LLM / atrapa API).
 
+## Po recenzji platformy: zbiór endpointu nie jest brakującą sondą — 2026-11-29
+
+- **Luka `sensor_visibility` od wołającego nie nazywa zbioru endpointu** (ADR-031). To samo,
+  gdy hipoteza intencji ma wyłącznie źródła tej rodziny. Program nadal sam zapisuje ten
+  rodzaj, gdy sonda sieciowa nie widzi ruchu.
+- **Pierwsze `inconclusive` przy pełnej widoczności zbioru endpointu wraca do planera.**
+  Powtórzenie przechodzi i nie zapisuje luki. Zamknięcie po budżecie nie jest odsyłane.
+
+**TEST:** odmowa luki nazwanej `endpoint.events.process` i luki sondy na hipotezie
+wyłącznie endpointowej; odesłanie pierwszego `inconclusive` i brak luki przy powtórzeniu;
+luka sondy przy hipotezie sieciowej i mieszanej zostaje. Na labie niepowtarzane.
+
 ## Po recenzji platformy, pkt 10: co gubi streszczenie — 2026-11-29
 
 Pomiar na atrapie, bez labu i bez modelu. 400 hostów (`h-000`…`h-399`), 13 400 zdarzeń:

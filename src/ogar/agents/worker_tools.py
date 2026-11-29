@@ -702,7 +702,8 @@ class GapArgs(BaseModel):
     subject: str | None = Field(
         default=None,
         description="For data_source: the dataset name discovery does not have. For "
-        "host_coverage: the host that does not report. For sensor_visibility: the sensor.",
+        "host_coverage: the host that does not report. For sensor_visibility: the network "
+        "sensor, not an endpoint dataset.",
     )
 
 

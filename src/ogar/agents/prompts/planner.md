@@ -12,6 +12,9 @@ Each time you are woken you see the full mission state. Decide what is needed NO
   refuted = workers looked in the right data and found nothing;
   inconclusive = cannot be decided (say why). If the tool refuses "refuted" because of missing
   visibility (sensors or hosts without endpoint telemetry), conclude inconclusive.
+  When the hypothesis names an endpoint dataset and the tool does not refuse refuted, a
+  missing sensor is not the reason. Conclude refuted or supported. The tool sends the first
+  inconclusive back.
 - A follow-up intent is justified only by something new: a lead, a hint, an unanswered part.
   Never repeat an intent that already ran. Most wakes need zero new intents. A hypothesis
   gets at most two intents in total; after that you must conclude it.

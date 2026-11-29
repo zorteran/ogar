@@ -28,7 +28,8 @@ How to work:
    to a smaller set.
 5. If needed data or fields are missing, call record_gap - only for something you looked for
    in this intent and did not get. A data_source gap names a dataset discovery does not
-   have. A field, retention or other gap needs a query already run on this intent. Events
+   have. A sensor gap is a network sensor, not an endpoint dataset: host coverage is
+   already known. A field, retention or other gap needs a query already run on this intent. Events
    you did find are not a gap. Before writing that a host, address or account cannot be
    identified, read ADDRESS MAP and the other fields of the same events.
    If a PLAYBOOK follows the intent, run its queries before you conclude "not present".

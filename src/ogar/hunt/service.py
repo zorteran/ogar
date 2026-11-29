@@ -10,6 +10,9 @@ Every rule that must hold regardless of what a model says lives here, not in a p
   ``inconclusive``, and a ``gap`` is recorded (ADR-011);
 * a gap the caller asserts needs a discovery result or a ledger row. A sentence is not
   one. A sensor-visibility gap the program computes itself is unchanged (ADR-029);
+* an endpoint dataset discovery already has is not a missing sensor. The caller cannot
+  record a sensor gap for it, and the first ``inconclusive`` on a visible endpoint
+  hypothesis is sent back (ADR-031);
 * a hypothesis host list cannot replace the request's population, and a ``refuted``
   verdict cannot rest on queries that only constrained ``host.name`` to part of that
   population. The verdict records which hosts were searched (ADR-030).
@@ -104,6 +107,39 @@ def _dataset_mentions(text: str) -> list[str]:
         if name not in out:
             out.append(name)
     return out
+
+
+def _families(sources: list[GraphNodeRow]) -> dict[str, object]:
+    return {
+        str(node.props.get("dataset", "")).lower(): node.props.get("family") for node in sources
+    }
+
+
+def _endpoint_named(sources: list[GraphNodeRow], text: str) -> list[str]:
+    """Endpoint datasets named in ``text`` that discovery has."""
+    family = _families(sources)
+    return [name for name in _dataset_mentions(text) if family.get(name) == "endpoint"]
+
+
+def _endpoint_sources_of(sources: list[GraphNodeRow], names: list[str]) -> list[str]:
+    family = _families(sources)
+    return [name for name in names if family.get(name.lower()) == "endpoint"]
+
+
+async def _endpoint_only_hypothesis(
+    session: AsyncSession, intent_id: uuid.UUID, sources: list[GraphNodeRow]
+) -> list[str]:
+    """Data sources of the intent's hypothesis, when every one of them is endpoint telemetry."""
+    intent = await store.get_node(session, intent_id)
+    raw = intent.props.get("hypothesis_id") if intent is not None else None
+    if not raw:
+        return []
+    hyp = await store.get_node(session, uuid.UUID(str(raw)))
+    if hyp is None:
+        return []
+    datasets = [str(name) for name in hyp.props.get("data_sources") or []]
+    endpoint = _endpoint_sources_of(sources, datasets)
+    return endpoint if endpoint and len(endpoint) == len(datasets) else []
 
 
 def _absent_dataset(sources: list[GraphNodeRow], text: str) -> str:
@@ -1364,6 +1400,21 @@ class HuntService:
                 self._require_search_covers(
                     await self._search_population(session, mission, hyp), searched_now
                 )
+            if verdict == "inconclusive" and problem is None and challenge and hyp.data_sources:
+                # Visibility is already complete. The first "cannot decide" is sent back:
+                # a present endpoint dataset is not a missing sensor (ADR-031). Repeating
+                # the verdict is accepted, and it records no gap.
+                env_sources = await store.nodes(
+                    session, graph=Graph.ENV, scope=str(mission.operation_id), kind="data_source"
+                )
+                endpoint = _endpoint_sources_of(env_sources, list(hyp.data_sources))
+                if endpoint:
+                    raise ConclusionChallenge(
+                        "visibility is complete for endpoint telemetry "
+                        f"({', '.join(endpoint)}). Do not close this hypothesis as a gap. "
+                        "Conclude refuted if the activity was not seen, or supported if it "
+                        "was. Repeat inconclusive only when the observations do not settle it."
+                    )
             if verdict == "inconclusive" and problem:
                 if problem.subject:
                     subject: str | None = problem.subject
@@ -1923,6 +1974,29 @@ class HuntService:
         is replaced with the dataset name the claim actually names.
         """
         if missing == "sensor_visibility":
+            # The program records this kind itself when a network sensor cannot see the
+            # traffic. A caller who names an endpoint dataset, or whose hypothesis is only
+            # endpoint telemetry, is describing host coverage, which discovery already has
+            # (ADR-031).
+            sources = await store.nodes(
+                session, graph=Graph.ENV, scope=str(mission.operation_id), kind="data_source"
+            )
+            named = _endpoint_named(sources, f"{subject or ''} {description}")
+            if named:
+                raise HuntError(
+                    f"{', '.join(named)} is endpoint telemetry, and discovery already has it. "
+                    "A sensor gap does not apply. Host coverage decides whether a hypothesis "
+                    "about it can be refuted."
+                )
+            if intent_id is not None:
+                only = await _endpoint_only_hypothesis(session, intent_id, sources)
+                if only:
+                    raise HuntError(
+                        "this hypothesis names only endpoint telemetry "
+                        f"({', '.join(only)}). Do not record a sensor gap for it. Host "
+                        "coverage is already known; the program records that gap itself when "
+                        "a verdict cannot be refuted."
+                    )
             return subject
         if missing in ("data_source", "host_coverage"):
             sources = await store.nodes(

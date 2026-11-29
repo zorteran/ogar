@@ -429,3 +429,82 @@ async def test_an_unconstrained_query_states_that_the_scope_was_searched(
     mission_id, ref = await _hypothesis(deps, operation, data_sources=[ENDPOINT])
     msg = await deps.hunt.conclude_hypothesis(mission_id, ref, "refuted", "nothing", ANALYST)
     assert "no host.name constraint" in msg
+
+
+async def test_a_sensor_gap_cannot_rename_an_endpoint_dataset(
+    deps: Deps, operation: Operation
+) -> None:
+    mission = await deps.hunt.create_mission(
+        operation, title="t", input_text="Check ws-01", actor=ANALYST
+    )
+    with pytest.raises(HuntError, match="endpoint telemetry"):
+        await deps.hunt.record_gap(
+            mission.id,
+            description="no sensor sees endpoint.events.process",
+            missing="sensor_visibility",
+            technique_ids=[],
+            subject="endpoint.events.process",
+            actor=ANALYST,
+        )
+
+
+async def test_an_endpoint_hypothesis_cannot_be_closed_as_a_missing_sensor(
+    deps: Deps, operation: Operation
+) -> None:
+    """H3: the dataset is endpoint and every inventoried host reports. The first inconclusive
+    is sent back, and a sensor gap on that hypothesis is refused (ADR-031)."""
+    from ogar.hunt.service import ConclusionChallenge
+
+    await _set_inventory(deps, operation, ["ws-01"])
+    mission_id, ref = await _hypothesis(deps, operation, data_sources=[ENDPOINT])
+    intent = (await deps.hunt.snapshot(mission_id)).of("intent")[0]
+    with pytest.raises(HuntError, match="only endpoint telemetry"):
+        await deps.hunt.record_gap(
+            mission_id,
+            description="no sensor can see this",
+            missing="sensor_visibility",
+            technique_ids=[],
+            subject="sonda-north",
+            actor=ANALYST,
+            intent_id=intent.id,
+        )
+    with pytest.raises(ConclusionChallenge, match="visibility is complete"):
+        await deps.hunt.conclude_hypothesis(
+            mission_id, ref, "inconclusive", "no sensor", ANALYST, challenge=True
+        )
+    msg = await deps.hunt.conclude_hypothesis(
+        mission_id, ref, "inconclusive", "the observation does not settle it", ANALYST
+    )
+    assert "gap" not in msg
+    assert await _gaps(deps, mission_id) == []
+
+
+async def test_a_sensor_gap_still_stands_for_a_network_hypothesis(
+    deps: Deps, operation: Operation
+) -> None:
+    mission_id, _ref = await _hypothesis(deps, operation, data_sources=[ZEEK])
+    intent = (await deps.hunt.snapshot(mission_id)).of("intent")[0]
+    await deps.hunt.record_gap(
+        mission_id,
+        description="no sensor can see this flow",
+        missing="sensor_visibility",
+        technique_ids=[],
+        subject="sonda-north",
+        actor=ANALYST,
+        intent_id=intent.id,
+    )
+    (gap,) = await _gaps(deps, mission_id)
+    assert gap["missing"] == "sensor_visibility"
+
+    mixed_id, _mixed = await _hypothesis(deps, operation, data_sources=[ENDPOINT, ZEEK])
+    mixed_intent = (await deps.hunt.snapshot(mixed_id)).of("intent")[0]
+    await deps.hunt.record_gap(
+        mixed_id,
+        description="the network sensor does not see this flow",
+        missing="sensor_visibility",
+        technique_ids=[],
+        subject="sonda-north",
+        actor=ANALYST,
+        intent_id=mixed_intent.id,
+    )
+    assert any(g["missing"] == "sensor_visibility" for g in await _gaps(deps, mixed_id))
