@@ -8,6 +8,23 @@ Testy: 277 jednostkowych/kontraktowych/architektury + 22 integracyjne; ruff i my
 Legenda weryfikacji: **LAB** = sprawdzone na labie z prawdziwym modelem i prawdziwymi usługami;
 **TEST** = tylko testy automatyczne (mock LLM / atrapa API).
 
+## Po recenzji platformy: populacja zlecenia — 2026-11-29
+
+Decyzja: [ADR-030](adr/ADR-030-populacja-zlecenia.md).
+
+- **Lista hostów hipotezy** zostaje pusta, gdy wołający nic nie podał. Hosty, których nie ma
+  w treści zlecenia, są usuwane. Podzbiór znanych hostów wymienionych w zleceniu jest
+  uzupełniany do pełnej listy. Misja alertu nie jest rozszerzana.
+- **Werdykt zapisuje, co przeszukano.** Do uzasadnienia dochodzi zdanie z udanych zapytań:
+  brak filtra `host.name` albo lista hostów z `==` / `IN`. `refuted` pada, gdy te zapytania
+  objęły tylko część populacji (hosty hipotezy, a bez nich inwentarz przy telemetrii
+  endpoint) albo filtr jest nieczytelny (negacja, `LIKE`).
+
+**TEST:** usunięcie hostów spoza zlecenia, dopisanie drugiego hosta wymienionego w zleceniu,
+odmowa `refuted` przy `host.name == "ws-01"` gdy inwentarz ma też `ws-02`, zdanie
+„Searched hosts” przy werdykcie bez filtra i z filtrem. Parser: projekcja nie jest filtrem,
+`IN` i `TO_LOWER` są, `LIKE` jest nieczytelny. Na labie niepowtarzane.
+
 ## Po recenzji platformy: luka wymaga dowodu — 2026-11-29
 
 Decyzja: [ADR-029](adr/ADR-029-luka-wymaga-dowodu.md).

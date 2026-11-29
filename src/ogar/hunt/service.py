@@ -9,7 +9,10 @@ Every rule that must hold regardless of what a model says lives here, not in a p
   traffic it is about, or some hosts it is about send no endpoint telemetry - only
   ``inconclusive``, and a ``gap`` is recorded (ADR-011);
 * a gap the caller asserts needs a discovery result or a ledger row. A sentence is not
-  one. A sensor-visibility gap the program computes itself is unchanged (ADR-029).
+  one. A sensor-visibility gap the program computes itself is unchanged (ADR-029);
+* a hypothesis host list cannot replace the request's population, and a ``refuted``
+  verdict cannot rest on queries that only constrained ``host.name`` to part of that
+  population. The verdict records which hosts were searched (ADR-030).
 
 Agents refer to nodes and ledger rows by the first 8 hex characters of their id.
 """
@@ -64,6 +67,7 @@ from ogar.graphs.kinds import (
 )
 from ogar.hunt.events import EventBus, emit
 from ogar.hunt.evidence_check import ClaimChecker, ClaimReport, HostsLookup
+from ogar.hunt.searched import HostSearch, combine_host_search, searched_sentence
 from ogar.hunt.techniques import AllowedTechniques, allowed_techniques
 
 Verdict = Literal["supported", "refuted", "inconclusive"]
@@ -160,6 +164,50 @@ def _names(items: list[str] | tuple[str, ...] | set[str], cap: int = _NAME_LIST_
     ordered = sorted(items)
     more = f", ... (+{len(ordered) - cap} more)" if len(ordered) > cap else ""
     return ", ".join(ordered[:cap]) + more
+
+
+def _mentioned(request: str, host: str) -> bool:
+    """True when ``host`` (already normalised) is a whole word in the mission request."""
+    return re.search(rf"(?<![\w-]){re.escape(host)}(?![\w-])", request.lower()) is not None
+
+
+def _hosts_for_request(
+    request: str,
+    caller: list[str],
+    known: set[str],
+    *,
+    expand: bool,
+) -> tuple[list[str], str]:
+    """Hosts a hypothesis may be limited to, and a note when the caller's list was changed.
+
+    An empty caller list stays empty: that is the whole environment. A non-empty list keeps
+    only hosts the request names. When ``expand`` is set, a list that is a proper subset of
+    the known hosts the request names is replaced by that full set (ADR-030).
+    """
+    caller_norm = sorted({normalise_host(h) for h in caller if h.strip()})
+    if not caller_norm:
+        return [], ""
+    named = [h for h in caller_norm if _mentioned(request, h)]
+    if expand:
+        named_known = [h for h in sorted(known) if _mentioned(request, h)]
+        population = sorted(set(named_known) | set(named)) if named_known else named
+    else:
+        population = named
+    if population == caller_norm:
+        return population, ""
+    if not population:
+        return [], (
+            " Hosts were dropped: the request does not name them, so the hypothesis covers "
+            "the whole environment."
+        )
+    extra = [h for h in caller_norm if h not in population]
+    missing = [h for h in population if h not in caller_norm]
+    bits: list[str] = []
+    if extra:
+        bits.append(f"dropped {', '.join(extra)} (not named in the request)")
+    if missing:
+        bits.append(f"added {', '.join(missing)} (the request names them)")
+    return population, " Hosts changed: " + "; ".join(bits) + "."
 
 
 class HuntError(Exception):
@@ -853,12 +901,29 @@ class HuntService:
                     "no usable data source given. Either list existing data_sources or set "
                     "missing_telemetry to the dataset name discovery does not have."
                 )
+            known_hosts: set[str] = set()
+            for node in env.values():
+                if node.props.get("family") == "endpoint":
+                    known_hosts.update(
+                        normalise_host(str(h)) for h in node.props.get("reporting_hosts") or []
+                    )
+            inventory = await find_inventory_node(session, str(mission.operation_id))
+            if inventory is not None:
+                known_hosts.update(
+                    normalise_host(str(h)) for h in inventory.props.get("hosts") or []
+                )
+            kept_hosts, host_note = _hosts_for_request(
+                mission.input_text or "",
+                list(hosts or []),
+                known_hosts,
+                expand=mission.input_kind != "alert",
+            )
             hyp = Hypothesis(
                 statement=statement.strip(),
                 technique_ids=techniques,
                 data_sources=populated,
                 traffic=traffic,
-                hosts=sorted({normalise_host(h) for h in hosts or [] if h.strip()}),
+                hosts=kept_hosts,
             )
             note = "created, status=open"
             gap: Gap | None = None
@@ -903,6 +968,7 @@ class HuntService:
                 statement=hyp.statement,
                 status=hyp.status,
             )
+            note += host_note
         self._notify(mission_id, "hypothesis.created")
         return node_id, note
 
@@ -1113,6 +1179,73 @@ class HuntService:
             )
         ]
 
+    async def _host_search(
+        self, session: AsyncSession, mission_id: uuid.UUID, intent_ids: list[uuid.UUID]
+    ) -> HostSearch:
+        if not intent_ids:
+            return HostSearch(empty=True)
+        rows = (
+            (
+                await session.execute(
+                    select(QueryLedgerRow.query_text).where(
+                        QueryLedgerRow.mission_id == mission_id,
+                        QueryLedgerRow.intent_id.in_(intent_ids),
+                        QueryLedgerRow.status == "ok",
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        return combine_host_search(list(rows))
+
+    async def _search_population(
+        self, session: AsyncSession, mission: MissionRow, hyp: Hypothesis
+    ) -> set[str]:
+        """Hosts a refutation has to have searched: the hypothesis's own hosts, or the inventory
+        when the hypothesis is about endpoint telemetry and names no hosts."""
+        if hyp.hosts:
+            return set(hyp.hosts)
+        sources = {
+            n.dedup_key: n
+            for n in await store.nodes(
+                session, graph=Graph.ENV, scope=str(mission.operation_id), kind="data_source"
+            )
+        }
+        endpoint = any(
+            sources[name].props.get("family") == "endpoint"
+            for name in hyp.data_sources
+            if name in sources
+        )
+        if not endpoint:
+            return set()
+        inventory = await find_inventory_node(session, str(mission.operation_id))
+        if inventory is None:
+            return set()
+        return {normalise_host(str(h)) for h in inventory.props.get("hosts") or []}
+
+    @staticmethod
+    def _require_search_covers(population: set[str], searched: HostSearch) -> None:
+        if not population or searched.empty:
+            return
+        if searched.unparsed:
+            raise HuntError(
+                "cannot conclude refuted: a query constrains host.name in a form the program "
+                "cannot read, so it is not known whether the whole population was searched. "
+                "Conclude inconclusive and say which hosts were searched."
+            )
+        if searched.hosts is None:
+            return
+        missing = sorted(population - searched.hosts)
+        if missing:
+            looked = _names(sorted(searched.hosts)) or "(none)"
+            raise HuntError(
+                "cannot conclude refuted: the queries only constrained host.name to "
+                f"{looked}. Not searched: {_names(missing)}. The verdict would answer a "
+                "narrower question than the hypothesis. Search the remaining hosts, or "
+                "conclude inconclusive."
+            )
+
     async def conclude_hypothesis(
         self,
         mission_id: uuid.UUID,
@@ -1130,6 +1263,7 @@ class HuntService:
         (``ConclusionChallenge``) when a finding carries the hypothesis's technique."""
         if not reason.strip():
             raise HuntError("a reason is required")
+        sentence = ""
         async with self._sessions() as session, session.begin():
             mission = await self._mission(session, mission_id)
             node = await self._resolve(session, mission_id, "hypothesis", hypothesis_ref)
@@ -1226,6 +1360,10 @@ class HuntService:
                         "cannot conclude refuted: no evidence-backed observation was recorded "
                         "for this hypothesis, so nothing shows that anyone looked"
                     )
+                searched_now = await self._host_search(session, mission.id, [i.id for i in intents])
+                self._require_search_covers(
+                    await self._search_population(session, mission, hyp), searched_now
+                )
             if verdict == "inconclusive" and problem:
                 if problem.subject:
                     subject: str | None = problem.subject
@@ -1245,6 +1383,10 @@ class HuntService:
                 self._event(session, mission, "gap.recorded", actor, gap=short(gap_id))
                 note = f" A {problem.gap_kind} gap was recorded automatically."
             reason = clean_text(reason)
+            searched = await self._host_search(session, mission.id, [i.id for i in intents])
+            sentence = searched_sentence(searched)
+            if sentence not in reason:
+                reason = f"{reason} {sentence}"
             report = await self._claims(
                 session,
                 mission,
@@ -1268,7 +1410,7 @@ class HuntService:
                 reason=reason,
             )
         self._notify(mission_id, "hypothesis.concluded")
-        return f"hypothesis {short(node.id)} concluded: {verdict}.{note}"
+        return f"hypothesis {short(node.id)} concluded: {verdict}. {sentence}{note}"
 
     # ------------------------------------------------------------------ intents
 

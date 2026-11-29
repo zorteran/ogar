@@ -497,7 +497,9 @@ async def test_triage_group_runs_a_mission_on_this_hosts_alerts_only(
     outcome = await alert_queue.triage_group(adeps, operation, rec, ANALYST, now=NOW)
 
     assert outcome.state == "triaged" and outcome.verdict == "true_positive"
-    assert outcome.verdict_reason == "finding recorded" and outcome.mission_id
+    assert outcome.verdict_reason is not None and outcome.mission_id
+    assert outcome.verdict_reason.startswith("finding recorded")
+    assert "Searched hosts:" in outcome.verdict_reason
     mission = await adeps.hunt.get_mission(uuid.UUID(outcome.mission_id))
     assert mission.input_kind == "alert" and mission.created_by == str(ANALYST)
     assert mission.title == f"Alert: {LSASS} @ castelblack" and mission.status == "closed"

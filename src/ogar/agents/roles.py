@@ -75,7 +75,8 @@ class ProposeHypothesisArgs(BaseModel):
     )
     hosts: list[str] = Field(
         default_factory=list,
-        description="Only hosts the request itself names; empty = whole environment.",
+        description="Only hosts the request itself names; empty = whole environment. A subset "
+        "of the hosts the request names is widened to all of them.",
     )
 
 

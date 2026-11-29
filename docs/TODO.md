@@ -63,9 +63,8 @@ przenosimy do `CHANGELOG.md` i usuwamy stąd.
   opisuje coś innego; sprawdzić trafność na większej próbie. Reguły z logów (`log_rule`) nadal
   czekają na człowieka.
 
-- Intake zawęża hipotezę do części hostów (np. tylko kontrolery domeny), przez co werdykt
-  dotyczy węższego pytania niż zlecenie; ustalenie bywa błędne mimo poprawnej etykiety
-  techniki (aktywność bota jako T1047). Reguła o tropach łagodzi tylko pierwszy skutek.
+- Ustalenie bywa błędne mimo poprawnej etykiety techniki (aktywność bota jako T1047).
+  Zawężenie hipotezy do części hostów jest w kodzie (ADR-030).
 - Indeks literałów z paczki Atomic do rozpoznawania śladów emulacji jest wyłączony (szum:
   „System32"); wymaga ostrzejszych kryteriów.
 

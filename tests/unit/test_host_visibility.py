@@ -56,6 +56,7 @@ async def _hypothesis(
     hosts: list[str] | None = None,
     traffic: Traffic | None = None,
     request: str = "Check hosts ws-01 and ws-99 for X.",
+    query: str = "FROM logs-* | STATS n = COUNT(*)",
 ) -> tuple[uuid.UUID, str]:
     """A hypothesis with one finished intent and one evidence-backed observation."""
     hunt = deps.hunt
@@ -68,7 +69,7 @@ async def _hypothesis(
         mission.id, hypothesis_ref=short(hyp_id), description="d", profile="host", actor=ANALYST
     )
     ctx = WorkerContext(deps, operation, mission.id, intent_id)
-    out = await ctx.esql("FROM logs-* | STATS n = COUNT(*)")
+    out = await ctx.esql(query)
     await hunt.record_observation(
         mission.id, intent_id=intent_id, text="nothing", ledger_ref=short(out.ledger_id),
         stance="refutes", actor=ANALYST,
@@ -329,7 +330,7 @@ def test_propose_hypothesis_accepts_hosts() -> None:
 async def test_hosts_not_named_in_the_request_do_not_narrow_the_question(
     deps: Deps, operation: Operation
 ) -> None:
-    """An agent cannot make an environment-wide question refutable by listing covered hosts."""
+    """Hosts the request does not name are not stored, so the question stays environment-wide."""
     await _set_inventory(deps, operation, ["ws-01", "ws-15"])
     mission_id, ref = await _hypothesis(
         deps,
@@ -338,7 +339,8 @@ async def test_hosts_not_named_in_the_request_do_not_narrow_the_question(
         hosts=["ws-01"],
         request="Is there lateral movement between workstations? (not about aws-01x)",
     )
-    with pytest.raises(HuntError, match=r"not named in the mission request.*ws-15"):
+    assert (await deps.hunt.snapshot(mission_id)).of("hypothesis")[0].props["hosts"] == []
+    with pytest.raises(HuntError, match=r"1 of 2 inventoried hosts.*ws-15"):
         await deps.hunt.conclude_hypothesis(mission_id, ref, "refuted", "nothing", ANALYST)
     assert "host_coverage" in await deps.hunt.conclude_hypothesis(
         mission_id, ref, "inconclusive", "cannot tell", ANALYST
@@ -360,3 +362,70 @@ async def test_any_direction_needs_both_directions_covered(
     assert "refuted" in await deps.hunt.conclude_hypothesis(
         mission_id, ref, "refuted", "nothing", ANALYST
     )
+
+
+async def _reporting(deps: Deps, operation: Operation, hosts: list[str]) -> None:
+    async with deps.sessions() as session, session.begin():
+        (src,) = [
+            n
+            for n in await store.nodes(
+                session, graph=Graph.ENV, scope=str(operation.id), kind="data_source"
+            )
+            if n.dedup_key == ENDPOINT
+        ]
+        src.props = dict(src.props, reporting_hosts=hosts, reporting_host_count=len(hosts))
+
+
+async def test_request_population_is_not_replaced_by_a_subset(
+    deps: Deps, operation: Operation
+) -> None:
+    await _set_inventory(deps, operation, ["ws-01", "ws-02"])
+    mission = await deps.hunt.create_mission(
+        operation, title="t", input_text="Check ws-01 and ws-02 for kerberoasting.", actor=ANALYST
+    )
+    _, note = await deps.hunt.add_hypothesis(
+        mission.id,
+        statement="If SPN enumeration happens we see setspn",
+        technique_ids=[],
+        data_sources=[ENDPOINT],
+        hosts=["ws-01"],
+        actor=ANALYST,
+    )
+    assert "added ws-02" in note
+    assert (await deps.hunt.snapshot(mission.id)).of("hypothesis")[0].props["hosts"] == [
+        "ws-01",
+        "ws-02",
+    ]
+
+
+async def test_a_host_filter_does_not_refute_the_whole_population(
+    deps: Deps, operation: Operation
+) -> None:
+    await _set_inventory(deps, operation, ["ws-01", "ws-02"])
+    await _reporting(deps, operation, ["ws-01", "ws-02"])
+    mission_id, ref = await _hypothesis(
+        deps,
+        operation,
+        data_sources=[ENDPOINT],
+        request="Look for kerberoasting.",
+        query='FROM logs-* | WHERE host.name == "ws-01" | STATS n = COUNT(*)',
+    )
+    with pytest.raises(
+        HuntError, match=r"only constrained host.name to ws-01.*Not searched: ws-02"
+    ):
+        await deps.hunt.conclude_hypothesis(mission_id, ref, "refuted", "nothing there", ANALYST)
+    msg = await deps.hunt.conclude_hypothesis(
+        mission_id, ref, "inconclusive", "only one host was queried", ANALYST
+    )
+    assert "Searched hosts: ws-01." in msg
+    reason = (await deps.hunt.snapshot(mission_id)).of("hypothesis")[0].props["conclusion_reason"]
+    assert reason is not None and "Searched hosts: ws-01." in reason
+
+
+async def test_an_unconstrained_query_states_that_the_scope_was_searched(
+    deps: Deps, operation: Operation
+) -> None:
+    await _set_inventory(deps, operation, ["ws-01"])
+    mission_id, ref = await _hypothesis(deps, operation, data_sources=[ENDPOINT])
+    msg = await deps.hunt.conclude_hypothesis(mission_id, ref, "refuted", "nothing", ANALYST)
+    assert "no host.name constraint" in msg

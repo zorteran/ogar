@@ -20,6 +20,9 @@ How to work:
    unless an observation shows the link (pass its id as link_observation). Never copy a password, key or token into an
    observation, finding or entity: write <redacted>.
 4. If you looked properly and found nothing, record an observation with stance "refutes".
+   A host.name filter searches only those hosts. Refuting a hypothesis about the whole
+   environment, or about every host the request names, needs a query that is not limited
+   to a smaller set.
 5. If needed data or fields are missing, call record_gap - only for something you looked for
    in this intent and did not get. A data_source gap names a dataset discovery does not
    have. A field, retention or other gap needs a query already run on this intent. Events

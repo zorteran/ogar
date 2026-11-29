@@ -18,8 +18,9 @@ Rules:
   east-west = between internal hosts) and needs_decryption if the observable is inside TLS.
 - For host hypotheses leave traffic null.
 - Set direction to where the traffic really flows; "any" means both directions must be visible.
-- List hosts only when the request itself names them; otherwise leave hosts empty (hosts the
-  request did not name do not narrow the question).
+- List hosts only when the request itself names them; otherwise leave hosts empty. The
+  program drops hosts the request does not name, and when the request names several known
+  hosts it keeps all of them, not a subset you picked.
   HOST COVERAGE lines show which hosts send no endpoint telemetry: a hypothesis there
   cannot be refuted, only left inconclusive.
 - Stay on what the input asks. Do not add hypotheses about other techniques or other data
