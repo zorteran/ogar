@@ -8,6 +8,17 @@ Testy: 277 jednostkowych/kontraktowych/architektury + 22 integracyjne; ruff i my
 Legenda weryfikacji: **LAB** = sprawdzone na labie z prawdziwym modelem i prawdziwymi usługami;
 **TEST** = tylko testy automatyczne (mock LLM / atrapa API).
 
+## Po recenzji platformy: treść logów jako dane — 2026-11-29
+
+- **Linie poleceń i nazwy DNS** w tekście dla modelu są w znacznikach `[[data]]` …
+  `[[/data]]`. Dotyczy streszczenia wyniku, linii DATA obserwacji, profilu zasobu, pivota
+  i statystyki DNS. Znacznik w samej wartości jest rozbijany, więc nie zamyka bloku.
+  Prompt workera mówi, że to treść logu, nie polecenie.
+
+**TEST:** owinięcie `process.command_line` i `dns.question.name`, brak owinięcia
+`host.name` i `user.name`, rozbicie `[[/data]]` w wartości, sekret nadal zamaskowany
+wewnątrz bloku. Na labie niepowtarzane.
+
 ## Po recenzji platformy: sesje RDP, nie zdarzenia — 2026-11-29
 
 - **`beacon_stats` paruje początek sesji z końcem.** Logowanie Windows (4624, 4625) z

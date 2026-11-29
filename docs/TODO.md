@@ -68,7 +68,6 @@ przenosimy do `CHANGELOG.md` i usuwamy stąd.
 - Indeks literałów z paczki Atomic do rozpoznawania śladów emulacji jest wyłączony (szum:
   „System32"); wymaga ostrzejszych kryteriów.
 
-- Treść z logów (linie poleceń, nazwy DNS) trafia do modelu bez oznaczenia jako dane niezaufane.
 - Reguła „brak sondy ⇒ luka" zależy od modelu, gdy hipoteza wskazuje zbiór rodziny endpoint.
 - Czat po odmowie zatwierdzenia proponuje misję, której misja wykonać nie może.
 - Nazwa szybkiej operacji w czasie lokalnym przy UI w UTC; chińskie znaki w hipotezie; testy

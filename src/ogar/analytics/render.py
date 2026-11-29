@@ -12,6 +12,28 @@ from ogar.services.query import QueryOutcome
 
 MAX_SAMPLE_ROWS = 15
 MAX_CELL = 120
+#: log text a model must not treat as instructions (ADR is unnecessary: one render path)
+_UNTRUSTED_SUFFIXES = (
+    "command_line",
+    "commandline",
+    ".args",
+    "dns.question.name",
+    "dns.answers.name",
+    "dns.question.registered_domain",
+)
+
+
+def is_untrusted_field(name: str) -> bool:
+    """Command lines and DNS names: data from the logs, not text the model should obey."""
+    return name.lower().endswith(_UNTRUSTED_SUFFIXES)
+
+
+def mark_untrusted(name: str, text: str) -> str:
+    """Wrap an untrusted field's already-rendered text. A ``[[`` inside the value cannot
+    close the marker."""
+    if not text or not is_untrusted_field(name):
+        return text
+    return f"[[data]]{text.replace('[[', '[[ ')}[[/data]]"
 
 
 def short_id(value: Any) -> str:
@@ -37,7 +59,7 @@ def render_summary(summary: ResultSummary, *, rows: int = MAX_SAMPLE_ROWS) -> st
     if summary.row_count > rows:
         lines.append("column profile (name: distinct values, top value x count):")
         for col in summary.columns[:20]:
-            top = ", ".join(f"{_cell(v)} x{n}" for v, n in col.top[:3])
+            top = ", ".join(f"{mark_untrusted(col.name, _cell(v))} x{n}" for v, n in col.top[:3])
             lines.append(f"  {col.name}: {col.cardinality} distinct; {top}")
     if summary.time_histogram:
         first, last = summary.time_histogram[0].start, summary.time_histogram[-1].start
@@ -45,7 +67,10 @@ def render_summary(summary: ResultSummary, *, rows: int = MAX_SAMPLE_ROWS) -> st
     lines.append(f"first {min(rows, len(summary.samples))} rows:")
     for sample in summary.samples[:rows]:
         lines.append(
-            "  " + " | ".join(f"{k}={_cell(v)}" for k, v in sample.items() if v is not None)
+            "  "
+            + " | ".join(
+                f"{k}={mark_untrusted(k, _cell(v))}" for k, v in sample.items() if v is not None
+            )
         )
     if summary.row_count > rows:
         lines.append(f"  … {summary.row_count - rows} more rows not shown (stored as evidence)")

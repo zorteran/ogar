@@ -29,7 +29,7 @@ from ogar.analytics.query_builder import (
     build_events_query,
     esql_condition,
 )
-from ogar.analytics.render import render_cell, render_outcome, short_id, with_hint
+from ogar.analytics.render import mark_untrusted, render_cell, render_outcome, short_id, with_hint
 from ogar.backends.base import LOCAL_CLUSTER, FieldInfo, NetSession, QueryLanguage, cluster_of
 from ogar.db.models import AgentStepRow, GraphNodeRow
 from ogar.dco.asset_profile import (
@@ -1087,7 +1087,8 @@ def build_worker_tools(ctx: WorkerContext, profile: str) -> list[Tool]:
             short_id(outcome.ledger_id),
             [f"distinct query names: {len(names)}"]
             + [
-                f"{d.domain} queries={d.queries} unique_names={d.unique_names} "
+                f"{mark_untrusted('dns.question.name', d.domain)} queries={d.queries} "
+                f"unique_names={d.unique_names} "
                 f"avg_subdomain_len={d.avg_subdomain_len} max_label_len={d.max_label_len} "
                 f"entropy={d.avg_entropy} score={d.score}"
                 for d in found
@@ -1097,9 +1098,11 @@ def build_worker_tools(ctx: WorkerContext, profile: str) -> list[Tool]:
             return head + "\nno domain with >= 10 queries"
         lines = [head, "score 0..1 (1 = many unique, long, high-entropy subdomains):"]
         lines += [
-            f"  score={d.score} {d.domain} queries={d.queries} unique_names={d.unique_names} "
+            f"  score={d.score} {mark_untrusted('dns.question.name', d.domain)} "
+            f"queries={d.queries} unique_names={d.unique_names} "
             f"avg_subdomain_len={d.avg_subdomain_len} max_label_len={d.max_label_len} "
-            f"entropy={d.avg_entropy}" + (f" e.g. {d.examples[-1]}" if d.examples else "")
+            f"entropy={d.avg_entropy}"
+            + (f" e.g. {mark_untrusted('dns.question.name', d.examples[-1])}" if d.examples else "")
             for d in found
         ]
         return "\n".join(lines)
@@ -1258,7 +1261,7 @@ def build_worker_tools(ctx: WorkerContext, profile: str) -> list[Tool]:
     def _session_line(sess: NetSession) -> str:
         f = sess.fields
         extra = " ".join(
-            f"{k}={render_cell(v)}"
+            f"{k}={mark_untrusted(k, render_cell(v))}"
             for k, v in f.items()
             if not k.startswith(("source.", "destination.", "network.", "client.", "server."))
             and k not in ("firstPacket", "lastPacket", "ipProtocol", "nodehost")
@@ -1347,7 +1350,9 @@ def build_worker_tools(ctx: WorkerContext, profile: str) -> list[Tool]:
         if not outcome.ok:
             raise _net_fail(outcome)
         fields = outcome.sessions[0].fields
-        body = "\n".join(f"  {k}: {render_cell(v)}" for k, v in sorted(fields.items()))
+        body = "\n".join(
+            f"  {k}: {mark_untrusted(k, render_cell(v))}" for k, v in sorted(fields.items())
+        )
         return f"ledger_id: {short_id(outcome.ledger_id)}{_where(src, cluster)}\n{body}"[:4000]
 
     async def arkime_payload_preview(args: ArkimePayloadArgs) -> str:
@@ -1473,7 +1478,12 @@ def build_worker_tools(ctx: WorkerContext, profile: str) -> list[Tool]:
             lines.append(f"{dataset}: {len(items)} event(s)")
             for doc in items[:3]:
                 shown = {k: v for k, v in doc.items() if v is not None and k != "event.dataset"}
-                lines.append("  " + " | ".join(f"{k}={render_cell(v)}" for k, v in shown.items()))
+                lines.append(
+                    "  "
+                    + " | ".join(
+                        f"{k}={mark_untrusted(k, render_cell(v))}" for k, v in shown.items()
+                    )
+                )
         owners = sorted(
             {
                 f"host={d.get('host.name')} process={d.get('process.name')} "

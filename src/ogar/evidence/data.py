@@ -18,6 +18,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from ogar.analytics.render import mark_untrusted
 from ogar.backends.base import Column, QueryResult
 from ogar.evidence.claims import ROW_SCAN_CAP, AllowedSet, parse_stamp
 from ogar.evidence.redact import redact_secrets
@@ -272,9 +273,13 @@ def render_data_line(data: ObservationData) -> str:
             continue
         if col.distinct == 1:
             value, count = col.top[0]
-            parts.append(f"{col.name}: {_with_host(value, data.address_map)} ×{count}")
+            shown_value = mark_untrusted(col.name, _with_host(value, data.address_map))
+            parts.append(f"{col.name}: {shown_value} ×{count}")
         else:
-            shown = [_with_host(v, data.address_map) for v, _ in col.top[:_LINE_COLUMNS_TOP]]
+            shown = [
+                mark_untrusted(col.name, _with_host(v, data.address_map))
+                for v, _ in col.top[:_LINE_COLUMNS_TOP]
+            ]
             more = ", …" if col.distinct > len(shown) else ""
             parts.append(f"{col.name}: {col.distinct} distinct ({', '.join(shown)}{more})")
     for group in data.aggregates[:_LINE_AGG_GROUPS]:
