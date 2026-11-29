@@ -959,11 +959,16 @@ def build_worker_tools(ctx: WorkerContext, profile: str) -> list[Tool]:
 
     async def beacon_stats(args: BeaconArgs) -> str:
         src = await ctx.pick_source(_dataset(args.dataset), _src(args))
+        known = await ctx.fields(src)
+        role_fields = [name for name in ("event.action", "event.code") if name in known]
+        kept = ", ".join(
+            ["@timestamp", "source.ip", "destination.ip", "destination.port", *role_fields]
+        )
         where = f" AND ({args.where})" if args.where else ""
         targets = ctx.from_for(src)
         text = (
             f"FROM {targets} | WHERE event.dataset == {_quote(_dataset(args.dataset))}{where} "
-            "| KEEP @timestamp, source.ip, destination.ip, destination.port | SORT @timestamp ASC"
+            f"| KEEP {kept} | SORT @timestamp ASC"
         )
         if args.where:  # a free-text condition exists only in ES|QL
             if await ctx.uses_search(src, targets):
@@ -985,7 +990,7 @@ def build_worker_tools(ctx: WorkerContext, profile: str) -> list[Tool]:
                     Filter(field="source.ip", op="exists"),
                     Filter(field="destination.ip", op="exists"),
                 ],
-                show=["source.ip", "destination.ip", "destination.port"],
+                show=["source.ip", "destination.ip", "destination.port", *role_fields],
                 sort=("@timestamp", "asc"),
                 limit=ctx.operation.scope.limits.max_rows_analytics,
             )
@@ -999,28 +1004,33 @@ def build_worker_tools(ctx: WorkerContext, profile: str) -> list[Tool]:
             )
         columns, rows = ctx.rows(outcome)
         idx = {name: i for i, name in enumerate(columns)}
+
+        def _cell(row: list[Any], name: str) -> Any:
+            return row[idx[name]] if name in idx else None
+
         events = [
             (
                 r[idx["@timestamp"]],
                 str(r[idx["source.ip"]]),
                 str(r[idx["destination.ip"]]),
                 r[idx["destination.port"]],
+                primitives.event_role(_cell(r, "event.action"), _cell(r, "event.code")),
             )
             for r in rows
             if r[idx["source.ip"]] and r[idx["destination.ip"]]
         ]
-        found = primitives.beacon_stats(events)  # type: ignore[arg-type]
+        found = primitives.beacon_stats(events)
         head = (
             f"ledger_id: {short_id(outcome.ledger_id)}{ctx.label(src)} | "
-            f"connections analysed: {len(events)}"
+            f"{primitives.beacon_head(len(events), found)}"
         )
         if outcome.summary and outcome.summary.truncated:
             head += " (TRUNCATED: narrow with `where`)"
         ctx.note_analytic(
             short_id(outcome.ledger_id),
-            [f"connections analysed: {len(events)}"]
+            [primitives.beacon_head(len(events), found)]
             + [
-                f"{c.source} -> {c.destination}:{c.port} conns={c.connections} "
+                f"{c.source} -> {c.destination}:{c.port} {primitives.beacon_count(c)} "
                 f"median_interval={c.median_interval_s}s jitter_cv={c.jitter_cv} "
                 f"over={c.duration_s}s score={c.score}"
                 for c in found
@@ -1030,7 +1040,8 @@ def build_worker_tools(ctx: WorkerContext, profile: str) -> list[Tool]:
             return head + "\nno source/destination pair with >= 8 connections"
         lines = [head, "score 0..1 (1 = perfectly regular and persistent):"]
         lines += [
-            f"  score={c.score} {c.source} -> {c.destination}:{c.port} conns={c.connections} "
+            f"  score={c.score} {c.source} -> {c.destination}:{c.port} "
+            f"{primitives.beacon_count(c)} "
             f"median_interval={c.median_interval_s}s jitter_cv={c.jitter_cv} "
             f"over={c.duration_s}s"
             for c in found

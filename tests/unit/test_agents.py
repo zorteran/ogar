@@ -128,6 +128,98 @@ def test_beacon_stats_ranks_regular_traffic_first() -> None:
     assert found[1].score < 0.5
 
 
+def test_beacon_stats_counts_a_connect_and_its_disconnect_as_one_session() -> None:
+    """62 connection attempts and 61 disconnects are 62 sessions, about 68 s apart."""
+    events: list[tuple[Any, ...]] = []
+    for i in range(62):
+        start = T0 + timedelta(seconds=68 * i)
+        events.append((start.isoformat(), "192.0.2.10", "192.0.2.20", 3389, "start"))
+        if i < 61:
+            events.append(
+                (
+                    (start + timedelta(seconds=1)).isoformat(),
+                    "192.0.2.10",
+                    "192.0.2.20",
+                    3389,
+                    "end",
+                )
+            )
+    (found,) = primitives.beacon_stats(events)
+    assert found.connections == 62 and found.events == 123
+    assert 67 < found.median_interval_s < 69
+    assert primitives.beacon_count(found) == "sessions=62 events=123"
+    assert "counts below are sessions" in primitives.beacon_head(123, [found])
+
+
+def test_event_role_pairs_logon_with_logoff_and_leaves_a_zeek_row_alone() -> None:
+    assert primitives.event_role("connection-attempt", None) == "start"
+    assert primitives.event_role("rdp_disconnect", None) == "end"
+    assert primitives.event_role(None, 4624) == "start"
+    assert primitives.event_role(None, "4634") == "end"
+    assert primitives.event_role("SF", None) == "event"
+
+
+async def test_beacon_tool_tells_the_model_the_session_count(
+    deps: Deps, operation: Operation
+) -> None:
+    from ogar.agents.worker_tools import BeaconArgs, WorkerContext, build_worker_tools
+    from ogar.backends.memory import MemorySiemBackend
+    from ogar.discovery.job import run_discovery
+    from ogar.domain.models import SYSTEM
+
+    docs: list[dict[str, Any]] = []
+    for i in range(62):
+        start = T0 + timedelta(seconds=68 * i)
+        docs.append(
+            {
+                "@timestamp": start.isoformat(),
+                "event.dataset": "zeek.connection",
+                "event.action": "connection-attempt",
+                "source.ip": "192.0.2.10",
+                "destination.ip": "192.0.2.20",
+                "destination.port": 3389,
+            }
+        )
+        if i < 61:
+            docs.append(
+                {
+                    "@timestamp": (start + timedelta(seconds=1)).isoformat(),
+                    "event.dataset": "zeek.connection",
+                    "event.action": "disconnect",
+                    "source.ip": "192.0.2.10",
+                    "destination.ip": "192.0.2.20",
+                    "destination.port": 3389,
+                }
+            )
+    backend = deps.query.backends()[0]
+    assert isinstance(backend, MemorySiemBackend)
+    backend.indices["logs-zeek.connection-default"] = docs
+    await run_discovery(deps.sessions, backend, operation, actor=SYSTEM)
+    mission = await deps.hunt.create_mission(
+        operation, title="rdp", input_text="Look for RDP sessions.", actor=ANALYST
+    )
+    hyp_id, _ = await deps.hunt.add_hypothesis(
+        mission.id,
+        statement="If RDP beaconing happens, port 3389 is regular",
+        technique_ids=[],
+        data_sources=["zeek.connection"],
+        actor=ANALYST,
+    )
+    intent_id = await deps.hunt.add_intent(
+        mission.id,
+        hypothesis_ref=short(hyp_id),
+        description="time the sessions",
+        profile="network",
+        actor=ANALYST,
+    )
+    ctx = WorkerContext(deps, operation, mission.id, intent_id)
+    tool = next(t for t in build_worker_tools(ctx, "network") if t.name == "beacon_stats")
+    out = await tool.handler(BeaconArgs(dataset="zeek.connection"))
+    assert "sessions=62 events=123" in out
+    assert "median_interval=68" in out
+    assert "counts below are sessions" in out
+
+
 def test_dns_stats_flags_tunnelling_like_domains() -> None:
     import random
 

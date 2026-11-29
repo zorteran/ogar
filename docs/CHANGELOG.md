@@ -8,6 +8,17 @@ Testy: 277 jednostkowych/kontraktowych/architektury + 22 integracyjne; ruff i my
 Legenda weryfikacji: **LAB** = sprawdzone na labie z prawdziwym modelem i prawdziwymi usługami;
 **TEST** = tylko testy automatyczne (mock LLM / atrapa API).
 
+## Po recenzji platformy: sesje RDP, nie zdarzenia — 2026-11-29
+
+- **`beacon_stats` paruje początek sesji z końcem.** Logowanie Windows (4624, 4625) z
+  wylogowaniem (4634, 4647) oraz akcja „connect / attempt” z „disconnect / logoff” są jedną
+  sesją. Liczba i odstęp, które widzi model, liczą sesje. Wiersz Zeeka bez takiej pary
+  zostaje jednym połączeniem. 62 próby i 61 rozłączeń dają 62 sesje co ok. 68 s, nie 123
+  zdarzenia co ok. 34 s.
+
+**TEST:** para próba+rozłączenie, kody 4624/4634, wiersz bez roli bez zmian. Na labie
+niepowtarzane.
+
 ## Po recenzji platformy: populacja zlecenia — 2026-11-29
 
 Decyzja: [ADR-030](adr/ADR-030-populacja-zlecenia.md).

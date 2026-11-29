@@ -31,6 +31,9 @@ class BeaconCandidate(BaseModel):
     destination: str
     port: int | None
     connections: int
+    #: raw rows in the group; greater than ``connections`` when connect/logon rows were paired
+    #: with disconnect/logoff rows and ``connections`` is the session count
+    events: int = 0
     duration_s: float
     median_interval_s: float
     mean_interval_s: float
@@ -39,21 +42,68 @@ class BeaconCandidate(BaseModel):
     score: float  # 0..1, higher = more beacon-like
 
 
+_START_CODES = frozenset({"4624", "4625"})
+_END_CODES = frozenset({"4634", "4647"})
+_END_WORDS = ("disconnect", "logoff", "log off", "logged off", "session end")
+_START_WORDS = ("connect", "logon", "log on", "logged in", "attempt", "session start")
+
+
+def event_role(action: Any, code: Any) -> str:
+    """``start`` or ``end`` of a session, or ``event`` when the row is one observation.
+
+    Windows logon (4624, 4625) and logoff (4634, 4647), and an action whose words say
+    connect/attempt or disconnect/logoff. Anything else, including a Zeek connection state,
+    stays one event: those datasets already store one row per connection.
+    """
+    code_n = "" if code is None else str(code).strip()
+    if code_n.endswith(".0"):
+        code_n = code_n[:-2]
+    if code_n in _START_CODES:
+        return "start"
+    if code_n in _END_CODES:
+        return "end"
+    text = "" if action is None else str(action).lower().replace("_", " ").replace("-", " ")
+    if any(word in text for word in _END_WORDS):
+        return "end"
+    if any(word in text for word in _START_WORDS):
+        return "start"
+    return "event"
+
+
+def _session_times(points: list[tuple[float, str]]) -> tuple[list[float], int]:
+    """Timestamps that define the cadence, and the raw row count.
+
+    When the group has both session starts and ends, a session is a start (an end only
+    closes it). Intervals are then between sessions, not between the two rows of one session.
+    """
+    roles = {role for _, role in points}
+    if "start" in roles and "end" in roles:
+        return [ts for ts, role in points if role != "end"], len(points)
+    return [ts for ts, _ in points], len(points)
+
+
 def beacon_stats(
-    events: list[tuple[Any, str, str, int | None]], *, min_connections: int = 8, top: int = 15
+    events: list[tuple[Any, ...]], *, min_connections: int = 8, top: int = 15
 ) -> list[BeaconCandidate]:
     """Score (source, destination, port) triples by how regular their connection timing is.
 
     Score = regularity x persistence: regularity is ``1 - MAD/median`` of the inter-arrival
     times (robust to a few missed check-ins), persistence saturates at 30 connections.
+    A fifth tuple element ``start`` or ``end`` pairs a connect/logon with its disconnect/logoff
+    so the count and the interval are about sessions, not about both rows of one session.
     """
-    groups: dict[tuple[str, str, int | None], list[float]] = defaultdict(list)
-    for ts, src, dst, port in events:
+    groups: dict[tuple[str, str, int | None], list[tuple[float, str]]] = defaultdict(list)
+    for item in events:
+        ts, src, dst, port = item[0], str(item[1]), str(item[2]), item[3]
+        role = str(item[4]) if len(item) > 4 else "event"
         parsed = parse_ts(ts)
         if parsed is not None and src and dst:
-            groups[(src, dst, port)].append(parsed.timestamp())
+            groups[(src, dst, None if port is None else int(port))].append(
+                (parsed.timestamp(), role)
+            )
     out: list[BeaconCandidate] = []
-    for (src, dst, port), stamps in groups.items():
+    for (src, dst, port), points in groups.items():
+        stamps, raw = _session_times(points)
         if len(stamps) < min_connections:
             continue
         stamps.sort()
@@ -73,6 +123,7 @@ def beacon_stats(
                 destination=dst,
                 port=port,
                 connections=len(stamps),
+                events=raw,
                 duration_s=round(stamps[-1] - stamps[0], 1),
                 median_interval_s=round(median, 2),
                 mean_interval_s=round(mean, 2),
@@ -83,6 +134,22 @@ def beacon_stats(
         )
     out.sort(key=lambda c: (-c.score, -c.connections))
     return out[:top]
+
+
+def beacon_count(candidate: BeaconCandidate) -> str:
+    """The count the model should read: sessions when rows were paired, otherwise connections."""
+    if candidate.events not in (0, candidate.connections):
+        return f"sessions={candidate.connections} events={candidate.events}"
+    return f"conns={candidate.connections}"
+
+
+def beacon_head(n_events: int, found: list[BeaconCandidate]) -> str:
+    if any(c.events not in (0, c.connections) for c in found):
+        return (
+            f"events analysed: {n_events} | counts below are sessions "
+            "(a connect or logon paired with its disconnect or logoff), not events"
+        )
+    return f"connections analysed: {n_events}"
 
 
 # ------------------------------------------------------------------ DNS
