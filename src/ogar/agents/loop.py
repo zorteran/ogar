@@ -15,11 +15,24 @@ from typing import Any
 
 from pydantic import BaseModel, ValidationError
 
-from ogar.llm.client import LLMClient, Message
+from ogar.llm.client import LLMClient, Message, ToolCall
 
 MAX_TOOL_RESULT_CHARS = 6000
 ELIDED = "[older tool result elided to save context]"
 KEEP_RECENT_RESULTS = 3
+
+
+def _tool_call_message(call: ToolCall) -> dict[str, Any]:
+    """The assistant tool call we send back. ``extra_content`` is whatever the endpoint
+    attached (a Gemini thought signature); the next turn is rejected without it."""
+    message: dict[str, Any] = {
+        "id": call.id,
+        "type": "function",
+        "function": {"name": call.name, "arguments": call.arguments},
+    }
+    if call.extra_content:
+        message["extra_content"] = call.extra_content
+    return message
 
 
 class ToolError(Exception):
@@ -156,14 +169,7 @@ async def run_agent(
             {
                 "role": "assistant",
                 "content": response.content,
-                "tool_calls": [
-                    {
-                        "id": c.id,
-                        "type": "function",
-                        "function": {"name": c.name, "arguments": c.arguments},
-                    }
-                    for c in response.tool_calls
-                ],
+                "tool_calls": [_tool_call_message(c) for c in response.tool_calls],
             }
         )
         terminal_hit: str | None = None

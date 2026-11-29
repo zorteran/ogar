@@ -544,6 +544,66 @@ async def test_findings_about_the_same_entities_are_merged(
 # ------------------------------------------------------------------ cached tokens
 
 
+def test_client_keeps_tool_call_extra_content() -> None:
+    parsed = OpenAIChatClient._parse(
+        {
+            "choices": [
+                {
+                    "message": {
+                        "tool_calls": [
+                            {
+                                "id": "c1",
+                                "function": {"name": "ping", "arguments": "{}"},
+                                "extra_content": {"google": {"thought_signature": "sig"}},
+                            }
+                        ]
+                    }
+                }
+            ]
+        }
+    )
+    assert parsed.tool_calls[0].extra_content == {"google": {"thought_signature": "sig"}}
+    bare = OpenAIChatClient._parse(
+        {
+            "choices": [
+                {"message": {"tool_calls": [{"function": {"name": "ping", "arguments": "{}"}}]}}
+            ]
+        }
+    )
+    assert bare.tool_calls[0].extra_content is None
+
+
+async def test_loop_echoes_tool_call_extra_content() -> None:
+    seen: dict[str, Any] = {}
+
+    async def noop(args: AddArgs) -> str:
+        return "ok"
+
+    def answer(messages: list[Message], tools: list[dict[str, Any]]) -> LLMResponse:
+        for message in messages:
+            calls = message.get("tool_calls")
+            if message.get("role") == "assistant" and isinstance(calls, list):
+                seen["calls"] = calls
+        if any(message.get("role") == "tool" for message in messages):
+            return call("finish", a=2, b=2)
+        response = call("noop", a=1, b=1)
+        response.tool_calls[0].extra_content = {"google": {"thought_signature": "sig"}}
+        return response
+
+    await run_agent(
+        ScriptedLLM(answer),
+        model="m",
+        system="s",
+        user="u",
+        tools=[
+            Tool("noop", "noop", AddArgs, noop),
+            Tool("finish", "finish", AddArgs, noop, terminal=True),
+        ],
+    )
+    assert seen["calls"][0]["extra_content"] == {"google": {"thought_signature": "sig"}}
+    assert seen["calls"][0]["function"]["name"] == "noop"
+
+
 @pytest.mark.parametrize(
     ("usage", "expected"),
     [

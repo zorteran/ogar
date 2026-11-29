@@ -33,6 +33,10 @@ wymaganego pola obejścia, jednej poprawki i szkicu przy drugim tym samym błęd
 kandydat `ef51b89e` nie był liczony ponownie: bramki działają przy tworzeniu kandydata, a
 nowego kandydata nie składa się bez modelu.
 
+Klient czatu oddaje z powrotem `extra_content` przy wywołaniu narzędzia. Bez tego drugi
+krok pętli pada na końcówce, która tego bloku wymaga (podpis myśli Gemini). Pole jest
+puste, gdy końcówka go nie przysłała.
+
 ## Po recenzji platformy, pkt 9: pomiar powtarzalności — 2026-11-29
 
 Decyzja: [ADR-027](adr/ADR-027-pomiar-powtarzalnosci.md).

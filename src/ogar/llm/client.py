@@ -37,6 +37,9 @@ class ToolCall(BaseModel):
     id: str
     name: str
     arguments: str  # raw JSON text exactly as the model produced it
+    #: opaque provider block (Gemini ``extra_content``). Echoed on the next turn; dropped
+    #: when the endpoint did not send one.
+    extra_content: dict[str, Any] | None = None
 
 
 class LLMResponse(BaseModel):
@@ -131,11 +134,13 @@ class OpenAIChatClient:
         for i, raw in enumerate(message.get("tool_calls") or []):
             fn = raw.get("function") or {}
             args = fn.get("arguments", "")
+            extra = raw.get("extra_content")
             calls.append(
                 ToolCall(
                     id=raw.get("id") or f"call_{i}",
                     name=fn.get("name", ""),
                     arguments=args if isinstance(args, str) else json.dumps(args),
+                    extra_content=extra if isinstance(extra, dict) else None,
                 )
             )
         usage = data.get("usage") or {}
