@@ -265,6 +265,31 @@ async def _mission(deps: Deps, operation: Operation) -> uuid.UUID:
 # ------------------------------------------------------------------ hunt-graph rules
 
 
+async def test_a_hypothesis_statement_cannot_contain_chinese(
+    deps: Deps, operation: Operation
+) -> None:
+    mission_id = await _mission(deps, operation)
+    with pytest.raises(HuntError, match="Chinese"):
+        await deps.hunt.add_hypothesis(
+            mission_id,
+            statement="如果发生横向移动，我们将在 zeek.connection 看到流量",
+            technique_ids=[],
+            data_sources=["zeek.connection"],
+            actor=ANALYST,
+        )
+    node_id, _note = await deps.hunt.add_hypothesis(
+        mission_id,
+        statement="Jeśli jest ruch boczny, w zeek.connection zobaczymy połączenia.",
+        technique_ids=[],
+        data_sources=["zeek.connection"],
+        actor=ANALYST,
+    )
+    stored = next(
+        h for h in (await deps.hunt.snapshot(mission_id)).of("hypothesis") if h.id == node_id
+    )
+    assert stored.props["statement"].startswith("Jeśli jest ruch boczny")
+
+
 async def test_hypothesis_validation_and_missing_telemetry(
     deps: Deps, operation: Operation
 ) -> None:

@@ -3,6 +3,7 @@ hunt hypotheses for THIS environment (more only if the input names clearly separ
 
 A hypothesis has the form:
 "If [actor/technique] is active, then in [data source] we will see [observable] in [fields]."
+Write the statement in the output language. Chinese characters are refused.
 
 Rules:
 - Only use data sources from the DATA SOURCES list below, by their exact dataset name.

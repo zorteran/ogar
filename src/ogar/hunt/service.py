@@ -15,7 +15,8 @@ Every rule that must hold regardless of what a model says lives here, not in a p
   hypothesis is sent back (ADR-031);
 * a hypothesis host list cannot replace the request's population, and a ``refuted``
   verdict cannot rest on queries that only constrained ``host.name`` to part of that
-  population. The verdict records which hosts were searched (ADR-030).
+  population. The verdict records which hosts were searched (ADR-030);
+* a hypothesis statement is in the output language. Chinese characters are refused.
 
 Agents refer to nodes and ledger rows by the first 8 hex characters of their id.
 """
@@ -98,6 +99,9 @@ class VisibilityProblem:
 
 #: a dataset name (``zeek.smb``, ``endpoint.events.process``), not an ATT&CK id (``T1110.003``)
 _DATASET_TOKEN = re.compile(r"\b(?!t\d+\b)[a-z][a-z0-9_]*\.[a-z][a-z0-9_.]*\b", re.IGNORECASE)
+#: CJK ideographs. A local model sometimes writes the statement in Chinese; Polish and
+#: English (Latin, including diacritics) are the output languages.
+_CJK = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
 
 
 def _dataset_mentions(text: str) -> list[str]:
@@ -913,6 +917,12 @@ class HuntService:
         actor: Actor,
     ) -> tuple[uuid.UUID, str]:
         """Create a hypothesis. Returns ``(node_id, note for the caller)``."""
+        statement = statement.strip()
+        if _CJK.search(statement):
+            raise HuntError(
+                "the statement contains Chinese characters. Rewrite it in the output language. "
+                "Field names, dataset names and technique IDs stay as they are."
+            )
         async with self._sessions() as session, session.begin():
             mission = await self._mission(session, mission_id)
             techniques = await self._check_techniques(session, technique_ids)
@@ -955,7 +965,7 @@ class HuntService:
                 expand=mission.input_kind != "alert",
             )
             hyp = Hypothesis(
-                statement=statement.strip(),
+                statement=statement,
                 technique_ids=techniques,
                 data_sources=populated,
                 traffic=traffic,
@@ -974,8 +984,7 @@ class HuntService:
                 hyp.status = "inconclusive"
                 hyp.conclusion_reason = f"required telemetry is not available: {missing_telemetry}"
                 gap = Gap(
-                    description=f"No telemetry to test: {statement.strip()} "
-                    f"(needed: {missing_telemetry})",
+                    description=f"No telemetry to test: {statement} (needed: {missing_telemetry})",
                     missing="data_source",
                     technique_ids=techniques,
                     subject=subject,

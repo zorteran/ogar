@@ -8,6 +8,15 @@ Testy: 277 jednostkowych/kontraktowych/architektury + 22 integracyjne; ruff i my
 Legenda weryfikacji: **LAB** = sprawdzone na labie z prawdziwym modelem i prawdziwymi usługami;
 **TEST** = tylko testy automatyczne (mock LLM / atrapa API).
 
+## Po recenzji platformy: chińskie znaki w hipotezie — 2026-11-29
+
+- **Zdanie hipotezy z ideogramami CJK jest odrzucane.** Model dostaje polecenie napisania
+  go w języku wyjścia. Polski (w tym ogonki) i angielski przechodzą. Dotyczy intake, czatu
+  i każdej innej ścieżki przez `add_hypothesis`.
+
+**TEST:** zdanie po chińsku nie powstaje; zdanie po polsku jest zapisane. Na labie
+niepowtarzane.
+
 ## Po recenzji platformy: nazwa szybkiej operacji w strefie UI — 2026-11-29
 
 - **Nazwa `hunt-YYYYMMDD-HHMM` idzie przez `fmt.stamp`.** To ta sama strefa co reszta

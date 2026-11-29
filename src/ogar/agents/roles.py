@@ -56,7 +56,10 @@ MAX_INTAKE_HYPOTHESES = 4
 
 
 class ProposeHypothesisArgs(BaseModel):
-    statement: str = Field(description="If ..., then in <data source> we will see ... in <fields>.")
+    statement: str = Field(
+        description="If ..., then in <data source> we will see ... in <fields>. "
+        "In the output language. Chinese characters are refused."
+    )
     technique_ids: list[str] = Field(default_factory=list)
     data_sources: list[str] = Field(
         default_factory=list,
