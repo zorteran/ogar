@@ -76,8 +76,6 @@ odtwarzane w labie, poluzowanie reguły „wyjaśniony" jako werdyktu (jako dysp
   czeka na decyzję właściciela, patrz ADR-023.
 - Relacja „powiązane" grup alertów łączy po emulacji kilkanaście grup na host: zawęzić albo
   grupować w jeden incydent.
-- Kontekst emulacji na ustaleniu wymienia wszystkie emulacje hosta w oknie: zawęzić do techniki
-  albo do czasu zdarzeń z dowodów.
 - To samo zdarzenie Windows w dwóch zbiorach (`system.security`, `endpoint.events.security`):
   dziś tylko wskazówka w prompcie; rozważyć deduplikację w kodzie.
 - Trafność technik przypisywanych ustaleniom zależy od modelu (dziś tylko prompt).

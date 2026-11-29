@@ -327,8 +327,8 @@ async def _attach_emulation_context(
     deps: Deps, op: Operation, nodes: list[dict[str, Any]], mission_id: uuid.UUID | None = None
 ) -> None:
     """Each finding node gets ``emulation_context``: OGAR's own executed emulation runs of the
-    environment on the finding's hosts inside the mission's window. Context, never a verdict;
-    computed now, never stored."""
+    environment on the finding's hosts, inside the mission's window, for the finding's
+    technique. Context, never a verdict; computed now, never stored."""
     findings = [n for n in nodes if n["kind"] == "finding"]
     if not findings:
         return

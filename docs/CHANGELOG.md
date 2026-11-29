@@ -8,6 +8,15 @@ Testy: 277 jednostkowych/kontraktowych/architektury + 22 integracyjne; ruff i my
 Legenda weryfikacji: **LAB** = sprawdzone na labie z prawdziwym modelem i prawdziwymi usługami;
 **TEST** = tylko testy automatyczne (mock LLM / atrapa API).
 
+## Po recenzji platformy: kontekst emulacji tylko dla techniki ustalenia — 2026-11-29
+
+- **Ustalenie nie dostaje już każdej emulacji hosta z okna misji.** Zostają uruchomienia tej
+  samej techniki albo jej podtechniki (i odwrotnie). Ustalenie albo uruchomienie bez techniki
+  nie jest tak zawężane. To kontekst, nie werdykt.
+
+**TEST:** ustalenie T1059 na hoście z emulacją T1059 i T1071.001 dostaje tylko T1059; zwężenie
+okna misji nadal odcina uruchomienie sprzed okna. Na labie niepowtarzane.
+
 ## Po recenzji platformy: nazwa przycisku to jego tekst — 2026-11-29
 
 - **Etykieta dostępności nie zastępuje już tekstu na przycisku.** Pole wyboru i przełącznik

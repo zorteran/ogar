@@ -49,6 +49,19 @@ def _norm(value: str) -> str:
     return parse_ip(value) or normalise_host(value)
 
 
+def _same_technique(finding_ids: Sequence[Any], run_id: Any) -> bool:
+    """A run is context for a finding when they name the same technique, or one is the
+    other's sub-technique. A side that names none cannot be narrowed, so it still matches."""
+    run = str(run_id or "").strip().upper()
+    ids = {str(t).strip().upper() for t in finding_ids or [] if str(t).strip()}
+    if not ids or not run:
+        return True
+    for technique in ids:
+        if technique == run or technique.startswith(run + ".") or run.startswith(technique + "."):
+            return True
+    return False
+
+
 def _parse(value: Any) -> datetime | None:
     try:
         ts = datetime.fromisoformat(str(value))
@@ -136,10 +149,11 @@ async def findings_emulation_context(
     findings: Sequence[tuple[str, Mapping[str, Any], TimeRange]],
 ) -> dict[str, list[EmulationContext]]:
     """For each ``(key, finding props, mission window)``: the executed emulation actions of the
-    ENVIRONMENT (any operation in it) whose host is one of the finding's entities and whose
-    execution overlaps the window. The host matches by name, or by address through the asset
-    inventory (an asset's names and addresses are one identity). Keys without a match are
-    absent from the result."""
+    ENVIRONMENT (any operation in it) whose host is one of the finding's entities, whose
+    execution overlaps the window, and whose technique is the finding's (or its parent or
+    sub-technique). A finding or a run that names no technique is not narrowed that way.
+    The host matches by name, or by address through the asset inventory (an asset's names
+    and addresses are one identity). Keys without a match are absent from the result."""
     if not findings:
         return {}
     ops, runs, aliases = await _executed_runs(deps, environment)
@@ -148,8 +162,11 @@ async def findings_emulation_context(
         entities = {_norm(str(e)) for e in props.get("entities") or [] if str(e).strip()}
         for ident in list(entities):
             entities |= aliases.get(ident, set())
+        techniques = props.get("technique_ids") or []
         for action, started, finished, idents in runs:
             if not entities & idents or finished < window.start or started > window.end:
+                continue
+            if not _same_technique(techniques, action.params.get("technique_id")):
                 continue
             out.setdefault(key, []).append(_context_of(action, ops, started, finished))
     return out

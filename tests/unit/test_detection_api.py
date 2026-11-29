@@ -28,7 +28,7 @@ from ogar.db.models import ActionRequestRow, AuditLogRow, OperationRow
 from ogar.domain.models import Operation
 from ogar.emulation import service as emulation
 from ogar.emulation.atomics import AtomicTest, load_tests
-from ogar.emulation.context import mission_window
+from ogar.emulation.context import _same_technique, mission_window
 from ogar.knowledge.models import AssetInput, AssetKind
 from ogar.services import operations
 from tests.conftest import ANALYST, T0, make_scope
@@ -415,6 +415,14 @@ async def test_cli_operation_option_is_checked_when_given(deps: Deps, operation:
         await cli._check_operation(deps, "op-other", mission.id)
 
 
+def test_emulation_context_follows_the_technique() -> None:
+    assert _same_technique(["T1059"], "T1059.001")
+    assert _same_technique(["T1059.001"], "T1059")
+    assert not _same_technique(["T1059"], "T1071.001")
+    assert _same_technique([], "T1071.001")
+    assert _same_technique(["T1059"], None)
+
+
 async def test_findings_overlapping_ogars_own_emulation_carry_context(
     client: httpx.AsyncClient, deps: Deps, operation: Operation, tmp_path: Path
 ) -> None:
@@ -446,10 +454,12 @@ async def test_findings_overlapping_ogars_own_emulation_carry_context(
                 )
             )  # fmt: skip
 
-        def run(op_id: uuid.UUID, host: str, at: Any, **params: Any) -> ActionRequestRow:
+        def run(
+            op_id: uuid.UUID, host: str, at: Any, *, technique: str = "T1059", **params: Any
+        ) -> ActionRequestRow:
             return ActionRequestRow(
                 id=uuid.uuid4(), operation_id=op_id, kind="emulation.run", summary="s",
-                params={"host": host, "technique_id": "T1071.001", "test_name": "Beacon", **params},
+                params={"host": host, "technique_id": technique, "test_name": "Shell", **params},
                 status="executed", requested_by="human:x", classification="JAWNE",
                 result={
                     "host": host,
@@ -464,6 +474,9 @@ async def test_findings_overlapping_ogars_own_emulation_carry_context(
                 run(
                     sibling, "web-lab", T0 + timedelta(hours=2), skipped_cleanup="rm x"
                 ),  # by asset
+                run(
+                    operation.id, "lab-victim", T0 + timedelta(hours=1), technique="T1071.001"
+                ),  # same host, another technique
                 run(operation.id, "quiet-host", T0 + timedelta(hours=1)),  # other host
                 run(operation.id, "lab-victim", T0 + timedelta(days=30)),  # outside the window
                 run(foreign, "lab-victim", T0 + timedelta(hours=1)),  # other environment
@@ -486,7 +499,8 @@ async def test_findings_overlapping_ogars_own_emulation_carry_context(
         "action_id", "operation", "host", "technique_id", "test_name",
         "started_at", "finished_at", "kept_artifacts",
     }  # fmt: skip
-    assert context[0]["technique_id"] == "T1071.001" and context[0]["test_name"] == "Beacon"
+    assert context[0]["technique_id"] == "T1059" and context[0]["test_name"] == "Shell"
+    assert "T1071.001" not in {c["technique_id"] for c in context}
 
     listed = (await client.get(f"/api/operations/{operation.id}/findings")).json()
     assert [c["host"] for c in listed[0]["emulation_context"]] == ["lab-victim", "web-lab"]
@@ -506,5 +520,5 @@ async def test_findings_overlapping_ogars_own_emulation_carry_context(
     )
 
     report = await build_report(deps, operation, mission.id)
-    assert "OGAR emulation context: T1071.001 'Beacon' on `web-lab`" in report
+    assert "OGAR emulation context: T1059 'Shell' on `web-lab`" in report
     assert "context only, not a verdict" in report
