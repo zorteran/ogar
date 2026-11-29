@@ -13,6 +13,27 @@ BUILTIN = Path(__file__).parent / "builtin.yaml"
 _ARG = re.compile(r"#\{([A-Za-z0-9_]+)\}")
 #: characters that would let an argument value break out of the command it is placed in
 _UNSAFE = re.compile(r"[;&|`$<>\n\r\\\"']")
+#: a command that retrieves a script or file. A curl/wget whose body is thrown away
+#: (``-o /dev/null``) is a beacon, not a download, and is removed before the check.
+_FETCH = re.compile(
+    r"(?i)("
+    r"invoke-webrequest|\biwr\b|invoke-restmethod|\birm\b|"
+    r"downloadstring|downloadfile|downloaddata|"
+    r"net\.webclient|"
+    r"start-bitstransfer|\bbitsadmin\b|"
+    r"certutil(?:\.exe)?\s+[^\n;]*-urlcache|"
+    r"\bcurl\b|\bwget\b"
+    r")"
+)
+_DISCARDED = re.compile(r"(?i)\b(curl|wget)\b[^\n;|&]*?(?:--output|-o|-O)\s+/dev/null\b[^\n;|&]*")
+
+
+def _command_fetches(text: str) -> bool:
+    """True when ``text`` downloads a script or file. A request that only discards the body
+    (the built-in beacon) does not count."""
+    if not text:
+        return False
+    return bool(_FETCH.search(_DISCARDED.sub(" ", text)))
 
 
 class Dependency(BaseModel):
@@ -42,6 +63,15 @@ class AtomicTest(BaseModel):
     @property
     def has_prerequisites(self) -> bool:
         return bool(self.dependencies)
+
+    @property
+    def fetches_remote(self) -> bool:
+        """The executor command, which runs after approval, or a prerequisite install step
+        downloads a script or file. The install step is never executed; the mark tells the
+        approver the lab host will not have that file."""
+        if _command_fetches(self.command):
+            return True
+        return any(_command_fetches(d.get_prereq_command) for d in self.dependencies)
 
     def render_prerequisites(self, overrides: dict[str, str] | None = None) -> list[dict[str, str]]:
         """What the approver must know the test relies on: each prerequisite's description and

@@ -201,6 +201,7 @@ function emulationDialog(ctx, entry, techniqueIds) {
         h("h3", { class: "title" }, t("detections.emu_selected", { name: test.name })),
         test.elevation_required && !options.elevation_allowed ? ui.note(t("detections.emu_elevation_blocked"), "red", "cross") : null,
         test.has_prerequisites ? ui.note(t("detections.emu_prereq"), "amber", "warning") : null,
+        test.fetches_remote ? ui.note(t("detections.emu_fetches_note"), "amber", "warning") : null,
         fitting.length ? null : ui.note(t("detections.emu_no_fitting_host"), "amber", "warning"),
         ui.field(t("detections.emu_host"), hostSelect),
         inputs.length ? h("div", { class: "col", style: { gap: "8px" } }, h("h3", { class: "title" }, t("detections.emu_arguments")), inputs) : h("div", { class: "faint" }, t("detections.emu_no_arguments")),
@@ -219,8 +220,10 @@ function emulationDialog(ctx, entry, techniqueIds) {
         h("span", { class: "row wrapping" }, h("strong", { class: "wrap" }, test.name), ui.technique(test.technique_id, ctx.op.name)),
         h("span", { class: "row wrapping faint" }, list(test.platforms).map((p) => h("span", { class: "chip" }, p)), h("span", { class: "chip mono" }, test.executor || "–"),
           test.elevation_required ? ui.tag(t("detections.emu_elevation"), "amber", "lock") : null,
-          test.has_prerequisites ? ui.tag(t("detections.emu_has_prereq"), "amber", "warning") : null)), {
-        type: "radio", name: "emu-test", value: test.guid, style: { "align-items": "flex-start" }, ariaLabel: `${test.name} (${test.technique_id})`,
+          test.has_prerequisites ? ui.tag(t("detections.emu_has_prereq"), "amber", "warning") : null,
+          test.fetches_remote ? ui.tag(t("detections.emu_fetches"), "amber", "warning") : null)), {
+        type: "radio", name: "emu-test", value: test.guid, style: { "align-items": "flex-start" },
+        ariaLabel: [test.name, `(${test.technique_id})`, test.has_prerequisites ? t("detections.emu_has_prereq") : "", test.fetches_remote ? t("detections.emu_fetches") : ""].filter(Boolean).join(" "),
         checked: chosen.test === test.guid, onchange: () => { chosen.test = test.guid; paintForm(); },
       })) : h("div", { class: "muted" }, t("detections.emu_no_tests")));
     };

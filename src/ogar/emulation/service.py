@@ -134,6 +134,7 @@ def _check_elevation(settings: Settings, test: AtomicTest) -> None:
 
 
 PREREQ_FLAG = " - HAS PREREQUISITES NOT RUN BY OGAR"
+FETCH_FLAG = " - DOWNLOADS FROM THE INTERNET"
 
 
 def _prerequisites(test: AtomicTest, arguments: dict[str, str] | None) -> dict[str, Any]:
@@ -182,6 +183,7 @@ async def request_scenario(
         summary=f"Scenario: {test.technique_id} '{test.name}' on lab host {host.name}"
         + (" - NO CLEANUP, artifacts stay on the host" if keep_artifacts and cleanup else "")
         + (PREREQ_FLAG if test.has_prerequisites else "")
+        + (FETCH_FLAG if test.fetches_remote else "")
         + (f" ({note.strip()[:120]})" if note.strip() else ""),
         params={
             "host": host.name,
@@ -193,6 +195,7 @@ async def request_scenario(
             "test_guid": test.guid,
             "technique_id": test.technique_id,
             "scenario": True,
+            "fetches_remote": test.fetches_remote,
             **_prerequisites(test, arguments),
         },
         actor=actor,
@@ -234,7 +237,8 @@ async def request_emulation(
         kind=EMULATION_RUN,
         summary=f"Emulate {test.technique_id} '{test.name}' on lab host {host.name} "
         f"to validate detection '{candidate.props['title']}'"
-        + (PREREQ_FLAG if test.has_prerequisites else ""),
+        + (PREREQ_FLAG if test.has_prerequisites else "")
+        + (FETCH_FLAG if test.fetches_remote else ""),
         params={
             "host": host.name,
             "executor": test.executor,
@@ -245,6 +249,7 @@ async def request_emulation(
             "technique_id": test.technique_id,
             "candidate": str(candidate.id),
             "mission": str(mission_id),
+            "fetches_remote": test.fetches_remote,
             **_prerequisites(test, arguments),
         },
         actor=actor,

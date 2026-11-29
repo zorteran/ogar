@@ -124,6 +124,7 @@ def _emulation(params: dict[str, Any]) -> dict[str, Any]:
         "cleanup_note": note,
         "prerequisites": params.get("prerequisites") or [],
         "has_prerequisites": bool(params.get("prerequisites")),
+        "fetches_remote": bool(params.get("fetches_remote")),
         "scenario": bool(params.get("scenario")),
     }
 

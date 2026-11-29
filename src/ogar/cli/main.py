@@ -2098,8 +2098,9 @@ def emulation_tests(
 ) -> None:
     """Available emulation tests (built-in lab set + offline Atomic Red Team) and allowed hosts.
 
-    A test marked `prereq` has prerequisites OGAR does not run (their install steps download
-    from the internet): prepare the host yourself or pick a self-contained test."""
+    A test marked `prereq` has prerequisites OGAR does not run. A test marked `fetch` downloads
+    a script or file from the internet (the executor command, or an install step OGAR does not
+    run): on an air-gapped lab that file has to already be on the host."""
     settings = load_settings(config)
 
     async def check() -> Operation | None:
@@ -2121,7 +2122,8 @@ def emulation_tests(
             continue
         typer.echo(
             f"{test.guid[:8]}  {test.technique_id:10} {','.join(test.platforms):14} "
-            f"{'prereq' if test.has_prerequisites else '-':7} {test.name}"
+            f"{'prereq' if test.has_prerequisites else '-':7} "
+            f"{'fetch' if test.fetches_remote else '-':5} {test.name}"
         )
 
 

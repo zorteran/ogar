@@ -8,6 +8,17 @@ Testy: 277 jednostkowych/kontraktowych/architektury + 22 integracyjne; ruff i my
 Legenda weryfikacji: **LAB** = sprawdzone na labie z prawdziwym modelem i prawdziwymi usługami;
 **TEST** = tylko testy automatyczne (mock LLM / atrapa API).
 
+## Po recenzji platformy: test Atomic pobierający z internetu — 2026-11-29
+
+- **Test, który pobiera skrypt lub plik, jest oznaczony.** Dotyczy polecenia, które OGAR
+  uruchamia po zatwierdzeniu, oraz kroku instalacyjnego, którego OGAR nie uruchamia. Lista
+  testów, terminal (`fetch`) i zgłoszenie w bramce mówią o tym wprost. Żądanie, które
+  wyrzuca treść (`curl -o /dev/null`, wbudowany beacon), oznaczenia nie dostaje.
+
+**TEST:** polecenie z `DownloadString` jest oznaczone; beacon i wbudowany zestaw nie;
+test z krokiem `curl -o plik` ma znacznik w API, w podglądzie akcji i w `ogar emulation tests`.
+Na labie niepowtarzane.
+
 ## Po recenzji platformy: chińskie znaki w hipotezie — 2026-11-29
 
 - **Zdanie hipotezy z ideogramami CJK jest odrzucane.** Model dostaje polecenie napisania

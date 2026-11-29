@@ -2188,6 +2188,7 @@ async def emulation_tests(
                 "executor": test.executor,
                 "elevation_required": test.elevation_required,
                 "has_prerequisites": test.has_prerequisites,
+                "fetches_remote": test.fetches_remote,
                 "arguments": [
                     {
                         "name": name,

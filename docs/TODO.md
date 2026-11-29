@@ -66,7 +66,7 @@ przenosimy do `CHANGELOG.md` i usuwamy stąd.
 - Indeks literałów z paczki Atomic do rozpoznawania śladów emulacji jest wyłączony (szum:
   „System32"); wymaga ostrzejszych kryteriów.
 
-- Testy Atomic pobierające skrypt z internetu bez oznaczenia; etykiety dostępności przycisków.
+- Etykiety dostępności przycisków różne od widocznego tekstu.
 
 **Wstrzymane do czasu punktów 1–5 (rada recenzenta, przyjęta):** nowe ekrany i udogodnienia
 (w tym zatwierdzanie wsadowe poniżej), kolejne rodzaje raportów, nowe playbooki pod techniki

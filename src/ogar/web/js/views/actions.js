@@ -155,9 +155,10 @@ function repoPreview(p) {
 function emulationPreview(ctx, p) {
   const prereqs = list(p.prerequisites);
   return [
-    p.cleanup_skipped || p.has_prerequisites
+    p.cleanup_skipped || p.has_prerequisites || p.fetches_remote
       ? ui.note([
         p.has_prerequisites ? h("div", {}, h("strong", {}, t("actions.pv.warn_prereq"))) : null,
+        p.fetches_remote ? h("div", {}, h("strong", {}, t("actions.pv.warn_fetch"))) : null,
         p.cleanup_skipped ? h("div", {}, h("strong", {}, t("actions.pv.warn_cleanup")), p.cleanup_note ? [" ", h("span", { class: "mono wrap" }, p.cleanup_note)] : null) : null,
       ], "amber", "warning") : null,
     ui.kv([
