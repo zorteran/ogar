@@ -30,8 +30,6 @@ przenosimy do `CHANGELOG.md` i usuwamy stąd.
    połączenia (20/20 bez werdyktu). Darmowy Gemini tego dnia odpowiadał, ale intake zamykał
    hipotezę luką bez ani jednego zapytania (`flash-lite`, Gemma 4 31B, `3.5-flash`); zestawu
    × 5 nie było. Operacja `eval-2026-11-29`.
-10. Test skali na odtworzonych danych kilkuset hostów: co gubią streszczenia top-N i limit
-    1000 wierszy. (L)
 
 **Później**
 

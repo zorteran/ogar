@@ -8,6 +8,22 @@ Testy: 277 jednostkowych/kontraktowych/architektury + 22 integracyjne; ruff i my
 Legenda weryfikacji: **LAB** = sprawdzone na labie z prawdziwym modelem i prawdziwymi usługami;
 **TEST** = tylko testy automatyczne (mock LLM / atrapa API).
 
+## Po recenzji platformy, pkt 10: co gubi streszczenie — 2026-11-29
+
+Pomiar na atrapie, bez labu i bez modelu. 400 hostów (`h-000`…`h-399`), 13 400 zdarzeń:
+pierwsze 20 hostów po 100 zdarzeń, pozostałe 380 po 30. Kolejność jak w indeksie.
+
+- **Zapytanie (limit 1000).** Zostaje 1000 wierszy, dokładnie 10 pierwszych hostów. 390
+  hostów nie wchodzi do streszczenia, więc model widzi „10 distinct”, nie 400, i nie widzi
+  liczby 13 400. Z tych 10 nazw w tekście są trzy najczęstsze (`h-000`…`h-002`); reszta
+  jest tylko w liczniku kardynalności. 15 wierszy próbki to sam `h-000`.
+- **Analityka (limit 10 000).** Zostaje 10 000 wierszy: 287 hostów (ostatni ucięty, 20 z 30
+  zdarzeń), 113 poza wynikiem. Tekst znowu podaje trzy nazwy i „287 distinct”.
+
+Profil kolumny trzyma 5 najczęstszych wartości, tekst dla modelu pokazuje 3.
+
+**TEST:** oba limity, zestaw nazw w tekście, kardynalność. Do labu tych hostów nie ładowano.
+
 ## Po recenzji platformy: treść logów jako dane — 2026-11-29
 
 - **Linie poleceń i nazwy DNS** w tekście dla modelu są w znacznikach `[[data]]` …
