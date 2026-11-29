@@ -8,6 +8,15 @@ Testy: 277 jednostkowych/kontraktowych/architektury + 22 integracyjne; ruff i my
 Legenda weryfikacji: **LAB** = sprawdzone na labie z prawdziwym modelem i prawdziwymi usługami;
 **TEST** = tylko testy automatyczne (mock LLM / atrapa API).
 
+## Po recenzji platformy: nazwa przycisku to jego tekst — 2026-11-29
+
+- **Etykieta dostępności nie zastępuje już tekstu na przycisku.** Pole wyboru i przełącznik
+  biorą nazwę z widocznej etykiety (razem z wartością pola w środku). Karta hipotezy, intencji,
+  ustalenia i węzeł grafu są nazywane swoją treścią. Przycisk strefy czasu w pasku mówi to,
+  co pokazuje (np. `UTC`), a dłuższe wyjaśnienie zostaje w podpowiedzi.
+
+**TEST:** źródła UI nie nadają tym przyciskom osobnej etykiety. Na labie niepowtarzane.
+
 ## Po recenzji platformy: test Atomic pobierający z internetu — 2026-11-29
 
 - **Test, który pobiera skrypt lub plik, jest oznaczony.** Dotyczy polecenia, które OGAR

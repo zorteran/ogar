@@ -66,8 +66,6 @@ przenosimy do `CHANGELOG.md` i usuwamy stąd.
 - Indeks literałów z paczki Atomic do rozpoznawania śladów emulacji jest wyłączony (szum:
   „System32"); wymaga ostrzejszych kryteriów.
 
-- Etykiety dostępności przycisków różne od widocznego tekstu.
-
 **Wstrzymane do czasu punktów 1–5 (rada recenzenta, przyjęta):** nowe ekrany i udogodnienia
 (w tym zatwierdzanie wsadowe poniżej), kolejne rodzaje raportów, nowe playbooki pod techniki
 odtwarzane w labie, poluzowanie reguły „wyjaśniony" jako werdyktu (jako dyspozycja odsiewu weszło w ADR-026), triage alertów w cronie.

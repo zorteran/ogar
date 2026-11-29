@@ -329,14 +329,39 @@ export function field(label, control, help) {
 
 let controlSeq = 0;
 
-/** Checkbox (or radio: ``type: "radio"``) whose label is tied to it by id, so it has an
- *  accessible name. ``label`` is text or nodes; with nodes pass ``ariaLabel`` as the name. */
+/** Text a control shows, skipping decorative icons. A nested field contributes its value, so a
+ *  radio that reads "last 24 hours" is named that, not a shorter phrase passed beside it. */
+function shownText(node) {
+  if (!node) return "";
+  if (node.nodeType === Node.TEXT_NODE) return node.textContent || "";
+  if (node.nodeType !== Node.ELEMENT_NODE || node.getAttribute("aria-hidden") === "true") return "";
+  if (node.matches("input, textarea")) return ` ${node.value || ""} `;
+  if (node.matches("select")) {
+    const option = node.selectedOptions && node.selectedOptions[0];
+    return option ? ` ${option.textContent || ""} ` : "";
+  }
+  let text = "";
+  for (const child of node.childNodes) text += shownText(child);
+  return text;
+}
+
+/** Checkbox (or radio: ``type: "radio"``) whose accessible name is the text the user sees.
+ *  ``ariaLabel`` is only the fallback when that text is empty. */
 export function check(label, attrs = {}) {
   const { ariaLabel, class: extra, style, type = "checkbox", ...rest } = attrs;
   controlSeq += 1;
   const id = rest.id || `ctl-${controlSeq}`;
-  const input = h("input", { ...rest, id, type, "aria-label": ariaLabel || (typeof label === "string" ? label : null) });
-  return h("label", { class: ["check", extra], style, for: id }, input, typeof label === "string" ? h("span", {}, label) : label);
+  const labelNode = typeof label === "string" ? h("span", {}, label) : label;
+  const input = h("input", { ...rest, id, type });
+  const nameIt = () => {
+    const visible = shownText(labelNode).replace(/\s+/g, " ").trim();
+    const name = visible || (ariaLabel ? String(ariaLabel) : "");
+    if (name) input.setAttribute("aria-label", name);
+    else input.removeAttribute("aria-label");
+  };
+  nameIt();
+  labelNode.addEventListener("input", nameIt);
+  return h("label", { class: ["check", extra], style, for: id }, input, labelNode);
 }
 
 export function segmented(options, value, onChange, label) {

@@ -1732,7 +1732,6 @@
   "missions.window_hours_unit": "hours",
   "missions.window_range": "From – to",
   "missions.err_hours": "Give a whole number of hours between 1 and 8760.",
-  "prefs.tz": "Time zone: {zone}",
   "prefs.tz_to_local": "Times are shown in UTC. Click to show them in your browser's local time.",
   "prefs.tz_to_utc": "Times are shown in your browser's local time. Click to show them in UTC.",
   "probe.alert_patterns": "SIEM alert indices",

@@ -306,7 +306,7 @@ function paintTopbar(route) {
     h("a", { class: "btn", href: router.href(["sources"]), title: `${t("nav.sources")} (g s)`, "aria-current": route.screen === "sources" ? "page" : null }, icon("database"), h("span", { class: "topbar-optional" }, t("nav.sources"))),
     h("button", { class: "btn", type: "button", onclick: openPalette, title: t("palette.title") }, icon("search"), h("span", { class: "topbar-optional" }, t("palette.open")), h("kbd", {}, "Ctrl K")),
     ui.iconButton("lang", t("prefs.lang", { lang: lang() === "pl" ? "English" : "polski" }), { onclick: toggleLang }),
-    h("button", { class: "btn mono", type: "button", onclick: toggleTz, "aria-pressed": String(timeZone() === "local"), title: t(timeZone() === "utc" ? "prefs.tz_to_local" : "prefs.tz_to_utc"), "aria-label": t("prefs.tz", { zone: fmt.zone() }) }, h("span", { class: "topbar-optional" }, icon("clock")), fmt.zone()),
+    h("button", { class: "btn mono", type: "button", onclick: toggleTz, "aria-pressed": String(timeZone() === "local"), title: t(timeZone() === "utc" ? "prefs.tz_to_local" : "prefs.tz_to_utc") }, h("span", { class: "topbar-optional" }, icon("clock")), fmt.zone()),
     ui.iconButton(document.documentElement.dataset.theme === "light" ? "moon" : "sun", t("prefs.theme"), { onclick: toggleTheme }),
     ui.iconButton("help", t("help.open_btn"), { onclick: () => openHelp(), dataset: { tour: "help" } }),
     h("span", { class: "chip topbar-optional", title: t("session.title", { actor: app.session.actor, role: tk("role", role), auth: app.session.auth }) }, icon("user"), app.session.actor.replace(/^human:/, ""), " · ", tk("role", role)),

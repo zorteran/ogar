@@ -62,16 +62,9 @@ function nodeLink(ctx, node, label) {
   return h("a", { href: ctx.hrefWith({ n: node.ref }), class: "wrap" }, label || nodeText(node));
 }
 
-/** Accessible name of a clickable node card: what it is, its ref and the start of its text. */
-function navLabel(node) {
-  const p = node.props || {};
-  const text = String(p.statement || p.title || p.description || p.text || "").slice(0, 120);
-  return `${tk("kind", node.kind)} ${node.ref}${text ? `: ${text}` : ""}`;
-}
-
 function navAttrs(ctx, node, selected) {
   return {
-    tabindex: "-1", role: "button", "aria-label": navLabel(node), "aria-selected": selected === node.ref ? "true" : null,
+    tabindex: "-1", role: "button", "aria-selected": selected === node.ref ? "true" : null,
     dataset: { navItem: "1", fkey: `n-${node.ref}` },
     onclick: (event) => { if (!event.target.closest("a,button,input,textarea,summary")) ctx.setQuery({ n: node.ref }); },
   };
@@ -141,7 +134,7 @@ function hypothesisCard(ctx, m, hyp, selected) {
   const known = p.status === "supported" && withFacts.length
     ? h("span", { class: "badge tone-amber", title: t(withFacts.length === mine.length ? "mission.known_context_all" : "mission.known_context_some") }, icon("knowledge"), t("mission.known_context"))
     : null;
-  return h("article", { class: ["hyp", `verdict-${p.status}`], "aria-label": `${tk("kind", "hypothesis")} ${hyp.ref}` },
+  return h("article", { class: ["hyp", `verdict-${p.status}`] },
     h("header", { class: "hyp-head", ...navAttrs(ctx, hyp, selected) },
       h("div", { class: "row wrapping" }, ui.badge("verdict", p.status), assessmentBadge(hyp), h("span", { class: "mono faint" }, hyp.ref), techniques(ctx, p.technique_ids),
         gaps.length ? h("span", { class: "badge tone-violet", title: t("mission.gaps_limit") }, icon("eyeoff"), tn("n.gaps", gaps.length)) : null,

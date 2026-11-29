@@ -225,6 +225,21 @@ def test_every_screen_has_help_checklist_and_tour_text_in_both_languages() -> No
             assert len(keys[f"next.s.{sid}.desc"]) <= 140, (lang, sid)
 
 
+def test_a_button_name_is_the_text_it_shows() -> None:
+    """An aria-label replaces the words on a control. Checkboxes, hunt cards, graph nodes and
+    the clock button are named by the text they show."""
+    ui = (WEB / "js" / "ui.js").read_text(encoding="utf-8")
+    assert "function shownText" in ui and "shownText(labelNode)" in ui
+    nav = (WEB / "js" / "views" / "mission.js").read_text(encoding="utf-8")
+    body = nav.split("function navAttrs", 1)[1].split("function ", 1)[0]
+    assert 'role: "button"' in body and "aria-label" not in body
+    graph = (WEB / "js" / "graph.js").read_text(encoding="utf-8")
+    button = graph.split('class: ["gnode"', 1)[1].split("gnode-head", 1)[0]
+    assert "aria-label" not in button
+    top = (WEB / "js" / "main.js").read_text(encoding="utf-8")
+    assert "prefs.tz_to_local" in top and 't("prefs.tz"' not in top
+
+
 def test_guidance_never_writes_and_stays_dismissible() -> None:
     """The checklist only navigates or opens existing dialogs; the tour sets its flag on skip and
     on finish and puts no blocking layer on the page."""

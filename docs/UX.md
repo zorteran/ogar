@@ -372,7 +372,8 @@ przez kod (nie model) z ocen analityków i zatwierdzonych faktów; API daje ją 
 - **Okna.** Zmiana adresu zamyka każde otwarte okno; Esc zamyka je niezależnie od fokusu; klik w
   tło okna, w którym coś wpisano lub zaznaczono (kreator operacji), jest ignorowany.
 - **Dostępność.** Pola wyboru i przełączniki mają etykiety powiązane przez `id`/`for`
-  (`ui.check`); karty hipotez, intencji i ustaleń mają `aria-label`.
+  (`ui.check`), a nazwa dostępności jest tekstem, który widać, nie osobnym skrótem. Karty
+  hipotez, intencji i ustaleń oraz węzły grafu są przyciskami, których nazwa jest ich treścią.
 - **Akcje.** Szuflada pokazuje nad surowymi parametrami podgląd z serwera (`preview`): reguła
   Kibany (zapytanie, indeksy, próg, waga, techniki, harmonogram; stan „wyłączona” wyraźnie), zmiana
   w repozytorium (pliki z rozmiarem i sha256, TOML reguły), emulacja (polecenie, sprzątanie,

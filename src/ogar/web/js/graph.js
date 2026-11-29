@@ -142,7 +142,6 @@ export function huntGraph(snapshot, options = {}) {
       type: "button", class: ["gnode", `gnode-${node.kind}`, selected && !near.has(node.id) ? "dim" : ""],
       style: { left: `${q.x}px`, top: `${q.y}px`, width: `${W}px`, height: `${H}px` },
       "aria-pressed": String(selected ? selected.id === node.id : false),
-      "aria-label": `${tk("kind", node.kind)} ${node.ref}: ${nodeText(node)}`,
       dataset: { navItem: "1", fkey: `g-${node.ref}`, ref: node.ref },
       onclick: () => options.onSelect && options.onSelect(node),
     },
