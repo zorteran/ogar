@@ -12,6 +12,30 @@ przenosimy do `CHANGELOG.md` i usuwamy stąd.
   i czy emulacje wolno zatwierdzać wsadowo razem z innymi rodzajami. Ten sam wzorzec
   zaznaczania mógłby objąć archiwizację wielu operacji naraz.
 
+## Z analizy 2026-12-03 (najpierw to)
+
+Źródło: `docs/reviews/2026-12-03-analiza-kierunki.md` (pomiar na żywym modelu: 33/38 huntów
+wzorcowych; wszystkie porażki to „nie znaleziono” z niepełnego przeszukania).
+
+1. Air-gap modelu w kodzie: `llm.base_url` i embeddingi tylko na adresy prywatne, loopback albo
+   jawną listę; adres publiczny odrzucony przy starcie. Właściciel decyduje, co z danymi
+   wysłanymi 29.11 do darmowego API Gemini. (S)
+2. Kompletność przed „nie ma”: odrzucenie, luka i „niepotwierdzone” w triage wymagają zapytań
+   po każdym zbiorze w zakresie, który ma pola użyte w warunku (mapa pole → zbiory z discovery);
+   wynik z liczbą wierszy równą `LIMIT` nie odrzuca; luka `field` musi wskazać pole istniejące
+   w `field_caps` i zapytanie pokazujące brak wartości. (M)
+3. Dowód związany z pytaniem: w triage obserwacja wspiera werdykt tylko w oknie alertu;
+   krótkie sygnatury dowodu dla najczęstszych technik (np. T1558.003 wymaga 4769), inaczej
+   etykieta spada do tropu. (M)
+4. Ewaluacja łapiąca te błędy: warunki wstępne (discovery) w harnessie i w API; hunty-pułapki
+   (DNS-C2 oczekiwane `refuted`, triage incydentu WMI, łańcuch z `jon.snow`); miary: fałszywe
+   luki, dowody spoza okna, liczby bez pokrycia, wyzwania na regułę. (M)
+5. Inżynier detekcji odporny na format (`evasion_variants` jako tekst → lista; pole w prompcie);
+   oznaczenie kandydata z nieocenionego ustalenia. (S)
+6. Telemetria reguł (odpalenia, wyzwania) w śladzie i w ewaluacji; usunąć reguły bez wpływu;
+   cel kosztu huntu. (M)
+7. Leksykon zdań przyczynowych: „przejęci-” (np. „po przejęciu”) obok „przejęt”. (S)
+
 ## Z recenzji platformy (2026-11-28)
 
 Źródło: `docs/reviews/2026-11-28-recenzja-platformy.md`. Kolejność jak w recenzji; robimy po kolei.
@@ -23,13 +47,12 @@ przenosimy do `CHANGELOG.md` i usuwamy stąd.
 
 **Następny kwartał**
 
-8. Bramki jakości detekcji są w kodzie (ADR-028). Zostało: policzyć je na prawdziwym
-   kandydacie, gdy model znowu składa regułę. Kandydat `ef51b89e` powstał przed bramkami.
-9. Powtórzyć pomiar powtarzalności zestawu `hard` × 5 na lokalnym modelu, gdy endpoint znowu
-   przyjmuje połączenia. Kod i ekran są (ADR-027). Próba 2026-11-29: lokalny endpoint odmówił
-   połączenia (20/20 bez werdyktu). Darmowy Gemini tego dnia odpowiadał, ale intake zamykał
-   hipotezę luką bez ani jednego zapytania (`flash-lite`, Gemma 4 31B, `3.5-flash`); zestawu
-   × 5 nie było. Operacja `eval-2026-11-29`.
+8. Bramki jakości detekcji sprawdzone 2026-12-03 na pięciu prawdziwych kandydatach (nakładanie,
+   deduplikacja, warianty obejścia działają); jedna porażka inżyniera na formacie
+   `evasion_variants` — patrz analiza 2026-12-03, pkt 5.
+9. Pomiar powtarzalności zrobiony 2026-12-03 (`hard` × 5: spray 5/5, kerberoasting 5/5,
+   WMI 3/5, łańcuch 2/5). Wynik Gemini z 29.11 („luka bez zapytań”) wynikał z braku discovery
+   na operacji `eval-2026-11-29`, nie z modelu.
 
 **Później**
 
